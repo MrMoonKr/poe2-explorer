@@ -1,4 +1,4 @@
-//! The preview drawn with wgpu: the picture `gpu` draws with OpenGL, built from the same [`Scene`].
+//! The preview drawn with wgpu, from the [`Scene`] that `gpu` builds.
 //! egui's prepare step draws it as passes into textures of its own (the key light's shadow map, then the
 //! backdrop, the model and the floor into a multisampled linear picture), and its paint step only copies the
 //! finished picture into egui's frame. Effects follow the model in a pass that tests against its depth and reads it
@@ -1229,7 +1229,7 @@ mod tests {
         // Lit head-on, red at 0.9 runs into the shoulder while green and blue at 0.1 come out near half on screen.
         assert!(middle[0] > 200 && middle[0] > middle[1] + 80 && middle[1].abs_diff(middle[2]) < 8, "the square's middle is {:?}, not red", middle);
         let top = shot.at(2, 2);
-        // The dark backdrop's top, as the OpenGL preview shows it: (0.125, 0.13, 0.165) on screen.
+        // The dark backdrop's top, as the OpenGL preview showed it: (0.125, 0.13, 0.165) on screen.
         assert!(top.iter().take(3).zip([32, 33, 42]).all(|(got, want)| got.abs_diff(want) <= 3), "the backdrop's top is {:?}", top);
     }
 

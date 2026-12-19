@@ -116,13 +116,8 @@ fn configure_cjk_fonts(ctx: &eframe::egui::Context) {
 }
 
 pub fn run() -> eframe::Result<()> {
-    let wanted = std::env::var("GGPK_RENDERER").unwrap_or_else(|_| crate::settings::AppSettings::load().renderer);
-    let renderer = match wanted.trim().to_ascii_lowercase().as_str() {
-        "wgpu" => eframe::Renderer::Wgpu,
-        _ => eframe::Renderer::Glow,
-    };
     let options = eframe::NativeOptions {
-        renderer,
+        renderer: eframe::Renderer::Wgpu,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([640.0, 480.0])

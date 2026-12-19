@@ -52,7 +52,7 @@ Every file reference inside any viewer is a link that opens that file: a `.dds` 
 - **JSON**: Interactive, collapsible tree viewer (`.json`, `.env`, JSON-bodied `.pet`, and a `.hideout`'s **JSON** tab) with file links, colour swatches and inline plots for `points` curves.
 - **Shaders**: Syntax-highlighted view for `.hlsl`, `.fx`, `.vshader`, `.pshader`.
 - **Text / Config**: Every other PoE text format (`.tst`, `.rs`, `.mtd`, `.tsi`, `.amd`, `.ui`, …) in a filterable view with file references as links and a Raw toggle for the plain editor; UTF-16 with or without a BOM.
-- **Models**: `.fmt` / `.tgm` meshes and `.smd` skinned meshes in a 3D preview with Blender-style controls (see [3D Controls](#3d-controls)), wireframe and per-shape selection, drawn the right way up with each shape's colour texture where its material is known. The preview draws with OpenGL 3.3 when the computer has it and in software when it does not; the **GPU** toggle switches by hand. The **Lit** view adds the material's normal, gloss and occlusion maps, a key light you move with Shift+drag, and a shadow on the model and on a flat ground that runs to a level horizon. `.ast` skeletons show as bone lines. There is also a structured summary with geometry stats and full JSON export.
+- **Models**: `.fmt` / `.tgm` meshes and `.smd` skinned meshes in a 3D preview with Blender-style controls (see [3D Controls](#3d-controls)), wireframe and per-shape selection, drawn the right way up with each shape's colour texture where its material is known. The preview draws on the graphics card with wgpu (Direct3D 12 or Vulkan, OpenGL as wgpu's fallback) and in software when it cannot; the **GPU** toggle switches by hand. The **Lit** view adds the material's normal, gloss and occlusion maps, a key light you move with Shift+drag, and a shadow on the model and on a flat ground that runs to a level horizon. `.ast` skeletons show as bone lines. There is also a structured summary with geometry stats and full JSON export.
 - **DDS headers**: PoE 2 `.dds.header` streaming stubs render as thumbnails.
 - **Files with no viewer**: A short note says why the file cannot be shown. **Show bytes** opens it in the hex viewer.
 
@@ -118,7 +118,7 @@ The same binary runs without the GUI:
 ## Requirements
 
 ### Graphics
-The 3D preview and the effects draw with OpenGL 3.3. Without it, models draw in software and effects do not show.
+The window, the 3D preview and the effects draw with wgpu: Direct3D 12 or Vulkan on Windows, with OpenGL as wgpu's fallback. If the graphics card cannot draw the preview, models draw in software and effects do not show.
 
 ### Playback (optional)
 `.bk2` video playback requires an external player. The app checks in this order:

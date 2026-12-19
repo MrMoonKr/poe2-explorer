@@ -110,61 +110,55 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 
 ## 현재 렌더러
 
-eframe/egui는 0.38이고 `glow`와 `wgpu` feature를 둘 다 켭니다. 창을 그리는 렌더러는 시작할 때 정합니다.
+창과 3D 미리보기는 모두 wgpu로 그립니다(eframe/egui 0.38, `Renderer::Wgpu`). OpenGL 경로는 2026-12-19에 지웠습니다.
 
-- 설정 `renderer`(`opengl` 기본, `wgpu`)를 [src/ui/mod.rs](src/ui/mod.rs)의 `run()`이 읽습니다. 환경 변수 `GGPK_RENDERER`가 있으면 그것이 우선합니다. 설정 창의 RENDERER 항목에서 바꾸고, 다시 시작해야 적용됩니다.
-- 메시 미리보기는 `gpu::draw`와 `gpu::problem`으로만 GPU를 부릅니다. 둘 다 wgpu가 설치되어 있으면 [wgpu_view.rs](src/ui/mesh_preview/wgpu_view.rs)로 넘깁니다. GPU로 그릴 수 없으면 소프트웨어 렌더러로 그립니다([mesh_preview.rs](src/ui/mesh_preview.rs)).
-- 두 GPU 경로는 같은 `gpu::Scene`(`gpu::scene()`이 만듦)을 그립니다.
-
-### OpenGL 경로
-
-- [src/ui/mesh_preview/gpu.rs](src/ui/mesh_preview/gpu.rs), egui_glow의 콜백 안에서 그립니다. GLSL `#version 330 core`(웹은 `#version 300 es`).
-- 포워드 렌더링, MSAA와 resolve, 2048² 그림자 맵, 머티리얼(colour/surface/glow), 바닥 격자, 파티클 이펙트, 와이어프레임.
-- OpenGL 3.3에는 컴퓨트 셰이더, 쓰기 가능한 텍스처, 스토리지 버퍼가 없습니다.
-
-### wgpu 경로
+- Windows에서는 DX12나 Vulkan을 씁니다. 둘 다 안 되는 장치는 wgpu 자체의 GL 백엔드로 그립니다. 의존성 트리의 `glow`는 이 백엔드(wgpu-hal) 때문에 남아 있습니다.
+- 메시 미리보기는 `gpu::draw`와 `gpu::problem`으로만 GPU를 부르고, 둘 다 [wgpu_view.rs](src/ui/mesh_preview/wgpu_view.rs)로 넘깁니다. GPU로 그릴 수 없으면 소프트웨어 렌더러로 그립니다([mesh_preview.rs](src/ui/mesh_preview.rs)).
+- [gpu.rs](src/ui/mesh_preview/gpu.rs)는 렌더러와 무관한 장면 기술입니다: `gpu::scene()`이 `View`(미리보기가 빌려 준 메시, 카메라, 조명, 머티리얼)에서 `Scene`(지오메트리, 포즈별 정점, 그리기 목록, 행렬, 바닥, 이펙트)을 만듭니다.
 
 | 파일 | 내용 |
 |---|---|
-| [src/render/mod.rs](src/render/mod.rs) | egui와 무관한 공용 부분: 셰이더 모듈 생성, 오류 스코프(`checked`), 파이프라인 도우미, OpenGL→wgpu 깊이 변환(`depth_zero_to_one`) |
+| [src/render/mod.rs](src/render/mod.rs) | egui와 무관한 공용 부분: 셰이더 모듈 생성, 오류 스코프(`checked`), 파이프라인 도우미, 클립 깊이 -1~1→0~1 변환(`depth_zero_to_one`) |
 | [src/render/shader.rs](src/render/shader.rs) | WGSL 조립기. `#include "이름"`(한 셰이더에 한 번만), `#define`, `#ifdef`/`#ifndef`/`#else`/`#endif` |
 | [src/render/shaders/](src/render/shaders/) | WGSL 라이브러리: `colour`, `screen`, `frame`, `material`, `shadow_lookup`과 패스 `mesh`(와이어프레임 `vs_wire`/`fs_wire` 포함), `shadow`, `backdrop`, `ground`, `present`, `effect`(`MODEL`, `MULTISAMPLED` 변형) |
 | [src/render/targets.rs](src/render/targets.rs) | 장면 타깃: MSAA 색(Rgba16Float, 선형)과 깊이(Depth32Float, 읽기 가능), 1샘플 resolve 색, 아지랑이용 사본(`copy_behind`) |
-| [src/ui/mesh_preview/wgpu_view.rs](src/ui/mesh_preview/wgpu_view.rs) | 미리보기: egui_wgpu `CallbackTrait` |
+| [src/ui/mesh_preview/gpu.rs](src/ui/mesh_preview/gpu.rs) | 장면 기술(`View` → `Scene`), 카메라·그림자 행렬 |
+| [src/ui/mesh_preview/wgpu_view.rs](src/ui/mesh_preview/wgpu_view.rs) | 미리보기: egui_wgpu `CallbackTrait`, 캐시, 패스 |
 
 - 한 장면은 egui의 `prepare` 단계에서 자체 인코더 명령으로 모두 그립니다: 그림자 맵, 그다음 배경, 모델, 와이어프레임, 바닥을 장면 타깃에. 이어서 이펙트 패스(깊이는 읽기 전용으로 테스트하면서 소프트 파티클용으로 샘플), 아지랑이(`Bend`)가 있으면 그림을 `behind`로 복사한 뒤 마지막 패스. `paint` 단계는 완성된 그림을 egui 프레임에 복사만 합니다(`present`, 이때 화면용 감마 인코딩). 이후 패스(G-buffer, 화면 공간 효과, 후처리, 컴퓨트)는 이 두 단계 사이에 넣습니다.
-- 장면 버퍼는 선형 색입니다. 지금은 OpenGL 경로와 같은 그림이 나오도록 모델 셰이더가 직접 `shoulder` 톤매핑을 하고, 배경과 바닥 색도 선형으로 바꿔 씁니다. 톤매핑을 후처리 패스로 옮기면 Rgba16Float의 1 넘는 범위를 쓸 수 있습니다.
+- 장면 버퍼는 선형 색입니다. 지금은 모델 셰이더가 직접 `shoulder` 톤매핑을 하고, 배경과 바닥 색도 선형으로 바꿔 씁니다. 톤매핑을 후처리 패스로 옮기면 Rgba16Float의 1 넘는 범위를 쓸 수 있습니다.
 - 한 프레임의 미리보기 여러 개는 모두 prepare된 뒤에 paint되므로, 그림마다 슬롯(타깃, 유니폼 버퍼, 바인드 그룹)을 따로 둡니다. 메시(8개)와 머티리얼(128개) 캐시는 공유합니다.
 - 머티리얼 텍스처는 바인드 그룹 하나에 묶고(bindless 없음), 없는 텍스처는 1×1 흰색으로 채웁니다. 그리기마다 설정은 동적 오프셋 유니폼(256바이트 간격)입니다.
-- wgpu는 잡히지 않은 오류가 나면 프로그램을 끝냅니다. 그래서 파이프라인은 오류 스코프 안에서 만들고, 장치에 오류 처리기를 달아 오류가 나면 미리보기를 소프트웨어로 돌립니다.
-
-- 이펙트는 카드/모델 × 블렌드(알파, 가산, premultiplied) 6개 파이프라인입니다. 그리기마다 설정(`EffectUniform`, 1248바이트)은 1280바이트 간격 동적 오프셋으로 한 버퍼에 담고, 레이어 텍스처는 그리기마다 바인드 그룹을 만듭니다. 색은 선형으로 내보내고 그림의 알파는 건드리지 않습니다.
+- 이펙트는 카드/모델 × 블렌드(알파, 가산, premultiplied) 6개 파이프라인입니다. 그리기마다 설정(`EffectUniform`, 1248바이트)은 1280바이트 간격 동적 오프셋으로 한 버퍼에 담고, 레이어 텍스처는 그리기마다 바인드 그룹을 만듭니다. 색은 선형으로 내보내고 그림의 알파는 건드리지 않습니다. `effects::look`에 `Blend`가 늘면 `blend_mode`와 `Pipelines::effects`도 늘려야 합니다.
 - 와이어프레임은 `POLYGON_MODE_LINE`(모든 장치에 있지 않음) 대신 삼각형마다 변 세 개를 담은 선 인덱스 버퍼(`edges`)로 그립니다. 선 토폴로지에는 depth bias가 안 되므로 `vs_wire`가 clip z를 조금 당깁니다.
+- 스킨 메시의 포즈는 아직 CPU에서 계산해 정점(`MOVING`, 위치·노멀·탄젠트)을 포즈가 바뀔 때마다 다시 보냅니다.
+- wgpu는 잡히지 않은 오류가 나면 프로그램을 끝냅니다. 그래서 파이프라인은 오류 스코프 안에서 만들고, 장치에 오류 처리기를 달아 오류가 나면 미리보기를 소프트웨어로 돌립니다.
+- 행렬은 열 우선, 클립 깊이 -1~1로 만들고 `depth_zero_to_one`으로 바꿉니다. 화면 공간 y와 텍스처 v는 wgpu에서 아래쪽이 양수라서, 그림자 맵 좌표는 `0.5 - y * 0.5`로 읽습니다.
+- egui 0.38은 패널을 `Ui` 안에서만 엽니다(`App::ui`). 테스트에서 패스를 돌릴 때는 `crate::ui::run_ui`를 씁니다. 출력의 텍스처 변경분을 비워야 egui의 디버그 단언에 걸리지 않습니다.
 
 ### 검증
 
 - `cargo test render::`: 모든 셰이더와 변형을 조립해 naga로 파싱·검증합니다.
-- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 OpenGL 경로의 값과 ±3 안에서 맞는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
-- 2026-12-19 기준, 실제 게임 모델을 wgpu 경로로 열어 OpenGL 경로와 나란히 비교하는 일은 아직 하지 않았습니다.
+- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
+- 실제 게임 모델을 OpenGL 경로와 나란히 비교하지 않고 OpenGL 경로를 지웠습니다. 앞으로 그림이 맞는지는 게임 HLSL과 게임 화면을 기준으로 봅니다.
 
-## wgpu 이전 계획
+## 셰이더 구현 순서
 
-### 단계
+2026-12-19에 정한 순서입니다. 앞 단계의 패스와 데이터를 뒤 단계가 그대로 씁니다.
 
-| 단계 | 내용 | 상태(2026-12-19) |
-|---|---|---|
-| 1. 백엔드 전환 | eframe 0.29→0.38 업그레이드, `glow`+`wgpu` feature, 렌더러 설정 | 완료 |
-| 2. 셰이더 이식 | 메시, 그림자, 바닥, 배경, 복사, 이펙트를 WGSL로 | 완료 |
-| 3. 렌더러 이식 | `CallbackTrait`, 화면 밖 타깃, 메시·머티리얼 캐시, MSAA, 비교 샘플러 그림자 | 완료(이펙트, 와이어프레임 포함) |
-| 4. 화면 비교 | 모델, 스킨 메시, 이펙트, 하이드아웃을 OpenGL 경로와 비교 | 남음 |
-| 5. 기본값 전환 | 비교가 끝나면 `renderer` 기본값을 `wgpu`로, OpenGL 경로는 폴백으로 | 남음 |
+| 단계 | 대상 | 지금 있는 것 | 할 일 | 참고 원본 |
+|---|---|---|---|---|
+| 1. 정적 메시 | `.fmt`, `.tgm` | 포워드 셰이딩(키·필 라이트, colour/surface/glow 맵), 그림자 맵, 바닥, 와이어프레임 | 게임 머티리얼(`.mat` → fxgraph)의 표면 모델과 조명: 노멀·글로스·AO 해석, 스페큘러, 환경광, 톤매핑을 후처리 패스로 | `renderer/lighting.ffx`, `shadows.ffx`, include `tonemapping`, `cubemap*filter` |
+| 2. 스킨 메시 | `.sm`/`.smd`, `.ast` | CPU 스키닝 결과를 포즈마다 업로드 | GPU 스키닝(뼈 행렬 스토리지 버퍼, 정점별 뼈 인덱스·가중치), 애니메이션 재생 시 업로드 줄이기 | 셰이더 캐시의 스키닝 정점 셰이더 반사 정보 |
+| 3. 두대드 | `.ao`(애니메이션 오브젝트), `.ddt`, `.dlp` | 오브젝트 하나씩 미리보기 | 같은 메시를 여러 개 그리는 인스턴싱, 오브젝트의 부착물·머티리얼 오버라이드 | `.ao`의 렌더 컴포넌트, 셰이더 캐시의 인스턴싱 정점 셰이더 |
+| 4. 이펙트 | `.epk`, `.pet`, `.trl` | 카드·모델 파티클, 블렌드 3종, 소프트 파티클, 아지랑이 | 게임의 이펙트 머티리얼 그래프에 맞춘 레이어 조합, 트레일, 왜곡·디졸브 | `renderer/particles.ffx`, `trails.ffx` |
+| 5. 파티클 | GPU 파티클 | CPU 시뮬레이션(`effects::sim`) | 컴퓨트 셰이더 시뮬레이션과 정렬, 바람 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |
+| 6. 레벨 | `.tdt`, `.tgt`, `.tgm`, `.gt`, `.arm` | 은신처 방 하나의 타일 지면 | 지면 머티리얼 블렌딩, 조각 타일, `.arm`의 두대드·데칼 3D 배치, 물 | `renderer/ground.ffx`, `grass.ffx`, `water.ffx` |
+| 7. 씬 | 방 하나를 게임처럼 | 없음 | G-buffer(또는 깊이·노멀 프리패스), 타일 라이트, SSAO, 화면 공간 그림자, 환경(`.env`), 블룸·DoF·SMAA | `tiledlightassign`, `screenspace*`, `postprocessuber` |
+| 8. 월드 | `.dgr` 던전 그래프 → 여러 `.arm` 방 | 2D 그래프·평면도 | 레벨 전체 조립, 스트리밍과 컬링, GI 캐스케이드, 볼류메트릭 | `globalillumination*`, `volumetricfx`, `voxelgrid` |
 
-### 주의할 점
-
-- glow는 이펙트의 블렌드 모드를 그릴 때마다 바꿉니다. wgpu는 블렌드 상태마다 파이프라인을 따로 만듭니다. `effects::look`에 `Blend`가 늘면 `blend_mode`와 `Pipelines::effects`도 늘려야 합니다.
-- Windows의 wgpu는 DX12나 Vulkan을 우선 씁니다. 지원하지 않는 GPU는 wgpu의 GL 폴백, 그것도 안 되면 소프트웨어 렌더러로 그립니다.
-- 행렬은 OpenGL 경로의 것(열 우선, 깊이 -1~1)을 그대로 만들고 `depth_zero_to_one`으로 바꿉니다. 화면 공간 y와 텍스처 v는 wgpu에서 아래쪽이 양수라서, 그림자 맵 좌표는 `0.5 - y * 0.5`로 읽습니다.
-- egui 0.38은 패널을 `Ui` 안에서만 엽니다(`App::ui`). 테스트에서 패스를 돌릴 때는 `crate::ui::run_ui`를 씁니다. 출력의 텍스처 변경분을 비워야 egui의 디버그 단언에 걸리지 않습니다.
+- 1~4단계는 대부분 프래그먼트·정점 셰이더 작업이고, 5단계부터 컴퓨트와 스토리지 버퍼가 필요합니다. wgpu의 GL 백엔드(오래된 장치)에는 컴퓨트가 없으므로, 그런 장치에서는 5단계 이후 기능을 끄고 앞 단계까지만 그립니다.
+- 7단계의 G-buffer와 직접광 패스가 있어야 8단계의 GI를 시작할 수 있습니다.
 
 ## HLSL → WGSL 재작성
 
@@ -180,7 +174,7 @@ eframe/egui는 0.38이고 `glow`와 `wgpu` feature를 둘 다 켭니다. 창을 
 5. **좌표 규약**: 행렬 곱 순서(HLSL `mul(v, M)`와 WGSL `M * v`), 클립 공간 깊이 0~1, 텍스처 y축 방향을 확인합니다.
 6. **검증**: 같은 입력에서 기존 화면이나 셰이더 캐시의 반사 정보(cbuffer 레이아웃, 시맨틱)와 비교합니다.
 
-### 우선순위
+### 기법별 난이도
 
 | 순서 | 기법 | 원본 | 필요한 입력 |
 |---|---|---|---|
@@ -193,8 +187,8 @@ eframe/egui는 0.38이고 `glow`와 `wgpu` feature를 둘 다 켭니다. 창을 
 | 4 | 캐스케이드 GI | `globalilluminationcascade`, `globalilluminationsh`, `globalillumination`과 include 10여 개 | G-buffer, 직접광 버퍼, 깊이 min/max, 3D 텍스처, 컴퓨트 |
 | 4 | 볼류메트릭 FX, 타일 라이트, 지형 불탐 | `volumetricfx`, `tiledlightassign`, `terrainburn` | 컴퓨트, 스토리지 버퍼, 라이트 목록 |
 
-- 1~3순위는 대부분 프래그먼트 패스라서, wgpu 이전 전에도 일부를 GLSL로 먼저 시험할 수 있습니다.
-- 4순위는 컴퓨트가 필요하므로 wgpu 이전 뒤에 합니다. G-buffer와 직접광 패스가 먼저 있어야 해서 1~3주를 따로 봅니다.
+- 기법별로 본 난이도입니다. 실제 작업 순서는 위의 "셰이더 구현 순서"를 따릅니다.
+- 4순위는 컴퓨트가 필요하고, G-buffer와 직접광 패스가 먼저 있어야 합니다.
 
 ## 도구
 

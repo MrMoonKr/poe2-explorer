@@ -84,14 +84,6 @@ pub struct AppSettings {
     pub poe1_steam_path: Option<String>,
     #[serde(default)]
     pub poe1_patch_version: String,
-    /// What draws the window: `opengl`, or `wgpu` (Direct3D 12 or Vulkan), which the 3D preview is moving to.
-    /// Read when the explorer starts; the `GGPK_RENDERER` environment variable overrides it.
-    #[serde(default = "default_renderer")]
-    pub renderer: String,
-}
-
-fn default_renderer() -> String {
-    "opengl".to_string()
 }
 
 fn default_hide_shader_cache() -> bool {
@@ -130,7 +122,6 @@ impl Default for AppSettings {
             poe1_ggpk_path: None,
             poe1_steam_path: None,
             poe1_patch_version: String::new(),
-            renderer: default_renderer(),
         }
     }
 }

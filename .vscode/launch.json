@@ -32,7 +32,6 @@
             "cwd": "${workspaceFolder}",
             "environment": [
                 { "name": "RUST_BACKTRACE", "value": "1" },
-                { "name": "GGPK_RENDERER", "value": "wgpu" },
                 { "name": "WGPU_BACKEND", "value": "dx12" },
                 { "name": "WGPU_VALIDATION", "value": "1" },
                 { "name": "WGPU_DEBUG", "value": "1" },
@@ -50,7 +49,6 @@
             "cwd": "${workspaceFolder}",
             "environment": [
                 { "name": "RUST_BACKTRACE", "value": "1" },
-                { "name": "GGPK_RENDERER", "value": "wgpu" },
                 { "name": "WGPU_BACKEND", "value": "vulkan" },
                 { "name": "WGPU_VALIDATION", "value": "1" },
                 { "name": "WGPU_DEBUG", "value": "1" },
@@ -68,7 +66,6 @@
             "cwd": "${workspaceFolder}",
             "environment": [
                 { "name": "RUST_BACKTRACE", "value": "1" },
-                { "name": "GGPK_RENDERER", "value": "wgpu" },
                 { "name": "WGPU_BACKEND", "value": "dx12" },
                 { "name": "WGPU_VALIDATION", "value": "1" },
                 { "name": "WGPU_DEBUG", "value": "1" },
