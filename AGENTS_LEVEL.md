@@ -1,0 +1,182 @@
+# PoE 2 레벨 렌더링: 데이터, 에셋, 로딩 과정
+
+레벨(방·지형) 파일이 어디에 있고 서로 어떻게 참조하는지, 탐색기가 이 파일들을 어떤 순서로 읽어 그리는지 정리합니다.
+확장자별 개수와 형식은 [AGENTS_ASSETS.md](AGENTS_ASSETS.md)의 "월드(방·지형)" 표에 있습니다.
+
+- 경로 분포는 2026-12-19에 로컬 Steam 설치본 인덱스(파일 5,025,086개, 스트리밍 텍스처 포함)를 `ggpk-explorer export-data --ls <PREFIX>`로 뽑아 셌습니다.
+- 파일 내용 예시는 `ggpk-explorer export-data --cat <PATH>`로 읽었습니다.
+- CLI 서브커맨드는 `export-data`입니다. 서브커맨드 없이, 또는 모르는 이름으로 실행하면 GUI가 뜹니다.
+
+## 현재 그릴 수 있는 것
+
+| 파일 | 화면 | 코드 |
+|---|---|---|
+| `.dgr` | 2D 던전 그래프(노드·엣지) | [parsers/level.rs](src/parsers/level.rs), [ui/level_viewer.rs](src/ui/level_viewer.rs) |
+| `.arm` | 2D 방 평면도(슬롯, 지면, 두대드, 데칼, 구역, POI) | [parsers/arm.rs](src/parsers/arm.rs), [ui/room_viewer.rs](src/ui/room_viewer.rs) |
+| `.hideout` | 3D: 은신처 방 하나를 타일로 채운 지면 | [ui/hideout_viewer.rs](src/ui/hideout_viewer.rs) |
+| `.tdt` | 3D: 타일 하나 | [parsers/tdt.rs](src/parsers/tdt.rs), [ui/hideout_viewer.rs](src/ui/hideout_viewer.rs) |
+
+아직 없는 것:
+
+- `.dgr` → `.et` 룸셋 → 여러 `.arm`으로 이어지는 레벨 전체의 3D 조립
+- `.arm`의 두대드(`.ao`), 데칼, 구역의 3D 배치. 2D 평면도에만 나옵니다.
+- `.tgt`를 여러 개 쓰는 조각 타일. `Unbuilt::Pieces`로 건너뛰고 "Left out"에 적습니다.
+
+## 에셋 위치
+
+생성기 정의는 `Metadata/Terrain/`, 그래픽은 `Art/Models/Terrain/` 아래에 있습니다.
+두 쪽은 파일 안의 따옴표 경로로 이어지고, `Metadata` → `Art`로 넘어가는 지점은 `.tdt`의 `.tgt` 참조입니다.
+
+| 확장자 | 개수 | 주 위치(상위 3단계, 파일 수) |
+|---|---|---|
+| `dgr` | 1,438 | `metadata/terrain/gallows` 730, `maps` 535, `hideouts` 84, `missions` 45 |
+| `arm` | 18,524 | `metadata/terrain/gallows` 10,594, `maps` 6,923, `worldmaps` 586, `hideouts` 106 |
+| `tsi` | 612 | `metadata/terrain/gallows` 272, `maps` 206, `hideouts` 62, `missions` 45 |
+| `rs` | 553 | `metadata/terrain/gallows` 250, `maps` 178, `hideouts` 55, `missions` 45 |
+| `tst` | 519 | `metadata/terrain/gallows` 235, `maps` 168, `hideouts` 52, `missions` 45 |
+| `gft` `mtd` `tmo` | 각 약 500 | `tsi`와 같은 폴더들 |
+| `tdt` | 30,520 | 지역별: `metadata/terrain/maps` 5,869, `islands` 3,731, `woods` 3,396, `oriath` 3,386 |
+| `et` | 1,938 | 지역별(`oriath`, `gallows`, `maps`, `woods`…), 공용 `metadata/terrain/wildcard.et` |
+| `gt` | 933 | 지역별(`gallows`, `oriath`, `maps`, `islands`…) |
+| `hideout` | 93 | `metadata/terrain/hideouts/*/decoration.hideout` 48, `metadata/terrain/missions` 45 |
+| `tgt` | 19,945 | `art/models/terrain` 19,918 |
+| `tgm` | 20,506 | `art/models/terrain` 19,603, `art/models/interface` 872 |
+| `mat` / `dds` | 16,151 / 27,134 | `art/models/terrain/**/textures/` (지형 폴더 안의 개수) |
+| `ao`(두대드) | 25,115 | `metadata/terrain/doodads`, 은신처 장식은 `metadata/terrain/hideoutdecorations` 2,974 |
+| `atlas`(데칼) | 72 | `metadata/decals` |
+
+- `art/models/terrain/` 아래 하위 폴더의 파일 수: oriath 26,107, jungle 23,029, islands 22,172, doodads 15,915, desert 15,719, hideout 15,021, maps 14,048, leagues 11,806, woods 9,797.
+- 인덱스 목록은 소문자 경로이고, 파일 안 참조는 대소문자가 섞여 있습니다(`Art/Models/...`). 조회는 대소문자를 구분하지 않습니다.
+
+### 예시: `arcaneisle` 은신처
+
+생성기 파일은 은신처 폴더 하나에 모여 있습니다.
+
+```
+metadata/terrain/hideouts/arcaneisle/
+├─ decoration.hideout            진입점(UTF-8 JSON, hideout_name)
+├─ master.tsi                    아래 파일들의 이름
+├─ generate.rs                   RoomSet
+├─ tiles.tst                     TileSet
+├─ random_fill_tiles.gft         FillTiles
+├─ materials.mtd                 MaterialsList
+├─ material_overrides.tmo        TileMaterialOverrides
+├─ subscene_*.tsi/.rs/.tst/...   하위 장면용 한 벌 더
+├─ rooms/hideout.arm, hideout_upper.arm, subscene_bottom.arm
+├─ graphs/*.dgr
+├─ objects/*.ot
+└─ tiles/*.tdt, *.tmd, sky_abyss.gt
+```
+
+`master.tsi`(version 3)는 폴더 기준의 상대 경로로 나머지를 가리킵니다.
+
+```
+StoreyHeight	36
+RoomUnitSize	3
+OuterGroundType "Metadata/Terrain/Hideouts/ArcaneIsle/Tiles/sky_abyss.gt"
+RoomSet			"generate.rs"
+FillTiles		"random_fill_tiles.gft"
+TileSet			"tiles.tst"
+MaterialsList	"materials.mtd"
+TileMaterialOverrides   "material_overrides.tmo"
+```
+
+타일 하나에서 텍스처까지의 참조:
+
+```
+metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
+  tag TowerTop, edge Metadata/Terrain/wildcard.et, ground sky_abyss.gt, Wizard_Tower_01.tmd
+  → Art/Models/Terrain/Hideout/ArcaneIsle/Wizard_Tower_01.tgt
+      version 3, Size 15 15
+      TileMeshRoot "Art/Models/Terrain/Hideout/ArcaneIsle/Wizard_Tower_01"
+        → art/models/terrain/hideout/arcaneisle/wizard_tower_01.tgm   (셀 파일 없이 하나)
+      NormalMaterials 17
+        → Art/Models/Terrain/Hideout/ArcaneIsle/Textures/WoodBeams01c.mat
+            → WoodBeams01_colour.dds, WoodBeams01_normal.dds
+        → Art/Models/Terrain/General/WoodKit/Textures/Standard/*.mat
+        → Art/Models/Terrain/Oriath/Tiles/Slums/Textures/Architecture/*.mat
+```
+
+- 머티리얼은 지역 폴더를 넘나듭니다(`General/WoodKit`, `Oriath/Tiles/Slums`). 텍스처는 폴더 단위가 아니라 경로마다 찾아야 합니다.
+- 15×15 타일인데 `_c{c}r{r}.tgm` 셀 파일이 없고 `{root}.tgm` 하나만 있습니다. `tgm` v15는 셀 전부를 한 파일에 담습니다.
+
+## 2D 뷰어 로딩
+
+[content_view.rs](src/ui/content_view.rs)가 파일을 텍스트로 디코드해 파싱하고, 결과를 해시별로 `level_cache` / `room_cache`에 `Arc`로 둡니다. 추가 에셋은 읽지 않습니다.
+
+- `.dgr`: [parse_dgr](src/parsers/level.rs)
+  - 헤더 `version`, `Size: W H`, `MasterFile:`, `Nodes:`, `Edges:`를 읽고 `Default%` 줄 뒤부터 노드를 읽습니다.
+  - version 25는 `Default%` 뒤에 카운터 줄이 하나 더 있고, version 21에는 없습니다.
+  - 노드: 좌표 `x y`, tile ref 개수와 목록, 이름(따옴표), 회전(`FR270`, `I`, `(any)` 등)
+  - 엣지: `from to`와 `/`가 들어간 첫 따옴표 경로(`.et` 룸셋)
+  - 노드 좌표는 `12 + 23·i`입니다. 뷰어는 `CELL_PITCH = 23`으로 나눠 격자에 놓습니다.
+- `.arm`: `RoomViewer`가 슬롯 그리드(`k` `f` `s` `o` `n`)를 서브타일 좌표(y가 위로 증가, SW가 왼쪽 아래)로 그립니다. 그 위에 코너 지면(`.gt`), ground override, 구역, 데칼, 두대드, POI를 그립니다. 두대드나 데칼을 클릭하면 그 `.ao` / `.atlas`가 열립니다.
+
+## 3D 빌드(`.hideout`, `.tdt`)
+
+### 스레드와 파일 접근
+
+`ensure_hideout`([content_view.rs](src/ui/content_view.rs))이 하는 일:
+
+1. `std::thread::spawn`으로 빌드를 시작하고, 결과 `Hideout`을 `mpsc` 채널로 돌려받습니다.
+2. UI는 `HideoutSlot::Loading`인 동안 50 ms마다 `try_recv`로 확인하고, 그동안 "Placing tiles" 스피너를 보여줍니다.
+3. 메시가 수백만 삼각형까지 가므로 최근 두 개만 보관합니다.
+
+빌드 코드는 `Files`의 두 함수로 파일을 읽습니다.
+
+- `one`: `find_file_info_by_path` + `extract_bundle_file_sync`. 파일 하나를 읽고, 이름 스캔으로 폴백합니다.
+- `many`: [extract_many](src/bundles/extract.rs). 경로 해시로만 찾고, 번들마다 한 번 압축을 풀며, 번들을 rayon으로 병렬 처리합니다.
+
+### 1. 방과 타일 후보: `Hideout::load` → `room_and_tiles`
+
+1. `.hideout` JSON의 `hideout_name`. 없으면 파일 이름을 씁니다.
+2. 같은 폴더의 `master.tsi`에서 `RoomSet`, `TileSet` 값을 찾습니다.
+3. `RoomSet`(`.rs`)의 첫 방 `.arm`을 파싱합니다.
+4. `TileSet`(`.tst`)에서 시작해 include를 큐로 따라가며 `.tdt` 항목과 가중치를 모읍니다(`seen`으로 중복 방지).
+5. 모든 `.tdt`를 `many`로 한 번에 읽고, [read_tile](src/parsers/tdt.rs)로 헤더를 만듭니다.
+   - 다른 타일을 복사하는 타일은 base를 최대 4단계까지 따라갑니다.
+   - `.tgt`가 비면 base의 그래픽을 씁니다.
+   - size가 `[0,0]`이면 base의 tag, size, edge를 씁니다.
+
+`.tdt`를 직접 열면(`Hideout::tile`) 이 단계 없이 타일 하나를 `[0,0]`에 놓습니다.
+
+### 2. 배치: `place`
+
+`.arm`의 `K` 슬롯마다:
+
+1. 후보는 슬롯 tag와 타일 tag가 같은 것(대소문자 무시)입니다.
+2. 8가지 `Lie`(미러 여부 × 시계 방향 4회전) 중 크기가 슬롯의 `width×height`에 맞는 것만 봅니다.
+3. 네 변의 `.et`를 파일 이름으로 비교해 맞는 변을 셉니다. `wildcard.et`는 무엇과도 맞습니다. 가장 많이 맞는 후보만 남깁니다.
+4. 남은 타일 중 하나를 (col, row) 해시와 가중치로 고릅니다. 같은 슬롯에서는 항상 같은 결과가 나옵니다.
+5. 미러는 미러 없는 Lie가 하나도 없을 때만 씁니다.
+6. 슬롯 위치는 `origin`(NE/SE/NW/SW)이 가리키는 모서리 기준이므로, 남서 모서리로 바꿔 둡니다(`corner`).
+
+맞는 타일이 없는 슬롯 수는 `left_out`에 적습니다.
+
+### 3. 메시: `read_cells`, `cells_of`, `lay`, `assemble`
+
+1. 쓰인 타일마다 `.tgt`를 파싱합니다.
+   - V1: `tile_mesh` 하나
+   - V3: `Size W H`와 `TileMeshRoot`로 `{root}_c{c}r{r}.tgm` 셀 목록을 만듭니다. 셀 (c, r)은 북서 모서리에서 동쪽으로 c−1, 남쪽으로 r 타일 떨어져 있습니다.
+2. 모든 셀 경로를 정렬·중복 제거해 `many`로 읽습니다.
+3. 없는 `_c1r1.tgm`은 `{root}.tgm`으로 다시 찾습니다. 찾으면 그 타일의 셀 오프셋을 모두 `[0,0]`으로 둡니다(한 파일이 타일 전체를 남서 모서리부터 담음).
+4. 각 파일을 `parse_model` → `mesh_preview::extract`로 `MeshData`로 만듭니다(rayon 병렬).
+5. `lay`가 배치의 회전·미러 행렬과 오프셋(타일 단위 × `WORLD_UNITS_PER_TILE`)을 셀마다 계산합니다.
+6. [assemble](src/ui/mesh_preview.rs)이 모두를 메시 하나로 합칩니다. shape는 (이름, 머티리얼)별로 묶입니다.
+
+### 4. 머티리얼과 텍스처(지연 로드)
+
+1. `MeshPreview::show`가 그리면서 아직 없는 머티리얼 경로를 `wanted`에 모읍니다.
+2. `ensure_mesh_textures`가 별도 스레드에서 `fetch_mesh_textures`를 돌립니다.
+   - `.mat` JSON에서 colour, surface(normal/gloss/AO 패킹), glow(텍스처, 마스크, 색)를 읽습니다.
+   - DDS를 디코드합니다. PoE 2는 일부 텍스처를 가장 작은 밉만 든 `.dds.header` 스텁으로만 두므로 그것으로 폴백합니다.
+   - opaque 머티리얼은 colour 알파를 255로 채웁니다. shadow-only 머티리얼은 숨깁니다.
+3. 결과는 `mesh_textures.cache`에 들어가고 다음 프레임부터 입혀집니다. 처음에는 지오메트리만 보이다가 텍스처가 채워집니다.
+
+### 실데이터 확인
+
+```
+cargo test --release hideouts_real_data -- --ignored --nocapture
+```
+
+설정된 설치본의 `.hideout`을 모두 빌드해 은신처마다 슬롯 수, 삼각형 수, 시간, "Left out"을 출력합니다. 90% 이상이 지면을 그려야 통과합니다.

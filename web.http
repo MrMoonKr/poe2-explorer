@@ -1,0 +1,17 @@
+# Rest Client for Visual Studio Code 
+# https://marketplace.visualstudio.com/items?itemName=humao.rest-client
+# 확장 프로그램 설치 후 사용 가능
+
+### 확장 프로그램 테스트용
+GET https://www.google.co.kr
+
+
+
+### CDN 체크
+GET https://patch-poe2.poecdn.com
+
+
+### 패치 버전은 socket 을 통해 얻어야 한다.  
+### tools/fetch_version.py 사용 가능.  
+GET https://patch-poe2.poecdn.com/1.0.0.5.3/
+
