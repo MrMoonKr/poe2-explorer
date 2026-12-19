@@ -19,8 +19,9 @@
 아직 없는 것:
 
 - `.dgr` → `.et` 룸셋 → 여러 `.arm`으로 이어지는 레벨 전체의 3D 조립
-- `.arm`의 데칼과 구역의 3D 배치. 2D 평면도에만 나옵니다. 두대드는 은신처 미리보기에서 지면 위에 정지 모델로 놓습니다(`Hideout::place_doodads`, 자세한 것은 [AGENTS_SHADER.md](AGENTS_SHADER.md)의 3단계).
-- `.tgt`를 여러 개 쓰는 조각 타일. `Unbuilt::Pieces`로 건너뛰고 "Left out"에 적습니다.
+- `.arm` 구역의 3D 배치. 2D 평면도에만 나옵니다. 데칼은 은신처 미리보기에서 지면에 투영합니다(아래 "5. 데칼"). 두대드는 은신처 미리보기에서 지면 위에 정지 모델로 놓습니다(`Hideout::place_doodads`, 자세한 것은 [AGENTS_SHADER.md](AGENTS_SHADER.md)의 3단계).
+- `.tgt`를 여러 개 쓰는 조각 타일. `Unbuilt::Pieces`로 건너뛰고 "Left out"에 적습니다. 예: `Prison_Hideout_MetaTile.tdt`(v15, 17×21, `.tgt` 34개)는 헤더 뒤의 하위 타일 기록에 조각 배치를 담는데, 이 인코딩을 아직 모릅니다.
+- 지면 머티리얼 블렌딩. `ground.ffx`는 엔진이 실행 중에 만드는 블렌드 아틀라스를 읽으므로 파일만으로는 바로 재현되지 않습니다.
 
 ## 에셋 위치
 
@@ -173,10 +174,20 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
    - opaque 머티리얼은 colour 알파를 255로 채웁니다. shadow-only 머티리얼은 숨깁니다.
 3. 결과는 `mesh_textures.cache`에 들어가고 다음 프레임부터 입혀집니다. 처음에는 지오메트리만 보이다가 텍스처가 채워집니다.
 
+### 5. 데칼: `place_decals`
+
+1. `.arm`의 데칼마다 `.atlas`를 한 번씩 읽습니다(`parse_atlas`). 형식: `version 2`, 따옴표 친 머티리얼, `너비 높이`, 그다음 `이름 x y 크기` 줄(정사각 조각).
+2. 데칼의 tag와 이름이 같은 조각 중 하나를 데칼 순번 해시로 고릅니다. 같은 방은 항상 같은 조각입니다.
+3. 머티리얼 `.mat`에 `ForceMultiply`가 있으면 곱하기, `DisableLighting`이 없으면 빛을 받습니다(`decal_blend`).
+4. 상자(`decal_matrix`): 가운데는 (x, y)와 그 자리 지면 높이, 가로세로는 `scale`, 위 축 둘레 회전 `rotation`, 위아래로 `DECAL_DEPTH`(40).
+5. 읽지 못한 아틀라스와 tag에 맞는 조각이 없는 데칼 수는 "Left out"에 적습니다.
+
+가정: `scale`은 데칼의 한 변 길이(월드 단위), `rotation`은 라디안입니다. 실제 데이터(데칼이 있는 은신처 7곳, 174개)에서 너비 75~250(중앙값 153, 타일 하나가 250), 회전 -3.05~3.14라서 맞아 보이지만 게임 화면과는 아직 비교하지 않았습니다. 107개가 곱하기, 67개가 빛을 받습니다.
+
 ### 실데이터 확인
 
 ```
 cargo test --release hideouts_real_data -- --ignored --nocapture
 ```
 
-설정된 설치본의 `.hideout`을 모두 빌드해 은신처마다 슬롯 수, 삼각형 수, 시간, "Left out"을 출력합니다. 90% 이상이 지면을 그려야 통과합니다.
+설정된 설치본의 `.hideout`을 모두 빌드해 은신처마다 슬롯 수, 삼각형 수, 두대드·데칼 수, 시간, "Left out"을 출력하고, 끝에 데칼 너비·회전 분포를 출력합니다. 90% 이상이 지면을 그려야 통과합니다.

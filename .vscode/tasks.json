@@ -2,6 +2,14 @@
     "version": "2.0.0",
     "tasks": [
         {
+            "label": "cargo build tutorials (debug)",
+            "type": "process",
+            "command": "cargo",
+            "args": ["build", "--locked", "--manifest-path", "tutorials/Cargo.toml", "--target-dir", "target"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        },
+        {
             "label": "cargo build (debug)",
             "type": "shell",
             "command": "cargo",

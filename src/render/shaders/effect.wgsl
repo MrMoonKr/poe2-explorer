@@ -237,22 +237,6 @@ fn smooth_step(x: f32, centre: f32, steepness: f32) -> f32 {
     return clamp(y, 0.0, 1.0);
 }
 
-// The light on a particle's surface: Lambert from the key light where its shadow lets it through and from the fill,
-// and the sky by the normal. `n` need not be unit length, nor face the camera.
-fn particle_light(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    var normal = frame.eye.xyz - world;
-    if (dot(n, n) > 1e-12) {
-        normal = n * sign(dot(n, normal) + 1e-20);
-    }
-    normal = normalize(normal);
-    var direct = FILL_LIGHT * max(dot(normal, frame.fill.xyz), 0.0);
-    let key = dot(normal, frame.key.xyz);
-    if (key > 0.0) {
-        direct += KEY_LIGHT * key * light_reaching(world);
-    }
-    return direct + sky_light(normal);
-}
-
 fn linear_depth(d: f32) -> f32 {
     let near = effect.screen.z;
     let far = effect.screen.w;
@@ -408,7 +392,7 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     }
     base *= effect.light.z;
     if (effect.light.x > 0.5 && frame.key.w > 0.5 && bend == 0) {
-        base *= particle_light(normal, in.world);
+        base *= diffuse_light(normal, in.world);
     }
     var colour = base + emitted;
     if (effect.alpha_step.x > 0.5) {

@@ -177,6 +177,7 @@ struct FrameUniform {
     backdrop_top: [f32; 4],
     backdrop_bottom: [f32; 4],
     wire: [f32; 4],
+    unclip: [f32; 16],
 }
 
 /// One draw's settings, as `material.wgsl` reads them.
@@ -204,8 +205,10 @@ impl FrameUniform {
     fn new(scene: &Scene) -> Self {
         let ground = &scene.ground;
         let (top, bottom) = if scene.dark { ([0.125, 0.13, 0.165], [0.06, 0.06, 0.075]) } else { ([0.975, 0.975, 0.99], [0.87, 0.87, 0.9]) };
+        let clip = render::depth_zero_to_one(scene.clip);
         Self {
-            clip: render::depth_zero_to_one(scene.clip),
+            clip,
+            unclip: render::invert(clip).unwrap_or([0.0; 16]),
             light_clip: render::depth_zero_to_one(scene.light_clip),
             eye: with(scene.eye, scene.reach),
             key: with(scene.key, scene.lit as u8 as f32),
@@ -512,6 +515,8 @@ struct Slot {
     bones: Stream,
     /// The matrix of every copy of every model in the picture.
     placed: Stream,
+    /// Every decal's box, by draw.
+    decals: Stream,
     /// The particles the card flies, each emitter's motion, where each flight ends, the drawing order and the sort's steps.
     flown: Stream,
     physics: Stream,
@@ -535,6 +540,8 @@ struct Pipelines {
     bones_layout: wgpu::BindGroupLayout,
     /// Cards then models, each by `blend_mode`.
     effects: [[wgpu::RenderPipeline; 3]; 2],
+    /// Decals, by alpha over what is below, or multiplying it.
+    decals: [wgpu::RenderPipeline; 2],
     /// Particles flown on the card, where it has compute shaders and reads storage buffers while placing vertices.
     flight: Option<FlightPipelines>,
     ground: wgpu::RenderPipeline,
@@ -834,6 +841,38 @@ impl Pipelines {
             made?.try_into().map_err(|_| "three blends make three pipelines".to_string())
         };
         let effects = [effects(false)?, effects(true)?];
+        let decal_pipeline_layout = pipeline_layout("preview decals", &[&frame_layout, &material_layout, &inputs_layout]);
+        let decal_attributes = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4];
+        let decal_buffers = [Some(wgpu::VertexBufferLayout { array_stride: (gpu::DECAL * 4) as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &decal_attributes })];
+        let multiply = wgpu::BlendState { color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add }, alpha: keep };
+        let decal = |multiplies: bool| -> Result<wgpu::RenderPipeline, String> {
+            let mut defines = Vec::new();
+            if multiplies {
+                defines.push("MULTIPLY");
+            }
+            if samples > 1 {
+                defines.push("MULTISAMPLED");
+            }
+            let module = render::module(device, "decal", &defines)?;
+            render::pipeline(
+                device,
+                PipelineParts {
+                    label: if multiplies { "preview multiplying decals" } else { "preview decals" },
+                    layout: &decal_pipeline_layout,
+                    module: &module,
+                    vertex_entry: "vs_main",
+                    fragment_entry: "fs_main",
+                    topology: triangles,
+                    buffers: &decal_buffers,
+                    target: Some((SCENE_FORMAT, Some(if multiplies { multiply } else { blends[0] }))),
+                    // The box's far faces lie behind what it lays the decal on, so they are drawn whatever the depth.
+                    depth: Some(render::depth(wgpu::CompareFunction::Always, false)),
+                    cull: None,
+                    samples,
+                },
+            )
+        };
+        let decals = [decal(false)?, decal(true)?];
         let flies = skins && state.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) && device.limits().max_storage_buffers_per_shader_stage >= 3;
         let flight = if flies { Some(FlightPipelines::new(device, [&frame_layout, &material_layout, &inputs_layout], &blends, samples)?) } else { None };
 
@@ -883,6 +922,7 @@ impl Pipelines {
         let white = white.create_view(&Default::default());
         let plain = material_group(device, &material_layout, &material_sampler, [&white, &white, &white, &white]);
         Ok(Self {
+            decals,
             flight,
             still,
             skinned,
@@ -963,6 +1003,7 @@ impl Slot {
             models: None,
             bones: Stream::new("preview bones", wgpu::BufferUsages::STORAGE),
             placed: Stream::new("preview copies", wgpu::BufferUsages::VERTEX),
+            decals: Stream::new("preview decals", wgpu::BufferUsages::VERTEX),
             flown: Stream::new("preview flown particles", wgpu::BufferUsages::STORAGE),
             physics: Stream::new("preview particle physics", wgpu::BufferUsages::STORAGE),
             flights: Stream::new("preview particle flights", wgpu::BufferUsages::STORAGE),
@@ -1038,7 +1079,8 @@ impl Preview {
         let Ok(pipelines) = &self.pipelines else {
             return Vec::new();
         };
-        for material in scene.batches.iter().flat_map(|b| &b.draws).filter_map(|d| d.material.as_ref()) {
+        let decals = scene.decals.iter().map(|d| &d.material);
+        for material in scene.batches.iter().flat_map(|b| &b.draws).filter_map(|d| d.material.as_ref()).chain(decals) {
             if self.materials.iter().any(|(m, _)| Arc::ptr_eq(m, material)) {
                 continue;
             }
@@ -1279,6 +1321,34 @@ impl Preview {
             pass.draw(0..3, 0..1);
         }
 
+        // Decals, over what the picture drew, read from its depth.
+        let decal_draws: Vec<_> = scene
+            .decals
+            .iter()
+            .filter(|d| d.instances.len() >= gpu::DECAL)
+            .filter_map(|d| Some((d, &self.materials.iter().find(|(m, _)| Arc::ptr_eq(m, &d.material))?.1.group)))
+            .collect();
+        let decal_floats: Vec<f32> = decal_draws.iter().flat_map(|(d, _)| d.instances.iter().copied()).collect();
+        if let Some(boxes) = picture.decals.write(device, queue, bytemuck::cast_slice(&decal_floats)) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview decals"),
+                color_attachments: &[Some(targets.colour_attachment(None))],
+                depth_stencil_attachment: Some(targets.depth_read_only()),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &picture.frame_group, &[]);
+            pass.set_bind_group(2, picture.inputs.as_ref().expect("made with the targets"), &[]);
+            pass.set_vertex_buffer(0, boxes.slice(..));
+            let mut first = 0;
+            for (draw, group) in &decal_draws {
+                let count = (draw.instances.len() / gpu::DECAL) as u32;
+                pass.set_pipeline(&pipelines.decals[draw.multiply as usize]);
+                pass.set_bind_group(1, *group, &[]);
+                pass.draw(0..36, first..first + count);
+                first += count;
+            }
+        }
+
         let Some(effects) = scene.effects.as_ref().filter(|e| !e.draws.is_empty()) else {
             return Ok(());
         };
@@ -1503,7 +1573,7 @@ mod tests {
     /// Draws a red square facing the camera, with its wireframe and effects if asked for, and reads back what egui's frame would get.
     /// The floor is left out (its level NaN, which no ray meets) so the backdrop shows around the square.
     fn shoot(state: &egui_wgpu::RenderState, wireframe: bool, effects: impl FnOnce(&Camera) -> Option<EffectScene>, name: &str) -> Shot {
-        shoot_with(state, wireframe, effects, None, None, &|_| Vec::new(), name)
+        shoot_with(state, wireframe, effects, None, None, &|_| Vec::new(), &|_| Vec::new(), name)
     }
 
     /// `shoot`, with the square drawn in `material`, and bound to bone 1 of `skinning` when given: moved by the card
@@ -1515,6 +1585,7 @@ mod tests {
         material: Option<Arc<Material>>,
         skinning: Option<(&dyn Fn(&Camera) -> Vec<crate::parsers::model::pose::Mat4>, bool)>,
         copies: &dyn Fn(&Camera) -> Vec<Mat4>,
+        decals: &dyn Fn(&Camera) -> Vec<gpu::DecalDraw>,
         name: &str,
     ) -> Shot {
         let (width, height) = (WIDTH, HEIGHT);
@@ -1577,6 +1648,7 @@ mod tests {
             effects: effects(&cam),
             skinning: bones.as_deref().filter(|_| on_card),
             extras,
+            decals: decals(&cam),
         };
         let scene = gpu::scene(view, |_| None);
 
@@ -1813,14 +1885,73 @@ mod tests {
             let surface = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 200])));
             Some(Arc::new(Material { colour: Some(colour), surface: Some((surface, SurfaceMap::NormalGlossAo)), glow: None, shading, hidden: false }))
         };
-        let plastic = shoot_with(&state, false, |_| None, material(false), None, &|_| Vec::new(), "plastic");
-        let metal = shoot_with(&state, false, |_| None, material(true), None, &|_| Vec::new(), "metal");
+        let plastic = shoot_with(&state, false, |_| None, material(false), None, &|_| Vec::new(), &|_| Vec::new(), "plastic");
+        let metal = shoot_with(&state, false, |_| None, material(true), None, &|_| Vec::new(), &|_| Vec::new(), "metal");
         let (p, m) = (plastic.at(WIDTH / 2, HEIGHT / 2), metal.at(WIDTH / 2, HEIGHT / 2));
         assert!(p[0] > 200 && p[0] > p[1] + 80, "the plastic square's middle is {:?}", p);
         assert!(m[0] < p[0] - 40, "the metal square's middle is {:?}, the plastic one's {:?}", m, p);
         assert_eq!(plastic.at(2, 2), metal.at(2, 2));
     }
 
+
+    /// A decal box around the red square's middle, two units across, lays its texture on the square there and nowhere else:
+    /// over it by its alpha, or multiplying it, and the same with its axes mirrored or around the camera; and a box that misses the square lays nothing.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn a_decal_lies_on_what_its_box_takes_in() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let green = |alpha: u8| {
+            let colour = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, alpha])));
+            Arc::new(Material { colour: Some(colour), surface: None, glow: None, shading: Default::default(), hidden: false })
+        };
+        let decal = |material: Arc<Material>, multiply: bool, mirrored: bool, along: f32, deep: f32| {
+            move |cam: &Camera| {
+                let mut to_world: Mat4 = [[0.0; 4]; 4];
+                let x = if mirrored { cam.right.map(|v| -v) } else { cam.right };
+                to_world[0] = [x[0], x[1], x[2], 0.0];
+                to_world[1] = [cam.up[0], cam.up[1], cam.up[2], 0.0];
+                to_world[2] = [cam.fwd[0] * deep, cam.fwd[1] * deep, cam.fwd[2] * deep, 0.0];
+                to_world[3] = [cam.fwd[0] * along, cam.fwd[1] * along, cam.fwd[2] * along, 1.0];
+                let placed = super::super::Decal { material: String::new(), to_world, uv: [0.0, 0.0, 1.0, 1.0], multiply, lit: false };
+                vec![gpu::DecalDraw { material: material.clone(), multiply, instances: gpu::decal_instance(&placed).to_vec() }]
+            }
+        };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        let pixel = |a: f32, b: f32| {
+            let (at, _) = cam.project([0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b)).expect("in front of the camera");
+            (at.x as u32, at.y as u32)
+        };
+        let ((mx, my), (ox, oy)) = (pixel(0.0, 0.0), pixel(1.6, 0.0));
+        let shots = [
+            ("decal", decal(green(255), false, false, 0.0, 1.0)),
+            ("decal_half", decal(green(128), false, false, 0.0, 1.0)),
+            ("decal_multiply", decal(green(255), true, false, 0.0, 1.0)),
+            ("decal_mirrored", decal(green(255), false, true, 0.0, 1.0)),
+            // Deep enough to take in the camera ten units off, which sees only the box's far faces.
+            ("decal_around_camera", decal(green(255), false, false, 0.0, 40.0)),
+            ("decal_missing", decal(green(255), false, false, 3.0, 1.0)),
+        ];
+        let shot_plain = shoot(&state, false, |_| None, "decal_none").at(mx, my);
+        let mut middles = Vec::new();
+        for (name, decals) in &shots {
+            let shot = shoot_with(&state, false, |_| None, None, None, &|_| Vec::new(), decals, name);
+            let outside = shot.at(ox, oy);
+            assert!(outside[0] > 150 && outside[0] > outside[1] + 60, "{name}: beside the box the square is {:?}", outside);
+            middles.push(shot.at(mx, my));
+        }
+        let [laid, half, multiplied, mirrored, around, missing] = middles[..] else { unreachable!() };
+        assert!(laid[1] > 200 && laid[0] < 40, "the decal's middle is {:?}", laid);
+        assert!(half[1] > 80 && half[0] > 60, "a half-clear decal's middle is {:?}", half);
+        // The lit square is not pure red, so multiplying by green keeps its green and drops its red and blue.
+        assert!(multiplied[0] < 30 && multiplied[2] < 30 && multiplied[1].abs_diff(shot_plain[1]) < 12, "{:?} times green is {:?}", shot_plain, multiplied);
+        assert_eq!(mirrored, laid, "a mirrored box lays the same");
+        assert_eq!(around, laid, "a box around the camera lays the same");
+        assert_eq!(missing, shot_plain, "a box beside the square lays {:?}", missing);
+    }
 
     /// The card skins the square as the processor does: bound to a bone that turns it a quarter about the view axis,
     /// moves it aside and lifts it, it lands on the same pixels whichever moves it, and away from where it was.
@@ -1839,7 +1970,7 @@ mod tests {
             let place = |scale: f32, at: [f32; 3]| -> Mat4 { [[scale, 0.0, 0.0, 0.0], [0.0, scale, 0.0, 0.0], [0.0, 0.0, scale, 0.0], [at[0], at[1], at[2], 1.0]] };
             vec![place(1.0, spot(cam, -1.0)), place(0.5, spot(cam, 1.0))]
         };
-        let shot = shoot_with(&state, false, |_| None, None, None, &copies, "copies");
+        let shot = shoot_with(&state, false, |_| None, None, None, &copies, &|_| Vec::new(), "copies");
         let at = |p: [f32; 3]| {
             let (screen, _) = cam.project(p).expect("in front of the camera");
             shot.at(screen.x as u32, screen.y as u32)
@@ -1878,8 +2009,8 @@ mod tests {
             vec![crate::parsers::model::pose::IDENTITY, turn]
         };
         let still = shoot(&state, false, |_| None, "unskinned");
-        let card = shoot_with(&state, false, |_| None, None, Some((&bones, true)), &|_| Vec::new(), "skinned_card");
-        let processor = shoot_with(&state, false, |_| None, None, Some((&bones, false)), &|_| Vec::new(), "skinned_processor");
+        let card = shoot_with(&state, false, |_| None, None, Some((&bones, true)), &|_| Vec::new(), &|_| Vec::new(), "skinned_card");
+        let processor = shoot_with(&state, false, |_| None, None, Some((&bones, false)), &|_| Vec::new(), &|_| Vec::new(), "skinned_processor");
         let differ = |a: &Shot, b: &Shot| a.0.chunks(4).zip(b.0.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 3)).count();
         let total = (WIDTH * HEIGHT) as usize;
         assert!(differ(&card, &processor) < total / 200, "{} pixels differ between the card's and the processor's skinning", differ(&card, &processor));

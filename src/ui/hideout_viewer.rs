@@ -3,7 +3,7 @@
 use crate::parsers::arm::{ArmFile, Direction, Slot, SlotK};
 use crate::parsers::tdt::TdtHeader;
 use crate::ui::links;
-use crate::ui::mesh_preview::{MeshData, MeshPreview, MeshPreviewState, Placed, Turn};
+use crate::ui::mesh_preview::{Decal, MeshData, MeshPreview, MeshPreviewState, Placed, Turn};
 use egui::{Color32, RichText};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -34,6 +34,8 @@ pub struct Hideout {
     pub graphics: Vec<String>,
     /// The room's doodads: each model once, with every place the room puts it.
     pub doodads: Vec<DoodadSet>,
+    /// The room's decals, each a piece of its atlas laid on the ground below it.
+    pub decals: Vec<Decal>,
     /// What could not be drawn, a sentence each.
     pub left_out: Vec<String>,
 }
@@ -125,6 +127,7 @@ impl Hideout {
                 let placements = hideout.place(&arm, &candidates);
                 hideout.build(&candidates, &placements, files);
                 hideout.place_doodads(&arm, files);
+                hideout.place_decals(&arm, files);
             }
             Err(why) => hideout.left_out.push(why),
         }
@@ -133,7 +136,7 @@ impl Hideout {
 
     /// Nothing placed yet, for a note to go in.
     pub fn empty() -> Self {
-        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), left_out: Vec::new() }
+        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), decals: Vec::new(), left_out: Vec::new() }
     }
 
     /// The tile at `path` alone.
@@ -331,6 +334,87 @@ impl Hideout {
     }
 }
 
+/// A decal atlas (`.atlas`): its material, its texture's size in pixels, and its pieces by name, each a square at a corner.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Atlas {
+    pub material: String,
+    pub size: [f32; 2],
+    pub pieces: Vec<(String, [f32; 3])>,
+}
+
+pub fn parse_atlas(text: &str) -> Option<Atlas> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.next().filter(|l| l.to_ascii_lowercase().starts_with("version"))?;
+    let material = lines.next()?.trim_matches('"').to_string();
+    let mut size = lines.next()?.split_whitespace().map(|v| v.parse::<f32>().ok());
+    let size = [size.next()??, size.next()??];
+    let pieces = lines
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let name = words.next()?.to_string();
+            let numbers: Vec<f32> = words.filter_map(|v| v.parse().ok()).collect();
+            Some((name, [*numbers.first()?, *numbers.get(1)?, *numbers.get(2)?]))
+        })
+        .collect();
+    Some(Atlas { material, size, pieces })
+}
+
+/// How a decal's material lays it: multiplying what is below rather than covering it, and taking the scene's light.
+fn decal_blend(material: &str, files: &Files) -> (bool, bool) {
+    let text = (files.one)(material).map(|b| crate::parsers::utils::decode_text_lossy(&b)).unwrap_or_default();
+    let lower = text.to_ascii_lowercase();
+    (lower.contains("forcemultiply"), !lower.contains("disablelighting"))
+}
+
+impl Hideout {
+    /// Lays each of the room's decals on the ground, a piece of its atlas picked by its tag.
+    fn place_decals(&mut self, arm: &ArmFile, files: &Files) {
+        if arm.decals.is_empty() {
+            return;
+        }
+        let heights = self.ground.as_ref().map(Heights::new);
+        let mut atlases: HashMap<String, Option<(Atlas, bool, bool)>> = HashMap::new();
+        let (mut unread, mut untagged) = (0, 0);
+        for (i, decal) in arm.decals.iter().enumerate() {
+            let path = links::normalize(&decal.atlas_file);
+            let atlas = atlases.entry(path.to_ascii_lowercase()).or_insert_with(|| {
+                let atlas = parse_atlas(&crate::parsers::utils::decode_text_lossy(&(files.one)(&path)?))?;
+                let (multiply, lit) = decal_blend(&atlas.material, files);
+                Some((atlas, multiply, lit))
+            });
+            let Some((atlas, multiply, lit)) = atlas.as_ref() else {
+                unread += 1;
+                continue;
+            };
+            let pieces: Vec<&[f32; 3]> = atlas.pieces.iter().filter(|(name, _)| name.eq_ignore_ascii_case(&decal.tag)).map(|(_, p)| p).collect();
+            let Some(&&[px, py, side]) = pieces.get(i.wrapping_mul(2654435761) % pieces.len().max(1)) else {
+                untagged += 1;
+                continue;
+            };
+            let uv = [px / atlas.size[0], py / atlas.size[1], (px + side) / atlas.size[0], (py + side) / atlas.size[1]];
+            let z = heights.as_ref().and_then(|h| h.top(decal.x, decal.y)).unwrap_or(0.0);
+            self.decals.push(Decal { material: atlas.material.clone(), to_world: decal_matrix(decal, z), uv, multiply: *multiply, lit: *lit });
+        }
+        if unread > 0 {
+            self.left_out.push(format!("{} name an atlas this view cannot read.", counted(unread, "decal")));
+        }
+        if untagged > 0 {
+            self.left_out.push(format!("{} name a piece their atlas does not have.", counted(untagged, "decal")));
+        }
+    }
+}
+
+/// How far, in world units, a decal reaches above and below the ground it lies on.
+const DECAL_DEPTH: f32 = 40.0;
+
+/// The box a decal is laid through, as rows acting on a point of the unit cube: across and along the ground by its scale,
+/// turned by its rotation about the up axis, and `DECAL_DEPTH` up and down.
+fn decal_matrix(decal: &crate::parsers::arm::Decal, z: f32) -> crate::parsers::model::pose::Mat4 {
+    let half = decal.scale.abs().max(1.0) * 0.5;
+    let (s, c) = decal.rotation.sin_cos();
+    [[c * half, s * half, 0.0, 0.0], [-s * half, c * half, 0.0, 0.0], [0.0, 0.0, DECAL_DEPTH, 0.0], [decal.x, decal.y, z, 1.0]]
+}
+
 /// A doodad's model as the client builds it from its `.ao`, held still in its bind pose.
 fn doodad_mesh(path: &str, files: &Files) -> Option<MeshData> {
     let mut loader = |p: &str| (files.one)(p);
@@ -511,7 +595,7 @@ impl HideoutViewer {
         match &hideout.ground {
             Some(ground) => {
                 let placed: Vec<Placed> = hideout.doodads.iter().map(|d| Placed { mesh: &d.mesh, at: &d.placed }).collect();
-                MeshPreview::show_placed(ui, id, ground, &placed, preview, materials, wanted)
+                MeshPreview::show_placed(ui, id, ground, &placed, &hideout.decals, preview, materials, wanted)
             }
             None => {
                 ui.add_space(8.0);
@@ -641,6 +725,13 @@ mod tests {
     }
 
     #[test]
+    fn an_atlas_names_its_material_size_and_pieces() {
+        let atlas = parse_atlas("version 2\n\"Art/grunge.mat\"\n512 256\nslime_large 8 0 313\nslime_small 344 0 159\n").unwrap();
+        assert_eq!((atlas.material.as_str(), atlas.size), ("Art/grunge.mat", [512.0, 256.0]));
+        assert_eq!(atlas.pieces[1], ("slime_small".to_string(), [344.0, 0.0, 159.0]));
+    }
+
+    #[test]
     fn a_doodad_turns_about_up_scales_and_stands_at_its_spot() {
         let half = std::f32::consts::FRAC_PI_4;
         for d in [doodad(std::f32::consts::FRAC_PI_2, None, 2.0), doodad(0.0, Some([0.0, 0.0, half.sin(), half.cos()]), 2.0)] {
@@ -669,7 +760,8 @@ mod tests {
         let files = Files { one: &one, many: &many };
         let mut paths: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.ends_with(".hideout")).collect();
         paths.sort();
-        let (mut drawn, mut triangles, mut doodads) = (0, 0, 0);
+        let (mut drawn, mut triangles, mut doodads, mut decals) = (0, 0, 0, 0);
+        let (mut widths, mut turns, mut multiplying, mut lit) = (Vec::new(), Vec::new(), 0, 0);
         for path in &paths {
             let started = std::time::Instant::now();
             let hideout = Hideout::load(path, &files);
@@ -686,18 +778,36 @@ mod tests {
                 assert!(doodad.placed.iter().flatten().flatten().all(|v| v.is_finite()), "{}", doodad.path);
             }
             doodads += copies;
+            decals += hideout.decals.len();
+            for decal in &hideout.decals {
+                assert!(decal.to_world.iter().flatten().all(|v| v.is_finite()), "{}", decal.material);
+                let [x, y, ..] = decal.to_world[0];
+                widths.push(2.0 * x.hypot(y));
+                turns.push(y.atan2(x));
+                multiplying += decal.multiply as usize;
+                lit += decal.lit as usize;
+            }
             println!(
-                "{:<34} {:>4} slots {:>9} tris {:>4} doodads of {:>3} models {:>6} ms  {}",
+                "{:<34} {:>4} slots {:>9} tris {:>4} doodads of {:>3} models {:>4} decals {:>6} ms  {}",
                 hideout.name,
                 slots,
                 tris,
                 copies,
                 hideout.doodads.len(),
+                hideout.decals.len(),
                 started.elapsed().as_millis(),
                 hideout.left_out.join(" ")
             );
         }
-        println!("{} of {} hideouts draw ground, {} triangles and {} doodads in all", drawn, paths.len(), triangles, doodads);
+        println!("{} of {} hideouts draw ground, {} triangles, {} doodads and {} decals in all", drawn, paths.len(), triangles, doodads, decals);
+        let spread = |values: &mut Vec<f32>| {
+            values.sort_by(f32::total_cmp);
+            let at = |q: f32| values.get(((values.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(f32::NAN);
+            format!("least {:.2}, quartiles {:.2} {:.2} {:.2}, most {:.2}", at(0.0), at(0.25), at(0.5), at(0.75), at(1.0))
+        };
+        println!("decal widths: {}", spread(&mut widths));
+        println!("decal turns: {}", spread(&mut turns));
+        println!("{} decals multiply, {} take the light", multiplying, lit);
         assert!(drawn * 10 >= paths.len() * 9, "{drawn} of {}", paths.len());
     }
 }

@@ -118,14 +118,14 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 
 | 파일 | 내용 |
 |---|---|
-| [src/render/mod.rs](src/render/mod.rs) | egui와 무관한 공용 부분: 셰이더 모듈 생성, 오류 스코프(`checked`), 파이프라인 도우미, 클립 깊이 -1~1→0~1 변환(`depth_zero_to_one`) |
+| [src/render/mod.rs](src/render/mod.rs) | egui와 무관한 공용 부분: 셰이더 모듈 생성, 오류 스코프(`checked`), 파이프라인 도우미, 클립 깊이 -1~1→0~1 변환(`depth_zero_to_one`), 4×4 역행렬(`invert`) |
 | [src/render/shader.rs](src/render/shader.rs) | WGSL 조립기. `#include "이름"`(한 셰이더에 한 번만), `#define`, `#ifdef`/`#ifndef`/`#else`/`#endif` |
-| [src/render/shaders/](src/render/shaders/) | WGSL 라이브러리: `colour`, `screen`, `frame`, `material`, `lighting`, `shadow_lookup`과 패스 `mesh`(와이어프레임 `vs_wire`/`fs_wire` 포함), `shadow`, `backdrop`, `ground`, `present`, `effect`(`MODEL`, `MULTISAMPLED` 변형) |
+| [src/render/shaders/](src/render/shaders/) | WGSL 라이브러리: `colour`, `screen`, `frame`, `material`, `lighting`, `shadow_lookup`과 패스 `mesh`(와이어프레임 `vs_wire`/`fs_wire` 포함), `shadow`, `backdrop`, `ground`, `present`, `effect`(`MODEL`, `MULTISAMPLED`, `FLOWN` 변형), `particle_sim`, `particle_sort`, `decal`(`MULTIPLY`, `MULTISAMPLED` 변형) |
 | [src/render/targets.rs](src/render/targets.rs) | 장면 타깃: MSAA 색(Rgba16Float, 선형)과 깊이(Depth32Float, 읽기 가능), 1샘플 resolve 색, 아지랑이용 사본(`copy_behind`) |
 | [src/ui/mesh_preview/gpu.rs](src/ui/mesh_preview/gpu.rs) | 장면 기술(`View` → `Scene`), 카메라·그림자 행렬 |
 | [src/ui/mesh_preview/wgpu_view.rs](src/ui/mesh_preview/wgpu_view.rs) | 미리보기: egui_wgpu `CallbackTrait`, 캐시, 패스 |
 
-- 한 장면은 egui의 `prepare` 단계에서 자체 인코더 명령으로 모두 그립니다: 그림자 맵, 그다음 배경, 모델, 와이어프레임, 바닥을 장면 타깃에. 이어서 이펙트 패스(깊이는 읽기 전용으로 테스트하면서 소프트 파티클용으로 샘플), 아지랑이(`Bend`)가 있으면 그림을 `behind`로 복사한 뒤 마지막 패스. `paint` 단계는 완성된 그림을 egui 프레임에 복사만 합니다(`present`, 이때 화면용 감마 인코딩). 이후 패스(G-buffer, 화면 공간 효과, 후처리, 컴퓨트)는 이 두 단계 사이에 넣습니다.
+- 한 장면은 egui의 `prepare` 단계에서 자체 인코더 명령으로 모두 그립니다: 그림자 맵, 그다음 배경, 모델, 와이어프레임, 바닥을 장면 타깃에. 이어서 데칼 패스, 이펙트 패스(깊이는 읽기 전용으로 테스트하면서 소프트 파티클용으로 샘플), 아지랑이(`Bend`)가 있으면 그림을 `behind`로 복사한 뒤 마지막 패스. `paint` 단계는 완성된 그림을 egui 프레임에 복사만 합니다(`present`, 이때 화면용 감마 인코딩). 이후 패스(G-buffer, 화면 공간 효과, 후처리, 컴퓨트)는 이 두 단계 사이에 넣습니다.
 - 장면 버퍼는 선형 빛(Rgba16Float)이고 1을 넘을 수 있습니다. 톤 곡선(`tonemap`: 0.9까지 그대로, 그 위는 1을 향해 눌림)은 `present`에서 한 번만 겁니다. 게임은 노출을 곱하고 지역의 3D 색 보정 표로 그리는데(`postprocessuber.hlsl`의 `ApplyToneMapping`, `ApplyColorGrading`), 미리보기에는 그 표가 없어서 이 곡선이 대신합니다.
 - 화면 인코딩은 게임의 `OETF_REC709`(sRGB 구간 곡선)이고, 배경·바닥·와이어 색의 선형 변환(`to_linear`)도 그 역함수입니다. sRGB 타깃이 쓰는 곡선과 같습니다.
 - 한 프레임의 미리보기 여러 개는 모두 prepare된 뒤에 paint되므로, 그림마다 슬롯(타깃, 유니폼 버퍼, 바인드 그룹)을 따로 둡니다. 메시(512개)와 머티리얼(128개) 캐시는 공유합니다.
@@ -158,7 +158,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - 모르는 것: `floats`(예: 바다 조각의 690)의 뜻. 높이 오프셋일 수 있으나 쓰지 않습니다. 은신처 장식(`.hideout`의 JSON, 해시로 된 dat 키)은 아직 놓지 않습니다.
 - 이펙트(4단계, 2026-12-19)는 게임의 이펙트 머티리얼처럼 조명을 받습니다.
   - 실제 이펙트 머티리얼 167,437개(`effects`가 들어간 경로의 `.mat`)를 읽어 쓰인 그래프 모듈을 셌습니다(`cargo test --release effect_materials_real_data -- --ignored --nocapture`). 이 조사는 렌더 머티리얼로 읽은 것이라 이미터·중력·바람 같은 모듈이 빠진 것으로 나오지만, 그것들은 업데이트 머티리얼에 있고 `effects::spec::update`가 읽습니다. 그리기 쪽은 `channeltochannel` 11,320, `uv_ctrls` 9,467, `fx_ring_ctrls` 8,114, `lifetimedata_tochannel` 7,944, `utility_muddletexture` 4,624 순입니다.
-  - 조명: 조명을 끄는 모듈(`DisableLighting`, 그래프의 `"lighting_disabled": true`)이 없는 머티리얼은 게임에서 장면의 빛을 받습니다. 실제 데이터에서 98,267개(59%)입니다. 전에는 모두 빛 없이 알베도를 그대로 그렸습니다. 지금은 알베도에 키 라이트(그림자 맵 포함), 필 라이트, 하늘 빛을 Lambert로 곱하고 발광(glow)은 그 뒤에 더합니다(`effect.wgsl`의 `particle_light`). 노멀은 모델 파티클은 모델의 것, 카드는 화면 미분으로 얻은 면 노멀을 카메라 쪽으로 돌린 것입니다. 연기 같은 머티리얼은 `TWEAK_Gloss`·`TWEAK_SpecColour`를 0으로 두어 스페큘러가 없으므로 확산광만 씁니다. 미리보기의 빛 상수는 메시와 같이 `scene_light.wgsl`에 있습니다.
+  - 조명: 조명을 끄는 모듈(`DisableLighting`, 그래프의 `"lighting_disabled": true`)이 없는 머티리얼은 게임에서 장면의 빛을 받습니다. 실제 데이터에서 98,267개(59%)입니다. 전에는 모두 빛 없이 알베도를 그대로 그렸습니다. 지금은 알베도에 키 라이트(그림자 맵 포함), 필 라이트, 하늘 빛을 Lambert로 곱하고 발광(glow)은 그 뒤에 더합니다(`scene_light.wgsl`의 `diffuse_light`, 데칼과 같이 씀). 노멀은 모델 파티클은 모델의 것, 카드는 화면 미분으로 얻은 면 노멀을 카메라 쪽으로 돌린 것입니다. 연기 같은 머티리얼은 `TWEAK_Gloss`·`TWEAK_SpecColour`를 0으로 두어 스페큘러가 없으므로 확산광만 씁니다. 미리보기의 빛 상수는 메시와 같이 `scene_light.wgsl`에 있습니다.
   - `DarkenTex`(Texturing 단계, 램프 전)와 `DarkenTex_PreLight`(조명 직전, 램프 뒤)는 알베도에 `scale`을 곱합니다. 13,261개가 씁니다. 연기는 0.01처럼 아주 어둡게 두고 빛으로 밝힙니다.
   - `PerParticle_AlbedoMulti`: 입자마다 시드를 게임의 SmoothStep(중심, 가파름)에 넣어 최소~최대 사이 값을 알베도에 곱합니다.
   - `Scroll_UVs`(시간 기준): 모든 텍스처 레이어가 읽기 전에 좌표를 옮기므로 레이어마다 자기 타일링을 곱해 스크롤에 더합니다. 정점 알파 기준(`Scroll Over:` 켜짐)은 건너뜁니다.
@@ -175,6 +175,12 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - 컴퓨트나 정점 셰이더의 스토리지 버퍼가 없는 장치(`DownlevelFlags::COMPUTE_SHADERS`, `VERTEX_STORAGE`)에서는 예전처럼 CPU가 카드 정점을 만들고 정렬합니다(`gpu::flies`).
   - 아직 CPU 경로: 모델 파티클과 트레일(리본)은 CPU 닫힌 식 위치를 씁니다. 움직임 방향 카드의 늘어남 길이도 CPU 속도로 정합니다.
   - 아직 없는 것: 게임의 상태를 가진 GPU 파티클(`nodes/gpuparticles.ffx`: 프레임마다 이어서 적분), 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
+- 데칼(6단계, 2026-12-19)은 그림의 깊이로 투영합니다([decal.wgsl](src/render/shaders/decal.wgsl)).
+  - 데칼마다 상자(단위 정육면체 → 월드 행렬)를 인스턴스 하나로 보냅니다(`gpu::DECAL` 32 float: 축 셋과 가운데, 월드 → 상자 역행 셋, 아틀라스 조각의 uv). 정점 셰이더가 `vertex_index`로 정육면체 36개 정점을 만듭니다.
+  - 상자의 먼 면만 그립니다. 프래그먼트에서 `front_facing`으로 고르고(상자 축이 거울상이면 반대), 깊이 비교는 항상 통과입니다. 그래서 카메라가 상자 안에 있어도 픽셀마다 한 번씩만 덮습니다.
+  - 픽셀의 깊이를 읽어(멀티샘플이면 0번 샘플) 화면 좌표와 함께 `frame.unclip`(클립 행렬의 역)으로 월드 점을 되살리고, 상자 좌표로 바꿔 상자 밖이면 버립니다. 미분과 텍스처 샘플은 버리기 전에 합니다. 상자의 위아래 끝(|z| 0.6~1)에서 흐려집니다.
+  - 블렌드 두 가지(`Pipelines::decals`): `ForceAlpha` 같은 알파 데칼은 알파로 덮고(그림의 알파는 그대로), `ForceMultiply` 데칼은 `mix(1, rgb, a)`를 곱합니다. `DisableLighting`이 없는 데칼은 화면 미분 노멀로 `diffuse_light`를 받습니다.
+  - 데칼 머티리얼도 모델 머티리얼과 같은 캐시(`Preview::materials`)로 올립니다. 색 텍스처만 씁니다.
 - wgpu는 잡히지 않은 오류가 나면 프로그램을 끝냅니다. 그래서 파이프라인은 오류 스코프 안에서 만들고, 장치에 오류 처리기를 달아 오류가 나면 미리보기를 소프트웨어로 돌립니다.
 - 행렬은 열 우선, 클립 깊이 -1~1로 만들고 `depth_zero_to_one`으로 바꿉니다. 화면 공간 y와 텍스처 v는 wgpu에서 아래쪽이 양수라서, 그림자 맵 좌표는 `0.5 - y * 0.5`로 읽습니다.
 - egui 0.38은 패널을 `Ui` 안에서만 엽니다(`App::ui`). 테스트에서 패스를 돌릴 때는 `crate::ui::run_ui`를 씁니다. 출력의 텍스처 변경분을 비워야 egui의 디버그 단언에 걸리지 않습니다.
@@ -182,7 +188,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 ### 검증
 
 - `cargo test render::`: 모든 셰이더와 변형을 조립해 naga로 파싱·검증합니다.
-- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 카드의 스키닝이 CPU 스키닝과 같은 픽셀에 그리는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지, 한 모델의 사본 둘이 각자의 행렬(이동·크기)대로 놓이는지, 조명을 받는 카드가 빛으로 밝아지고 `DarkenTex_PreLight`로 어두워지는지, 카드가 날린 입자가 발사 속도와 가속대로 간 자리에 그려지는지, 섞어 그리는 입자를 먼 것부터 그리는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
+- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 카드의 스키닝이 CPU 스키닝과 같은 픽셀에 그리는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지, 한 모델의 사본 둘이 각자의 행렬(이동·크기)대로 놓이는지, 조명을 받는 카드가 빛으로 밝아지고 `DarkenTex_PreLight`로 어두워지는지, 카드가 날린 입자가 발사 속도와 가속대로 간 자리에 그려지는지, 섞어 그리는 입자를 먼 것부터 그리는지, 데칼이 상자 안의 사각형에만 놓이는지(알파, 반투명, 곱하기, 거울상 상자, 카메라를 품은 상자, 빗나간 상자) 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
 - 실제 게임 모델을 OpenGL 경로와 나란히 비교하지 않고 OpenGL 경로를 지웠습니다. 앞으로 그림이 맞는지는 게임 HLSL과 게임 화면을 기준으로 봅니다.
 
 ## 셰이더 구현 순서
@@ -196,7 +202,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 | 3. 두대드 | `.ao`(애니메이션 오브젝트), `.ddt`, `.dlp` | 오브젝트 하나씩 미리보기, 사본 행렬 인스턴싱, 은신처 `.arm` 두대드를 지면 위에 배치(2026-12-19) | 남음: 움직이는 두대드(한 뼈 버퍼에 오프셋), 부착물·머티리얼 오버라이드, `floats`의 뜻, 은신처 장식, 실제 방으로 화면 확인 | `.ao`의 렌더 컴포넌트, 셰이더 캐시의 인스턴싱 정점 셰이더 |
 | 4. 이펙트 | `.epk`, `.pet`, `.trl` | 카드·모델 파티클, 블렌드 3종, 소프트 파티클, 아지랑이, 조명 받는 이펙트(키·필·하늘, 그림자), `DarkenTex`, 입자별 알베도, UV 스크롤, 선형 HDR 출력(2026-12-19) | 남음: `FXLit_Init`·서브서피스, `UV_Ctrls`·`FX_Ring_Ctrls`·`ChannelToChannel` 변형, 트레일 전용 모듈, 디졸브·왜곡, 실제 이펙트로 화면 확인 | `renderer/particles.ffx`, `trails.ffx` |
 | 5. 파티클 | GPU 파티클 | 탄생·수명 곡선은 CPU, 비행(1/60초 재적분, 컬 노이즈 난류, 지면 튕김)·비토닉 정렬·카드 만들기는 컴퓨트와 정점 셰이더(2026-12-19), 없는 장치는 CPU | 남음: 모델 파티클·트레일도 카드에서, 장면 충돌, 전역 바람장, 게임의 반발 계수 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |
-| 6. 레벨 | `.tdt`, `.tgt`, `.tgm`, `.gt`, `.arm` | 은신처 방 하나의 타일 지면과 두대드 | 지면 머티리얼 블렌딩, 조각 타일, `.arm`의 데칼 3D 배치, 물 | `renderer/ground.ffx`, `grass.ffx`, `water.ffx` |
+| 6. 레벨 | `.tdt`, `.tgt`, `.tgm`, `.gt`, `.arm` | 은신처 방 하나의 타일 지면과 두대드, `.arm` 데칼의 깊이 투영(2026-12-19) | 남음: 지면 머티리얼 블렌딩(엔진이 만드는 블렌드 아틀라스), 조각 타일(하위 타일 기록 해독), 물, 실제 방으로 화면 확인 | `renderer/ground.ffx`, `grass.ffx`, `water.ffx` |
 | 7. 씬 | 방 하나를 게임처럼 | 없음 | G-buffer(또는 깊이·노멀 프리패스), 타일 라이트, SSAO, 화면 공간 그림자, 환경(`.env`), 블룸·DoF·SMAA | `tiledlightassign`, `screenspace*`, `postprocessuber` |
 | 8. 월드 | `.dgr` 던전 그래프 → 여러 `.arm` 방 | 2D 그래프·평면도 | 레벨 전체 조립, 스트리밍과 컬링, GI 캐스케이드, 볼류메트릭 | `globalillumination*`, `volumetricfx`, `voxelgrid` |
 

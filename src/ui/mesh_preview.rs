@@ -436,6 +436,42 @@ pub struct Posed {
     pub tangents: Vec<[f32; 4]>,
 }
 
+/// A picture laid on whatever lies inside a box: the box as rows acting on a point of the unit cube (its third axis the one
+/// it is pressed along), the piece of the material's colour texture it shows, and how it blends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decal {
+    pub material: String,
+    pub to_world: crate::parsers::model::pose::Mat4,
+    /// Left, top, right and bottom, as fractions of the texture.
+    pub uv: [f32; 4],
+    /// Multiplies what is below rather than covering it.
+    pub multiply: bool,
+    /// Takes the scene's light, as the ground below it does.
+    pub lit: bool,
+}
+
+/// The card's runs of decals, one a material and blend, `gpu::DECAL` floats a decal.
+fn decal_draws(decals: &[Decal], textured: bool, materials: &Materials, wanted: &mut Vec<String>) -> Vec<gpu::DecalDraw> {
+    let mut draws: Vec<gpu::DecalDraw> = Vec::new();
+    for decal in decals {
+        let Some(material) = materials.get(&decal.material).cloned().flatten().filter(|_| textured) else {
+            if textured && !materials.contains_key(&decal.material) && !wanted.contains(&decal.material) {
+                wanted.push(decal.material.clone());
+            }
+            continue;
+        };
+        let at = match draws.iter().position(|d| Arc::ptr_eq(&d.material, &material) && d.multiply == decal.multiply) {
+            Some(at) => at,
+            None => {
+                draws.push(gpu::DecalDraw { material, multiply: decal.multiply, instances: Vec::new() });
+                draws.len() - 1
+            }
+        };
+        draws[at].instances.extend(gpu::decal_instance(decal));
+    }
+    draws
+}
+
 /// A still model the preview draws at each of its places, matrices whose rows act on a point.
 pub struct Placed<'a> {
     pub mesh: &'a MeshData,
@@ -1125,17 +1161,18 @@ impl MeshPreview {
 
     /// The mesh as `motion` moves it, with its bones drawn over it when asked; the camera still frames the bind pose.
     pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_all(ui, id, mesh, motion, &[], state, materials, wanted);
+        Self::show_all(ui, id, mesh, motion, &[], &[], state, materials, wanted);
     }
 
     /// The mesh with other still models standing around it, each at its places. Only the graphics card draws those;
     /// the software picture and picking see the mesh alone.
-    pub fn show_placed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, placed: &[Placed], state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_all(ui, id, mesh, None, placed, state, materials, wanted);
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_placed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, placed: &[Placed], decals: &[Decal], state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+        Self::show_all(ui, id, mesh, None, placed, decals, state, materials, wanted);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn show_all(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, placed: &[Placed], state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+    fn show_all(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, placed: &[Placed], decals: &[Decal], state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
         let pose = motion.and_then(|m| m.pose).filter(|_| mesh.is_skinned());
@@ -1333,6 +1370,7 @@ impl MeshPreview {
                     .filter(|p| !p.at.is_empty() && !p.mesh.indices.is_empty())
                     .map(|p| gpu::Extra { mesh: p.mesh, draws: extra_draws(p.mesh, state.textured, lit, dark, materials, wanted), placed: p.at })
                     .collect(),
+                decals: decal_draws(decals, state.textured, materials, wanted),
             };
             if gpu::draw(&painter, view) {
                 if state.bones {

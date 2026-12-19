@@ -24,6 +24,8 @@ struct Frame {
     backdrop_bottom: vec4<f32>,
     // The wireframe's linear colour and its opacity.
     wire: vec4<f32>,
+    // Screen (x, y from -1 to 1, depth from 0 to 1) back to the world: the inverse of `clip`.
+    unclip: mat4x4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

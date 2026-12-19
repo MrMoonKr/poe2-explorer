@@ -86,6 +86,39 @@ pub(super) struct View<'a> {
     pub skinning: Option<&'a [Mat4]>,
     /// Other still models drawn with this one, each as many times as it has places.
     pub extras: Vec<Extra<'a>>,
+    pub decals: Vec<DecalDraw>,
+}
+
+/// Floats per decal on the card: the box's axes and centre, the rows that take a world point into the box, then its piece
+/// of the texture and whether it takes the light.
+pub(super) const DECAL: usize = 32;
+
+/// Decals of one material and blend.
+pub(super) struct DecalDraw {
+    pub material: Arc<Material>,
+    pub multiply: bool,
+    pub instances: Vec<f32>,
+}
+
+/// One decal as the card reads it: the box from the unit cube to the world, and back.
+pub(super) fn decal_instance(decal: &super::Decal) -> [f32; DECAL] {
+    let m = decal.to_world;
+    let axes = [[m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]];
+    let centre = [m[3][0], m[3][1], m[3][2]];
+    // The inverse of the axes, as rows: each row's dot with a world point less the centre is that point's place along the axis.
+    let det = dot(axes[0], super::cross(axes[1], axes[2]));
+    let inverse = if det.abs() < 1e-12 { [[0.0; 3]; 3] } else { [super::cross(axes[1], axes[2]), super::cross(axes[2], axes[0]), super::cross(axes[0], axes[1])].map(|r| r.map(|v| v / det)) };
+    let mut out = [0.0; DECAL];
+    for i in 0..3 {
+        out[i * 4..i * 4 + 3].copy_from_slice(&axes[i]);
+        out[16 + i * 4..16 + i * 4 + 3].copy_from_slice(&inverse[i]);
+        out[16 + i * 4 + 3] = -dot(inverse[i], centre);
+    }
+    out[3] = decal.lit as u8 as f32;
+    out[12..15].copy_from_slice(&centre);
+    out[15] = 1.0;
+    out[28..32].copy_from_slice(&decal.uv);
+    out
 }
 
 /// A still model drawn once at each of `placed`, matrices whose rows act on a point.
@@ -126,6 +159,7 @@ pub(super) struct Scene {
     pub effects: Option<EffectScene>,
     /// The bone matrices of this pose, when the card skins the first batch's mesh.
     pub bones: Option<Vec<Mat4>>,
+    pub decals: Vec<DecalDraw>,
 }
 
 pub(super) struct Geometry {
@@ -231,6 +265,7 @@ pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> S
         ground,
         effects: view.effects,
         bones: view.skinning.map(|m| m.to_vec()),
+        decals: view.decals,
     }
 }
 
