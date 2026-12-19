@@ -18,6 +18,10 @@ const STILL: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 pub const VERTEX: usize = 12;
 /// Floats per model particle: colour, life, seed and atlas cell, then its centre and the model's three axes.
 pub const INSTANCE: usize = 19;
+/// Floats per particle the graphics card moves itself: its start and age, its launch and emitter, its card, colour and the rest.
+pub const PARTICLE: usize = 20;
+/// Floats per emitter's motion as the graphics card plays it: acceleration and drag, wind and turbulence, then whether it bounces.
+pub const PHYSICS: usize = 12;
 
 /// Where the animation is: the clip, its length, and seconds since it started, counted across loops.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,6 +84,11 @@ pub struct Sprite {
     pub face: Face,
     /// The model drawn in place of the card, and how it is turned and sized before it faces the way the card would.
     pub mesh: Option<(usize, [[f32; 3]; 3])>,
+    /// Where it was born, how it was sent, its age in seconds and its emitter, for the graphics card to fly it there again.
+    pub start: [f32; 3],
+    pub launch: [f32; 3],
+    pub age: f32,
+    pub emitter: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -106,6 +115,13 @@ pub struct Frame {
     pub batches: Vec<Batch>,
     pub particles: usize,
     pub time: f32,
+    /// Each emitter's motion, `PHYSICS` floats each, by emitter.
+    pub physics: Vec<f32>,
+}
+
+/// One emitter's motion as the card plays it: what `flight` follows, plus the turbulence and the ground it bounces off.
+fn physics(e: &Emitter) -> [f32; PHYSICS] {
+    [e.accel[0], e.accel[1], e.accel[2], e.drag, e.wind[0], e.wind[1], e.wind[2], e.turbulence, e.floor as u8 as f32, 0.0, 0.0, 0.0]
 }
 
 fn mix64(mut z: u64) -> u64 {
@@ -478,6 +494,10 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
                     cell: look.flipbook.map_or(cell, |fl| (f * fl[0] * fl[1]).floor().min(fl[0] * fl[1] - 1.0)),
                     face: e.face,
                     mesh: mesh.map(|(m, turned)| (m, turned.map(|row| std::array::from_fn(|j| row[j] * k[j])))),
+                    start: add(at, look.lift),
+                    launch: v0,
+                    age,
+                    emitter: ei as u32,
                 };
                 if sprite.half[0] > 1e-3 && sprite.colour[3] * sprite.fade > 1e-3 && particles < MAX_SPRITES {
                     particles += 1;
@@ -534,7 +554,8 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
         }
     }
     poses.forget(clock, keep);
-    Frame { batches: b.batches, particles, time: now as f32 }
+    let physics = effects.emitters.iter().flat_map(physics).collect();
+    Frame { batches: b.batches, particles, time: now as f32, physics }
 }
 
 /// One batch's run of vertices, or of instances of one particle model.
@@ -561,8 +582,43 @@ fn vertex(out: &mut Vec<f32>, p: [f32; 3], uv: [f32; 2], colour: [f32; 4], fade:
     out.extend_from_slice(&[fade, seed, cell]);
 }
 
+/// The cards the graphics card flies and turns itself, `PARTICLE` floats each, a run a batch, unsorted.
+/// The last float of each is its run's number, by which the card sorts them.
+#[derive(Default)]
+pub struct Particles {
+    pub data: Vec<f32>,
+    pub runs: Vec<Run>,
+}
+
+pub fn particles(frame: &Frame) -> Particles {
+    let mut out = Particles::default();
+    for (bi, batch) in frame.batches.iter().enumerate() {
+        let first = out.data.len() / PARTICLE;
+        let group = out.runs.len() as f32;
+        for s in batch.sprites.iter().filter(|s| s.mesh.is_none()) {
+            let face = match s.face {
+                Face::Camera => 0.0,
+                Face::Motion => 1.0,
+                Face::Ground => 2.0,
+            };
+            out.data.extend_from_slice(&[s.start[0], s.start[1], s.start[2], s.age]);
+            out.data.extend_from_slice(&[s.launch[0], s.launch[1], s.launch[2], s.emitter as f32]);
+            out.data.extend_from_slice(&[s.half[0], s.half[1], s.roll, face]);
+            out.data.extend_from_slice(&s.colour);
+            out.data.extend_from_slice(&[s.fade, s.seed, s.cell, group]);
+        }
+        let count = out.data.len() / PARTICLE - first;
+        if count > 0 {
+            out.runs.push(Run { batch: bi, first, count, model: None });
+        }
+    }
+    out
+}
+
 /// The frame as triangles facing a camera that looks along `fwd` from `eye`, its screen axes `right` and `up`.
-pub fn triangles(frame: &Frame, meshes: &[ParticleMesh], right: [f32; 3], up: [f32; 3], fwd: [f32; 3], eye: [f32; 3]) -> Pieces {
+/// `cards` false leaves the plain cards out, for the graphics card to make from `particles`.
+#[allow(clippy::too_many_arguments)]
+pub fn triangles(frame: &Frame, meshes: &[ParticleMesh], right: [f32; 3], up: [f32; 3], fwd: [f32; 3], eye: [f32; 3], cards: bool) -> Pieces {
     let Pieces { vertices: mut out, mut instances, mut runs } = Pieces::default();
     let mut model_vertices = 0;
     for (bi, batch) in frame.batches.iter().enumerate() {
@@ -605,6 +661,9 @@ pub fn triangles(frame: &Frame, meshes: &[ParticleMesh], right: [f32; 3], up: [f
                 list.extend_from_slice(&[s.fade, s.seed, s.cell]);
                 list.extend_from_slice(&s.centre);
                 (0..3).for_each(|i| list.extend_from_slice(&axis(i)));
+                continue;
+            }
+            if !cards {
                 continue;
             }
             let corner = |sx: f32, sy: f32| add(s.centre, add(scale(x, sx * s.half[0]), scale(y, sy * s.half[1])));
@@ -657,10 +716,10 @@ mod tests {
     #[test]
     fn a_model_particle_is_drawn_as_its_triangles_at_the_particle_size() {
         let doubled = STILL.map(|row| row.map(|v| v * 2.0));
-        let sprite = Sprite { centre: [10.0, 0.0, -50.0], half: [20.0; 2], roll: 0.0, motion: [0.0; 3], colour: [1.0; 4], fade: 1.0, seed: 0.5, cell: -1.0, face: Face::Ground, mesh: Some((0, doubled)) };
-        let frame = Frame { batches: vec![Batch { look: 0, blend: Blend::Additive, cells: [1.0, 1.0], sprites: vec![sprite], ribbons: Vec::new() }], particles: 1, time: 0.0 };
+        let sprite = Sprite { centre: [10.0, 0.0, -50.0], half: [20.0; 2], roll: 0.0, motion: [0.0; 3], colour: [1.0; 4], fade: 1.0, seed: 0.5, cell: -1.0, face: Face::Ground, mesh: Some((0, doubled)), start: [0.0; 3], launch: [0.0; 3], age: 0.0, emitter: 0 };
+        let frame = Frame { batches: vec![Batch { look: 0, blend: Blend::Additive, cells: [1.0, 1.0], sprites: vec![sprite], ribbons: Vec::new() }], particles: 1, time: 0.0, physics: Vec::new() };
         let meshes = [ParticleMesh { corners: vec![([1.0, 0.0, 0.0], [1.0, 0.0]), ([0.0, 1.0, 0.0], [0.0, 1.0]), ([0.0, 0.0, -3.0], [0.0, 0.0])], normals: vec![[0.0, 0.0, 1.0]; 3] }];
-        let pieces = triangles(&frame, &meshes, [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, -500.0, -50.0]);
+        let pieces = triangles(&frame, &meshes, [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, -500.0, -50.0], true);
         assert!(pieces.vertices.is_empty());
         assert_eq!((pieces.instances.len(), pieces.runs[0].count, pieces.runs[0].model), (INSTANCE, 1, Some(0)));
         let i = &pieces.instances;

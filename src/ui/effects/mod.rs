@@ -681,7 +681,7 @@ mod tests {
             for step in 0..30 {
                 let clock = sim::Clock { clip, length, looping: true, now: 1.0 + step as f64 / 30.0 };
                 let frame = sim::frame(effects, skeleton, &clock, &mut poses);
-                let _ = sim::triangles(&frame, &effects.meshes, [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, -500.0, -100.0]);
+                let _ = sim::triangles(&frame, &effects.meshes, [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, -500.0, -100.0], true);
                 count = frame.particles;
             }
             let spent = timer.elapsed().as_secs_f64() / 30.0;

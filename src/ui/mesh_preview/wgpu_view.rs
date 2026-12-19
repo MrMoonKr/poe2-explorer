@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use super::{Material, MeshTexture};
 use crate::render::{self, targets::SceneTargets, wgpu, PipelineParts, DEPTH_FORMAT, SCENE_FORMAT};
 use crate::ui::effects::look::{Bend, Blend, MAX_LAYERS, MAX_TEXTURES};
-use crate::ui::effects::sim::{INSTANCE, VERTEX};
+use crate::ui::effects::sim::{INSTANCE, PARTICLE, PHYSICS, VERTEX};
 use crate::ui::effects::ParticleMesh;
 use crate::ui::material_viewer::{Shading, SurfaceMap};
 use eframe::egui::{self, Rect};
@@ -39,6 +39,8 @@ struct Shared {
     failed: Option<String>,
     /// The device skins meshes itself, so a skinned mesh is sent in its bind pose with its bone matrices.
     skins: bool,
+    /// The device flies, sorts and makes particle cards itself, so each particle is sent as its birth.
+    flies: bool,
     meshes: HashMap<u64, Option<u64>>,
 }
 
@@ -62,7 +64,11 @@ pub fn install(state: &egui_wgpu::RenderState, ctx: &egui::Context) {
     let status = Status::default();
     let preview = Preview::new(state, status.clone());
     match &preview.pipelines {
-        Ok(pipelines) => lock(&status).skins = pipelines.skinned.is_some(),
+        Ok(pipelines) => {
+            let mut shared = lock(&status);
+            shared.skins = pipelines.skinned.is_some();
+            shared.flies = pipelines.flight.is_some();
+        }
         Err(problem) => lock(&status).failed = Some(problem.clone()),
     }
     // wgpu ends the program on an error nobody catches; one here is reported and the preview falls back to software instead.
@@ -78,6 +84,11 @@ pub fn install(state: &egui_wgpu::RenderState, ctx: &egui::Context) {
 /// Whether the card moves skinned meshes by their bones itself.
 pub(super) fn skins(ctx: &egui::Context) -> bool {
     status(ctx).is_some_and(|s| lock(&s).skins)
+}
+
+/// Whether the card flies, sorts and makes particle cards itself.
+pub(super) fn flies(ctx: &egui::Context) -> bool {
+    status(ctx).is_some_and(|s| lock(&s).flies)
 }
 
 /// Why the graphics card cannot draw the preview, once that is known.
@@ -373,13 +384,103 @@ impl Stream {
         if data.is_empty() {
             return None;
         }
-        if self.buffer.as_ref().is_none_or(|b| b.size() < data.len() as u64) {
-            let size = (data.len() as u64).next_power_of_two().max(256);
-            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some(self.label), size, usage: self.usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
-        }
-        let buffer = self.buffer.as_ref()?;
+        let buffer = self.reserve(device, data.len() as u64);
         queue.write_buffer(buffer, 0, data);
         Some(buffer)
+    }
+
+    /// A buffer of at least `size` bytes, its contents whatever the card leaves there.
+    fn reserve(&mut self, device: &wgpu::Device, size: u64) -> &wgpu::Buffer {
+        if self.buffer.as_ref().is_none_or(|b| b.size() < size) {
+            let size = size.next_power_of_two().max(256);
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some(self.label), size, usage: self.usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+        }
+        self.buffer.as_ref().expect("just made")
+    }
+}
+
+/// The flight's settings, as `particle_sim.wgsl` reads them.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FlightSettings {
+    eye: [f32; 4],
+    count: [u32; 4],
+}
+
+/// Bytes per particle's flight, and between one sort step's settings and the next.
+const FLIGHT_STRIDE: u64 = 32;
+const SORT_STRIDE: u64 = 256;
+
+fn storage_entry(binding: u32, visibility: wgpu::ShaderStages, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None }, count: None }
+}
+
+fn bound(buffer: &wgpu::Buffer, size: u64) -> wgpu::BindingResource<'_> {
+    wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: wgpu::BufferSize::new(size) })
+}
+
+/// What flies particles on the card: the flight, the sort into drawing order, and the cards made from them by blend.
+struct FlightPipelines {
+    simulate: wgpu::ComputePipeline,
+    begin: wgpu::ComputePipeline,
+    sort: wgpu::ComputePipeline,
+    flight_layout: wgpu::BindGroupLayout,
+    order_layout: wgpu::BindGroupLayout,
+    /// Group 2 of the flown cards: the effect's settings, then the particles, their flights and their order.
+    cards_layout: wgpu::BindGroupLayout,
+    cards: [wgpu::RenderPipeline; 3],
+}
+
+impl FlightPipelines {
+    fn new(device: &wgpu::Device, groups: [&wgpu::BindGroupLayout; 3], blends: &[wgpu::BlendState; 3], samples: u32) -> Result<Self, String> {
+        let [frame_layout, material_layout, inputs_layout] = groups;
+        let (compute, vertex, fragment) = (wgpu::ShaderStages::COMPUTE, wgpu::ShaderStages::VERTEX, wgpu::ShaderStages::FRAGMENT);
+        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
+        let flight_layout = layout("preview particle flight", &[uniform_entry(0, compute, false), storage_entry(1, compute, true), storage_entry(2, compute, true), storage_entry(3, compute, false)]);
+        let order_layout = layout("preview particle order", &[uniform_entry(0, compute, true), storage_entry(1, compute, true), storage_entry(2, compute, true), storage_entry(3, compute, false)]);
+        let cards_layout = layout("preview flown cards", &[uniform_entry(0, fragment, true), storage_entry(1, vertex, true), storage_entry(2, vertex, true), storage_entry(3, vertex, true)]);
+        let pipeline_layout = |label, groups: &[&wgpu::BindGroupLayout]| {
+            let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &groups, immediate_size: 0 })
+        };
+        let compute_pipeline = |module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, entry: &'static str| {
+            render::checked(device, &format!("the particle {} pipeline", entry), || {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(entry), layout: Some(layout), module, entry_point: Some(entry), compilation_options: Default::default(), cache: None })
+            })
+        };
+        let flight_module = render::module(device, "particle_sim", &[])?;
+        let order_module = render::module(device, "particle_sort", &[])?;
+        let flight_pipeline_layout = pipeline_layout("preview particle flight", &[&flight_layout]);
+        let order_pipeline_layout = pipeline_layout("preview particle order", &[&order_layout]);
+        let simulate = compute_pipeline(&flight_module, &flight_pipeline_layout, "simulate")?;
+        let begin = compute_pipeline(&order_module, &order_pipeline_layout, "begin")?;
+        let sort = compute_pipeline(&order_module, &order_pipeline_layout, "sort")?;
+        let cards_pipeline_layout = pipeline_layout("preview flown cards", &[frame_layout, material_layout, &cards_layout, inputs_layout]);
+        let defines: &[&str] = if samples > 1 { &["FLOWN", "MULTISAMPLED"] } else { &["FLOWN"] };
+        let module = render::module(device, "effect", defines)?;
+        let made: Result<Vec<_>, String> = blends
+            .iter()
+            .map(|blend| {
+                render::pipeline(
+                    device,
+                    PipelineParts {
+                        label: "preview flown cards",
+                        layout: &cards_pipeline_layout,
+                        module: &module,
+                        vertex_entry: "vs_main",
+                        fragment_entry: "fs_main",
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        buffers: &[],
+                        target: Some((SCENE_FORMAT, Some(*blend))),
+                        depth: Some(render::depth(wgpu::CompareFunction::Less, false)),
+                        cull: None,
+                        samples,
+                    },
+                )
+            })
+            .collect();
+        let cards = made?.try_into().map_err(|_| "three blends make three pipelines".to_string())?;
+        Ok(Self { simulate, begin, sort, flight_layout, order_layout, cards_layout, cards })
     }
 }
 
@@ -411,6 +512,13 @@ struct Slot {
     bones: Stream,
     /// The matrix of every copy of every model in the picture.
     placed: Stream,
+    /// The particles the card flies, each emitter's motion, where each flight ends, the drawing order and the sort's steps.
+    flown: Stream,
+    physics: Stream,
+    flights: Stream,
+    order: Stream,
+    sort_steps: Stream,
+    flight_settings: wgpu::Buffer,
 }
 
 struct Pipelines {
@@ -427,6 +535,8 @@ struct Pipelines {
     bones_layout: wgpu::BindGroupLayout,
     /// Cards then models, each by `blend_mode`.
     effects: [[wgpu::RenderPipeline; 3]; 2],
+    /// Particles flown on the card, where it has compute shaders and reads storage buffers while placing vertices.
+    flight: Option<FlightPipelines>,
     ground: wgpu::RenderPipeline,
     backdrop: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
@@ -724,6 +834,8 @@ impl Pipelines {
             made?.try_into().map_err(|_| "three blends make three pipelines".to_string())
         };
         let effects = [effects(false)?, effects(true)?];
+        let flies = skins && state.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) && device.limits().max_storage_buffers_per_shader_stage >= 3;
+        let flight = if flies { Some(FlightPipelines::new(device, [&frame_layout, &material_layout, &inputs_layout], &blends, samples)?) } else { None };
 
         let shadow_map = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -771,6 +883,7 @@ impl Pipelines {
         let white = white.create_view(&Default::default());
         let plain = material_group(device, &material_layout, &material_sampler, [&white, &white, &white, &white]);
         Ok(Self {
+            flight,
             still,
             skinned,
             bones_layout,
@@ -850,6 +963,12 @@ impl Slot {
             models: None,
             bones: Stream::new("preview bones", wgpu::BufferUsages::STORAGE),
             placed: Stream::new("preview copies", wgpu::BufferUsages::VERTEX),
+            flown: Stream::new("preview flown particles", wgpu::BufferUsages::STORAGE),
+            physics: Stream::new("preview particle physics", wgpu::BufferUsages::STORAGE),
+            flights: Stream::new("preview particle flights", wgpu::BufferUsages::STORAGE),
+            order: Stream::new("preview particle order", wgpu::BufferUsages::STORAGE),
+            sort_steps: Stream::new("preview particle sort", wgpu::BufferUsages::UNIFORM),
+            flight_settings: uniform_buffer(device, "preview particle flight", std::mem::size_of::<FlightSettings>() as u64),
         }
     }
 }
@@ -1182,12 +1301,66 @@ impl Preview {
         }
 
         // Each draw that has what it draws from, with its settings at its own offset and its textures.
+        // The particles the card flies: each flown to now, then all put in drawing order, before any is drawn.
+        let particle_count = effects.particles.len() / PARTICLE;
+        let flown = match pipelines.flight.as_ref() {
+            Some(flight) if particle_count > 0 && effects.physics.len() >= PHYSICS && effects.draws.iter().any(|d| d.flown) => {
+                let padded = particle_count.next_power_of_two();
+                let (n, padded_bytes) = (particle_count as u64, padded as u64 * 4);
+                let particles = picture.flown.write(device, queue, bytemuck::cast_slice(&effects.particles)).cloned().expect("there are particles");
+                let physics = picture.physics.write(device, queue, bytemuck::cast_slice(&effects.physics)).cloned().expect("there is physics");
+                let flights = picture.flights.reserve(device, n * FLIGHT_STRIDE).clone();
+                let order = picture.order.reserve(device, padded_bytes).clone();
+                // The bitonic network's steps: for each block size, each partner distance down to one.
+                let mut steps: Vec<[u32; 4]> = Vec::new();
+                let mut k = 2;
+                while k <= padded {
+                    let mut j = k / 2;
+                    while j > 0 {
+                        steps.push([j as u32, k as u32, particle_count as u32, 0]);
+                        j /= 2;
+                    }
+                    k *= 2;
+                }
+                let mut step_bytes = vec![0u8; SORT_STRIDE as usize * steps.len().max(1)];
+                for (i, step) in steps.iter().enumerate() {
+                    step_bytes[i * SORT_STRIDE as usize..i * SORT_STRIDE as usize + 16].copy_from_slice(bytemuck::bytes_of(step));
+                }
+                let step_buffer = picture.sort_steps.write(device, queue, &step_bytes).cloned().expect("at least one step");
+                let settings = FlightSettings { eye: with(scene.eye, effects.time), count: [particle_count as u32, 0, 0, 0] };
+                queue.write_buffer(&picture.flight_settings, 0, bytemuck::bytes_of(&settings));
+                let group = |layout: &wgpu::BindGroupLayout, first: wgpu::BindingResource, second: wgpu::BindingResource, third: wgpu::BindingResource, fourth: wgpu::BindingResource| {
+                    let entries = [first, second, third, fourth].into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect::<Vec<_>>();
+                    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview particles"), layout, entries: &entries })
+                };
+                let flight_group = group(&flight.flight_layout, picture.flight_settings.as_entire_binding(), bound(&physics, (effects.physics.len() * 4) as u64), bound(&particles, n * PARTICLE as u64 * 4), bound(&flights, n * FLIGHT_STRIDE));
+                let order_group = group(&flight.order_layout, bound(&step_buffer, 16), bound(&particles, n * PARTICLE as u64 * 4), bound(&flights, n * FLIGHT_STRIDE), bound(&order, padded_bytes));
+                let workgroups = |count: usize| count.div_ceil(64) as u32;
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("preview particles"), timestamp_writes: None });
+                    pass.set_pipeline(&flight.simulate);
+                    pass.set_bind_group(0, &flight_group, &[]);
+                    pass.dispatch_workgroups(workgroups(particle_count), 1, 1);
+                    pass.set_pipeline(&flight.begin);
+                    pass.set_bind_group(0, &order_group, &[0]);
+                    pass.dispatch_workgroups(workgroups(padded), 1, 1);
+                    pass.set_pipeline(&flight.sort);
+                    for i in 0..steps.len() {
+                        pass.set_bind_group(0, &order_group, &[(i as u64 * SORT_STRIDE) as u32]);
+                        pass.dispatch_workgroups(workgroups(padded), 1, 1);
+                    }
+                }
+                Some((flight, particles, flights, order, n, padded_bytes))
+            }
+            _ => None,
+        };
         let card_count = effects.vertices.len() / VERTEX;
         let instance_count = effects.instances.len() / INSTANCE;
         let mut settings = Vec::new();
         let mut planned = Vec::new();
         for (draw, units) in effects.draws.iter().zip(&effect_units) {
             let what = match draw.model {
+                _ if draw.flown => flown.as_ref().filter(|_| draw.count > 0 && draw.first + draw.count <= particle_count).map(|_| None),
                 None if cards.is_some() && draw.count > 0 && draw.first + draw.count <= card_count => Some(None),
                 Some(model) if instances.is_some() && draw.count > 0 && draw.first + draw.count <= instance_count => {
                     let models = picture.models.as_ref();
@@ -1217,6 +1390,15 @@ impl Preview {
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &settings_buffer, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<EffectUniform>() as u64) }),
             }],
         });
+        let flown_group = flown.as_ref().map(|(flight, particles, flights, order, n, padded_bytes)| {
+            let entries = [
+                wgpu::BindGroupEntry { binding: 0, resource: bound(&settings_buffer, std::mem::size_of::<EffectUniform>() as u64) },
+                wgpu::BindGroupEntry { binding: 1, resource: bound(particles, n * PARTICLE as u64 * 4) },
+                wgpu::BindGroupEntry { binding: 2, resource: bound(flights, n * FLIGHT_STRIDE) },
+                wgpu::BindGroupEntry { binding: 3, resource: bound(order, *padded_bytes) },
+            ];
+            (*flight, device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview flown cards"), layout: &flight.cards_layout, entries: &entries }))
+        });
         let inputs = picture.inputs.as_ref().expect("made with the targets");
         let corners = picture.models.as_ref().and_then(|m| m.corners.as_ref());
 
@@ -1238,6 +1420,15 @@ impl Preview {
             pass.set_bind_group(0, &picture.frame_group, &[]);
             pass.set_bind_group(3, inputs, &[]);
             for (draw, range, group, at) in these {
+                if draw.flown {
+                    let Some((flight, cards_group)) = &flown_group else { continue };
+                    pass.set_pipeline(&flight.cards[blend_mode(draw)]);
+                    pass.set_bind_group(1, group, &[]);
+                    pass.set_bind_group(2, cards_group, &[*at]);
+                    let (first, count) = (draw.first as u32 * 6, draw.count as u32 * 6);
+                    pass.draw(first..first + count, 0..1);
+                    continue;
+                }
                 pass.set_pipeline(&pipelines.effects[range.is_some() as usize][blend_mode(draw)]);
                 pass.set_bind_group(1, group, &[]);
                 pass.set_bind_group(2, &settings_group, &[*at]);
@@ -1305,8 +1496,8 @@ mod tests {
             vertices.extend_from_slice(&[1.0, 0.0, -1.0]);
         }
         assert_eq!(vertices.len(), 6 * VERTEX);
-        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, blend, look, cells: [1.0, 1.0], textures: Vec::new() };
-        EffectScene { vertices, instances: Vec::new(), models: Arc::from(Vec::new()), draws: vec![draw], time: 0.0 }
+        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, flown: false, blend, look, cells: [1.0, 1.0], textures: Vec::new() };
+        EffectScene { vertices, instances: Vec::new(), particles: Vec::new(), physics: Vec::new(), models: Arc::from(Vec::new()), draws: vec![draw], time: 0.0 }
     }
 
     /// Draws a red square facing the camera, with its wireframe and effects if asked for, and reads back what egui's frame would get.
@@ -1488,6 +1679,82 @@ mod tests {
 
 
     /// A soft card reads the depth it is tested against, and haze reads the picture behind it; both must pass validation.
+    /// One particle for the card to fly: born at `start`, sent at `launch`, `age` seconds ago, a camera-facing card `half` across.
+    fn particle(start: [f32; 3], launch: [f32; 3], age: f32, half: f32, colour: [f32; 4]) -> Vec<f32> {
+        let mut p = vec![start[0], start[1], start[2], age, launch[0], launch[1], launch[2], 0.0, half, half, 0.0, 0.0];
+        p.extend_from_slice(&colour);
+        p.extend_from_slice(&[1.0, 0.5, -1.0, 0.0]);
+        assert_eq!(p.len(), PARTICLE);
+        p
+    }
+
+    fn flown(particles: Vec<f32>, accel: [f32; 3], blend: Blend) -> EffectScene {
+        let count = particles.len() / PARTICLE;
+        let physics = vec![accel[0], accel[1], accel[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let draw = gpu::EffectDraw { first: 0, count, model: None, flown: true, blend, look: Look { lit: false, ..Look::default() }, cells: [1.0, 1.0], textures: Vec::new() };
+        EffectScene { vertices: Vec::new(), instances: Vec::new(), particles, physics, models: Arc::from(Vec::new()), draws: vec![draw], time: 5.0 }
+    }
+
+    fn device_flies(state: &egui_wgpu::RenderState) -> bool {
+        let flies = Pipelines::new(state, 1).is_ok_and(|p| p.flight.is_some());
+        if !flies {
+            eprintln!("this card does not fly particles; skipped");
+        }
+        flies
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn the_card_flies_a_particle_where_its_launch_and_pull_take_it() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        if !device_flies(&state) {
+            return;
+        }
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        let at = |cam: &Camera, side: f32, rise: f32| [0, 1, 2].map(|k| cam.right[k] * side + cam.up[k] * rise - cam.fwd[k]);
+        // Sent right at 2 a second and pulled up at 1.2 a second squared, for 1.5 seconds: 3 across and 1.35 up.
+        let scene = |cam: &Camera| {
+            let launch = cam.right.map(|v| v * 2.0);
+            Some(flown(particle(at(cam, -1.5, -0.5), launch, 1.5, 0.3, [0.0, 1.0, 0.0, 1.0]), cam.up.map(|v| v * 1.2), Blend::Additive))
+        };
+        let plain = shoot(&state, false, |_| None, "flown_plain");
+        let shot = shoot(&state, false, scene, "flown");
+        let pixel = |shot: &Shot, p: [f32; 3]| {
+            let (screen, _) = cam.project(p).expect("in front of the camera");
+            shot.at(screen.x as u32, screen.y as u32)
+        };
+        let (landed, before) = (pixel(&shot, at(&cam, 1.5, 0.85)), pixel(&plain, at(&cam, 1.5, 0.85)));
+        assert!(landed[1] > before[1] + 40, "where it should land is {:?}, without it {:?}", landed, before);
+        assert_eq!(pixel(&shot, at(&cam, -1.5, -0.5)), pixel(&plain, at(&cam, -1.5, -0.5)), "it stayed where it was born");
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn the_card_draws_blended_particles_farthest_first() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        if !device_flies(&state) {
+            return;
+        }
+        // The near red card comes first and the far green one last: drawn as they come the green would cover the red.
+        let scene = |cam: &Camera| {
+            let near = cam.fwd.map(|v| -v * 2.0);
+            let far = cam.fwd.map(|v| -v * 0.5);
+            let mut both = particle(near, [0.0; 3], 0.0, 0.8, [1.0, 0.0, 0.0, 1.0]);
+            both.extend(particle(far, [0.0; 3], 0.0, 0.8, [0.0, 1.0, 0.0, 1.0]));
+            Some(flown(both, [0.0; 3], Blend::Alpha))
+        };
+        let shot = shoot(&state, false, scene, "flown_sorted");
+        let middle = shot.at(WIDTH / 2, HEIGHT / 2);
+        assert!(middle[0] > middle[1] + 80, "the middle is {:?}: the far card was drawn over the near one", middle);
+    }
+
     #[test]
     #[ignore = "needs a graphics card"]
     fn a_lit_card_takes_the_light_and_its_darkening() {

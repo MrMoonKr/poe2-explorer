@@ -3,6 +3,8 @@
 // remapped by a sampled curve and written into albedo, alpha or glow. Writes linear colour.
 // MODEL: the model variant, whose vertices are a model's corners placed by each particle.
 // MULTISAMPLED: the picture's depth has more than one sample a pixel.
+// FLOWN: the cards the graphics card flies itself (`particle_sim`), made here from each particle, six corners a card,
+// in the order `particle_sort` left them.
 // A material whose graphs leave lighting on has its albedo lit as the game lights a particle with no specular
 // (its TWEAK_Gloss and TWEAK_SpecColour at zero): the key light with its shadow, the fill and the sky. Glow is added after.
 #include "frame"
@@ -51,6 +53,12 @@ struct Effect {
 @group(1) @binding(4) var layer3: texture_2d<f32>;
 
 @group(2) @binding(0) var<uniform> effect: Effect;
+#ifdef FLOWN
+#include "particle"
+@group(2) @binding(1) var<storage, read> particles: array<Particle>;
+@group(2) @binding(2) var<storage, read> flights: array<Flight>;
+@group(2) @binding(3) var<storage, read> order: array<u32>;
+#endif
 
 // The picture as drawn before the haze, and its depth.
 @group(3) @binding(0) var behind: texture_2d<f32>;
@@ -104,6 +112,51 @@ fn vs_main(
     return out;
 }
 #else
+#ifdef FLOWN
+// A card's corners as `effects::sim::triangles` lays them: two triangles, x then y from -1 to 1.
+const CORNERS = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> EffectOut {
+    let i = order[index / 6u];
+    let p = particles[i];
+    let flight = flights[i];
+    let corner = CORNERS[index % 6u];
+    let centre = flight.centre.xyz;
+    let right = normalize(frame.across.xyz);
+    let up = normalize(frame.rise.xyz);
+    let c = cos(p.card.z);
+    let s = sin(p.card.z);
+    var x = right * c + up * s;
+    var y = up * c - right * s;
+    let face = i32(p.card.w + 0.5);
+    if (face == 2) {
+        x = vec3<f32>(c, s, 0.0);
+        y = vec3<f32>(-s, c, 0.0);
+    } else if (face == 1) {
+        // Stretched along its motion across the screen, turned about it toward the camera.
+        let fwd = normalize(centre - frame.eye.xyz);
+        let flat = flight.velocity.xyz - fwd * dot(flight.velocity.xyz, fwd);
+        if (length(flat) < 1e-3) {
+            x = right;
+            y = up;
+        } else {
+            y = normalize(flat);
+            x = normalize(cross(fwd, y));
+        }
+    }
+    let world = centre + x * (corner.x * p.card.x) + y * (corner.y * p.card.y);
+    var out: EffectOut;
+    out.uv = vec2<f32>(0.5 + 0.5 * corner.x, 0.5 - 0.5 * corner.y);
+    out.colour = p.colour;
+    out.extra = p.extra.xyz;
+    out.centre = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.world = world;
+    out.normal = vec3<f32>(0.0);
+    out.position = frame.clip * vec4<f32>(world, 1.0);
+    return out;
+}
+#else
 @vertex
 fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) colour: vec4<f32>, @location(3) extra: vec3<f32>) -> EffectOut {
     var out: EffectOut;
@@ -116,6 +169,7 @@ fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @locati
     out.position = frame.clip * vec4<f32>(position, 1.0);
     return out;
 }
+#endif
 #endif
 
 fn sample_layer(i: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {

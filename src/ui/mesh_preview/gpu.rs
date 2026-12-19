@@ -33,6 +33,8 @@ pub(super) struct EffectDraw {
     pub count: usize,
     /// The particle model each instance in the run is drawn as, or `None` for a run of card vertices.
     pub model: Option<usize>,
+    /// A run of `particles` the card flies, sorts and turns into cards itself, rather than card vertices.
+    pub flown: bool,
     pub blend: Blend,
     pub look: Look,
     pub cells: [f32; 2],
@@ -43,6 +45,9 @@ pub(super) struct EffectDraw {
 pub(super) struct EffectScene {
     pub vertices: Vec<f32>,
     pub instances: Vec<f32>,
+    /// Cards the card flies itself, `effects::sim::PARTICLE` floats each, and each emitter's motion, `PHYSICS` floats each.
+    pub particles: Vec<f32>,
+    pub physics: Vec<f32>,
     pub models: Arc<[ParticleMesh]>,
     pub draws: Vec<EffectDraw>,
     pub time: f32,
@@ -150,6 +155,11 @@ pub(super) fn problem(ctx: &egui::Context) -> Option<String> {
         return Some("the window is not drawn with wgpu".to_string());
     }
     super::wgpu_view::problem(ctx)
+}
+
+/// Whether the card flies, sorts and turns particle cards itself, so the caller can send each particle's birth instead of its cards.
+pub(super) fn flies(ctx: &egui::Context) -> bool {
+    super::wgpu_view::flies(ctx)
 }
 
 /// Whether the card moves a skinned mesh by its bones itself, so the caller can send the bind pose and the bone matrices.

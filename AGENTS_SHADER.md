@@ -157,7 +157,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - 실제 데이터(93개 은신처)에서 두대드 4,838개를 놓습니다. 지면 밖에 놓이는 것(바다 조각, 조각 타일이 빠진 방)은 높이 0으로 두고 "Left out"에 수를 적습니다. 읽지 못하는 `.ao`(모델이 없는 표식 등)도 종류 수를 적습니다.
   - 모르는 것: `floats`(예: 바다 조각의 690)의 뜻. 높이 오프셋일 수 있으나 쓰지 않습니다. 은신처 장식(`.hideout`의 JSON, 해시로 된 dat 키)은 아직 놓지 않습니다.
 - 이펙트(4단계, 2026-12-19)는 게임의 이펙트 머티리얼처럼 조명을 받습니다.
-  - 실제 이펙트 머티리얼 167,437개(`effects`가 들어간 경로의 `.mat`)를 읽어 쓰인 그래프 모듈을 셌습니다(`cargo test --release effect_materials_real_data -- --ignored --nocapture`). 빠진 모듈 대부분은 이미터·중력·바람 같은 시뮬레이션(5단계)이고, 그리기 쪽은 `channeltochannel` 11,320, `uv_ctrls` 9,467, `fx_ring_ctrls` 8,114, `lifetimedata_tochannel` 7,944, `utility_muddletexture` 4,624 순입니다.
+  - 실제 이펙트 머티리얼 167,437개(`effects`가 들어간 경로의 `.mat`)를 읽어 쓰인 그래프 모듈을 셌습니다(`cargo test --release effect_materials_real_data -- --ignored --nocapture`). 이 조사는 렌더 머티리얼로 읽은 것이라 이미터·중력·바람 같은 모듈이 빠진 것으로 나오지만, 그것들은 업데이트 머티리얼에 있고 `effects::spec::update`가 읽습니다. 그리기 쪽은 `channeltochannel` 11,320, `uv_ctrls` 9,467, `fx_ring_ctrls` 8,114, `lifetimedata_tochannel` 7,944, `utility_muddletexture` 4,624 순입니다.
   - 조명: 조명을 끄는 모듈(`DisableLighting`, 그래프의 `"lighting_disabled": true`)이 없는 머티리얼은 게임에서 장면의 빛을 받습니다. 실제 데이터에서 98,267개(59%)입니다. 전에는 모두 빛 없이 알베도를 그대로 그렸습니다. 지금은 알베도에 키 라이트(그림자 맵 포함), 필 라이트, 하늘 빛을 Lambert로 곱하고 발광(glow)은 그 뒤에 더합니다(`effect.wgsl`의 `particle_light`). 노멀은 모델 파티클은 모델의 것, 카드는 화면 미분으로 얻은 면 노멀을 카메라 쪽으로 돌린 것입니다. 연기 같은 머티리얼은 `TWEAK_Gloss`·`TWEAK_SpecColour`를 0으로 두어 스페큘러가 없으므로 확산광만 씁니다. 미리보기의 빛 상수는 메시와 같이 `scene_light.wgsl`에 있습니다.
   - `DarkenTex`(Texturing 단계, 램프 전)와 `DarkenTex_PreLight`(조명 직전, 램프 뒤)는 알베도에 `scale`을 곱합니다. 13,261개가 씁니다. 연기는 0.01처럼 아주 어둡게 두고 빛으로 밝힙니다.
   - `PerParticle_AlbedoMulti`: 입자마다 시드를 게임의 SmoothStep(중심, 가파름)에 넣어 최소~최대 사이 값을 알베도에 곱합니다.
@@ -165,6 +165,16 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - sRGB 레이어 텍스처는 `pow 2.2` 대신 `to_linear`(게임의 OETF 역함수)로 풉니다. 이펙트마다 걸던 밝기 어깨(0.7 위를 누르던 것)를 없앴고, 선형 빛을 그대로 내보내 `present`의 톤 곡선 한 번만 받습니다.
   - 그림자 맵은 그릴 모델이 없어도 조명이 켜져 있으면 지웁니다. 이펙트도 읽기 때문입니다.
   - 아직 없는 것: `FXLit_Init`(SpecGlossPbr 조명 모델, 알베도·발광 덮어쓰기, 서브서피스 투과), `DarkenTex_ByAlpha`, `UV_Ctrls`, `FX_Ring_Ctrls`, `ChannelToChannel`의 나머지 변형, `LifetimeData_ToChannel`, 디졸브·왜곡의 나머지, 트레일 전용 모듈.
+- 파티클(5단계, 2026-12-19)은 그래픽 카드가 날리고, 정렬하고, 카드로 만듭니다.
+  - CPU(`effects::sim::frame`)는 지금처럼 언제 어떤 입자가 태어나는지, 크기·색·알파·회전 같은 수명 곡선을 계산합니다. 입자마다 태어난 자리(`start`), 발사 속도(`launch`), 나이, 이미터 번호도 남깁니다. `sim::particles`가 이것을 입자당 20 float(`PARTICLE`)로, 이미터의 움직임을 12 float(`PHYSICS`: 가속과 저항, 바람과 난류, 지면 튕김)로 보냅니다.
+  - 컴퓨트 `particle_sim.wgsl`의 `simulate`가 입자마다 태어난 때부터 지금까지 1/60초 간격(최대 1,200걸음)으로 다시 적분합니다. 매 프레임 처음부터 같은 걸음으로 적분하므로 멈추거나 되감아도 같은 그림이 나옵니다. 걸음 안에서는 일정한 힘에 대한 정확한 해(가속에 밀리고 저항으로 바람 쪽으로 끌림)를 써서 CPU의 `flight`와 같은 결과를 냅니다. 그 위에 CPU 닫힌 식으로는 안 되던 것을 더합니다:
+    - 난류: 사인 장의 컬(curl noise)로 발산 없이 도는 바람. 저항이 있으면 바람에 더하고, 없으면 그 속도의 10%로 입자를 실어 나릅니다(근사).
+    - 지면 튕김(`bouncegroundbox`·`bouncegroundsphere`): z > 0(지면 아래, 위가 -z)로 가면 지면에 놓고 수직 속도를 0.35배로 뒤집고 수평 속도를 0.7배로 줄입니다. 반발 계수는 게임 값을 아직 모릅니다.
+  - `particle_sort.wgsl`: 비토닉 정렬로 (런 번호, 카메라에서 먼 순)으로 그리기 순서(`order`)를 만듭니다. 2의 거듭제곱으로 채운 길이에서 단계마다 디스패치 하나씩(설정은 256바이트 간격 동적 오프셋), 한 컴퓨트 패스 안에서 돌립니다. 런마다 입자가 붙어 있으므로 한 버퍼를 한 번 정렬하면 런마다 정렬됩니다.
+  - `effect.wgsl`의 `FLOWN` 변형이 정점 번호로 정렬된 입자를 읽어 카드 모서리 여섯 개를 만듭니다(카메라를 향함, 지면에 누움, 움직임 방향으로 늘어남). 그룹 2에 이펙트 설정과 입자·비행·순서 스토리지 버퍼를 함께 둡니다(바인드 그룹이 4개까지라서).
+  - 컴퓨트나 정점 셰이더의 스토리지 버퍼가 없는 장치(`DownlevelFlags::COMPUTE_SHADERS`, `VERTEX_STORAGE`)에서는 예전처럼 CPU가 카드 정점을 만들고 정렬합니다(`gpu::flies`).
+  - 아직 CPU 경로: 모델 파티클과 트레일(리본)은 CPU 닫힌 식 위치를 씁니다. 움직임 방향 카드의 늘어남 길이도 CPU 속도로 정합니다.
+  - 아직 없는 것: 게임의 상태를 가진 GPU 파티클(`nodes/gpuparticles.ffx`: 프레임마다 이어서 적분), 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
 - wgpu는 잡히지 않은 오류가 나면 프로그램을 끝냅니다. 그래서 파이프라인은 오류 스코프 안에서 만들고, 장치에 오류 처리기를 달아 오류가 나면 미리보기를 소프트웨어로 돌립니다.
 - 행렬은 열 우선, 클립 깊이 -1~1로 만들고 `depth_zero_to_one`으로 바꿉니다. 화면 공간 y와 텍스처 v는 wgpu에서 아래쪽이 양수라서, 그림자 맵 좌표는 `0.5 - y * 0.5`로 읽습니다.
 - egui 0.38은 패널을 `Ui` 안에서만 엽니다(`App::ui`). 테스트에서 패스를 돌릴 때는 `crate::ui::run_ui`를 씁니다. 출력의 텍스처 변경분을 비워야 egui의 디버그 단언에 걸리지 않습니다.
@@ -172,7 +182,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 ### 검증
 
 - `cargo test render::`: 모든 셰이더와 변형을 조립해 naga로 파싱·검증합니다.
-- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 카드의 스키닝이 CPU 스키닝과 같은 픽셀에 그리는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지, 한 모델의 사본 둘이 각자의 행렬(이동·크기)대로 놓이는지, 조명을 받는 카드가 빛으로 밝아지고 `DarkenTex_PreLight`로 어두워지는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
+- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 카드의 스키닝이 CPU 스키닝과 같은 픽셀에 그리는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지, 한 모델의 사본 둘이 각자의 행렬(이동·크기)대로 놓이는지, 조명을 받는 카드가 빛으로 밝아지고 `DarkenTex_PreLight`로 어두워지는지, 카드가 날린 입자가 발사 속도와 가속대로 간 자리에 그려지는지, 섞어 그리는 입자를 먼 것부터 그리는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
 - 실제 게임 모델을 OpenGL 경로와 나란히 비교하지 않고 OpenGL 경로를 지웠습니다. 앞으로 그림이 맞는지는 게임 HLSL과 게임 화면을 기준으로 봅니다.
 
 ## 셰이더 구현 순서
@@ -185,7 +195,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 | 2. 스킨 메시 | `.sm`/`.smd`, `.ast` | GPU 스키닝(뼈 행렬 스토리지 버퍼, 정점별 뼈·가중치), 포즈마다 뼈 행렬만 업로드, CPU 포즈는 필요할 때만(2026-12-19) | 남음: 뼈별 UV·알파 팔레트, 실제 애니메이션으로 화면 확인 | `renderer/skinning.ffx` |
 | 3. 두대드 | `.ao`(애니메이션 오브젝트), `.ddt`, `.dlp` | 오브젝트 하나씩 미리보기, 사본 행렬 인스턴싱, 은신처 `.arm` 두대드를 지면 위에 배치(2026-12-19) | 남음: 움직이는 두대드(한 뼈 버퍼에 오프셋), 부착물·머티리얼 오버라이드, `floats`의 뜻, 은신처 장식, 실제 방으로 화면 확인 | `.ao`의 렌더 컴포넌트, 셰이더 캐시의 인스턴싱 정점 셰이더 |
 | 4. 이펙트 | `.epk`, `.pet`, `.trl` | 카드·모델 파티클, 블렌드 3종, 소프트 파티클, 아지랑이, 조명 받는 이펙트(키·필·하늘, 그림자), `DarkenTex`, 입자별 알베도, UV 스크롤, 선형 HDR 출력(2026-12-19) | 남음: `FXLit_Init`·서브서피스, `UV_Ctrls`·`FX_Ring_Ctrls`·`ChannelToChannel` 변형, 트레일 전용 모듈, 디졸브·왜곡, 실제 이펙트로 화면 확인 | `renderer/particles.ffx`, `trails.ffx` |
-| 5. 파티클 | GPU 파티클 | CPU 시뮬레이션(`effects::sim`) | 컴퓨트 셰이더 시뮬레이션과 정렬, 바람 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |
+| 5. 파티클 | GPU 파티클 | 탄생·수명 곡선은 CPU, 비행(1/60초 재적분, 컬 노이즈 난류, 지면 튕김)·비토닉 정렬·카드 만들기는 컴퓨트와 정점 셰이더(2026-12-19), 없는 장치는 CPU | 남음: 모델 파티클·트레일도 카드에서, 장면 충돌, 전역 바람장, 게임의 반발 계수 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |
 | 6. 레벨 | `.tdt`, `.tgt`, `.tgm`, `.gt`, `.arm` | 은신처 방 하나의 타일 지면과 두대드 | 지면 머티리얼 블렌딩, 조각 타일, `.arm`의 데칼 3D 배치, 물 | `renderer/ground.ffx`, `grass.ffx`, `water.ffx` |
 | 7. 씬 | 방 하나를 게임처럼 | 없음 | G-buffer(또는 깊이·노멀 프리패스), 타일 라이트, SSAO, 화면 공간 그림자, 환경(`.env`), 블룸·DoF·SMAA | `tiledlightassign`, `screenspace*`, `postprocessuber` |
 | 8. 월드 | `.dgr` 던전 그래프 → 여러 `.arm` 방 | 2D 그래프·평면도 | 레벨 전체 조립, 스트리밍과 컬링, GI 캐스케이드, 볼류메트릭 | `globalillumination*`, `volumetricfx`, `voxelgrid` |

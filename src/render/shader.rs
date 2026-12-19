@@ -26,11 +26,14 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("backdrop", include_str!("shaders/backdrop.wgsl")),
     ("present", include_str!("shaders/present.wgsl")),
     ("effect", include_str!("shaders/effect.wgsl")),
+    ("particle", include_str!("shaders/particle.wgsl")),
+    ("particle_sim", include_str!("shaders/particle_sim.wgsl")),
+    ("particle_sort", include_str!("shaders/particle_sort.wgsl")),
 ];
 
 /// Shaders the renderer compiles on their own, as opposed to files only ever pulled into others.
 #[cfg(test)]
-pub const ENTRY_POINTS: &[&str] = &["mesh", "shadow", "ground", "backdrop", "present", "effect"];
+pub const ENTRY_POINTS: &[&str] = &["mesh", "shadow", "ground", "backdrop", "present", "effect", "particle_sim", "particle_sort"];
 
 fn source(name: &str) -> Option<&'static str> {
     LIBRARY.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)
@@ -134,7 +137,7 @@ mod tests {
         for name in ["mesh", "shadow"] {
             check(name, &["SKINNED"]).unwrap_or_else(|e| panic!("{} (skinned):\n{}", name, e));
         }
-        for defines in [&["MODEL"][..], &["MULTISAMPLED"], &["MODEL", "MULTISAMPLED"]] {
+        for defines in [&["MODEL"][..], &["MULTISAMPLED"], &["MODEL", "MULTISAMPLED"], &["FLOWN"], &["FLOWN", "MULTISAMPLED"]] {
             check("effect", defines).unwrap_or_else(|e| panic!("effect {:?}:\n{}", defines, e));
         }
     }
