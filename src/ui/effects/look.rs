@@ -97,6 +97,13 @@ pub struct Look {
     pub chains: bool,
     /// Fades where the particle nears what lies behind it: the gap in world units, then the smoothstep's centre and steepness.
     pub soft_particle: Option<[f32; 3]>,
+    /// The scene's lights fall on its albedo, as on every effect material whose graphs do not turn lighting off.
+    pub lit: bool,
+    /// What albedo is multiplied by before the colour ramp (`DarkenTex`) and after it, just before lighting (`DarkenTex_PreLight`).
+    pub darken: [f32; 2],
+    /// Each particle's albedo times a number between the first two, picked by its seed through the game's smoothstep
+    /// with the last two as centre and steepness (`PerParticle_AlbedoMulti`).
+    pub vary: Option<[f32; 4]>,
 }
 
 impl Default for Look {
@@ -127,6 +134,9 @@ impl Default for Look {
             bend: None,
             chains: false,
             soft_particle: None,
+            lit: true,
+            darken: [1.0; 2],
+            vary: None,
         }
     }
 }
@@ -146,6 +156,8 @@ pub struct Instance {
     params: HashMap<String, Value>,
     /// The blend the module's graph forces on the material.
     blend: Option<String>,
+    /// The module's graph turns the scene's lighting off (`lighting_disabled`).
+    unlit: bool,
 }
 
 fn as_f32(v: &Value) -> Option<f32> {
@@ -227,6 +239,7 @@ fn vibrance(value: f32, colour: [f32; 3]) -> [f32; 3] {
 struct Graph {
     params: HashMap<String, Value>,
     blend: Option<String>,
+    unlit: bool,
 }
 
 /// Each graph module's own parameter values, read once per load.
@@ -248,7 +261,8 @@ impl Graphs {
             let nodes = doc.as_ref().and_then(|d| d.get("nodes")).and_then(Value::as_array);
             let params = nodes.into_iter().flatten().filter_map(|n| Some((n.get("custom_parameter")?.as_str()?.to_string(), n.pointer("/parameters/0")?.clone()))).collect();
             let blend = doc.as_ref().and_then(|d| d.get("overriden_blend_mode")).and_then(Value::as_str).map(str::to_string);
-            Graph { params, blend }
+            let unlit = doc.as_ref().and_then(|d| d.get("lighting_disabled")).and_then(Value::as_bool).unwrap_or(false);
+            Graph { params, blend, unlit }
         })
     }
 
@@ -260,7 +274,7 @@ impl Graphs {
             .filter_map(|g| {
                 let parent = g.get("parent")?.as_str()?;
                 let graph = self.defaults(parent, loader);
-                let (mut params, blend) = (graph.params.clone(), graph.blend.clone());
+                let (mut params, blend, unlit) = (graph.params.clone(), graph.blend.clone(), graph.unlit);
                 for custom in g.get("custom_parameters").and_then(Value::as_array).into_iter().flatten() {
                     let (Some(name), Some(own)) = (custom.get("name").and_then(Value::as_str), custom.pointer("/parameters/0")) else { continue };
                     // A parameter written as `{}` was left at zero, except a curve, which the file then does not carry.
@@ -271,7 +285,7 @@ impl Graphs {
                     params.insert(name.to_string(), own.clone());
                 }
                 let name = parent.rsplit('/').next().unwrap_or(parent).trim_end_matches(".fxgraph").to_ascii_lowercase();
-                Some(Instance { name, params, blend })
+                Some(Instance { name, params, blend, unlit })
             })
             .collect()
     }
@@ -288,7 +302,6 @@ fn luminance(c: [f32; 3]) -> f32 {
 /// Graph modules that change nothing this view draws.
 const QUIET: &[&str] = &[
     "disablezwrites",
-    "disablelighting",
     "cameradepthbias",
     "zbias",
     "renderorder_01",
@@ -307,7 +320,6 @@ const QUIET: &[&str] = &[
     "utility_muddleflowtex",
     "fxlit_init",
     "hdr",
-    "nolighting",
     "renderorder_03",
     "sss_fromalbedo",
     "environmentcolor_overridesss",
@@ -316,9 +328,7 @@ const QUIET: &[&str] = &[
     "trail_uvselect",
     "shimmer",
     "6ptlighting",
-    "darkentex",
     "darkentex_byalpha",
-    "darkentex_prelight",
     "muddletex_byalpha",
     "alpha_traildistance_mask",
     "alpha_trailgradient_mask",
@@ -349,7 +359,12 @@ impl Look {
         let mut layers = Vec::new();
         let (mut warps, mut shadow_only, mut liquid) = (false, false, false);
         let (mut blur, mut shimmering, mut shimmer) = (None, false, 1.0);
+        // How far the material's coordinates move a second before any layer reads them (`Scroll_UVs`).
+        let mut uv_scroll = [0.0f32; 2];
         for (at, g) in instances.iter().enumerate() {
+            if g.unlit {
+                look.lit = false;
+            }
             // Saturation and hue shifts, which this view does not draw.
             if g.name.starts_with("mask_") && g.uint("Operation on Channel") > 7 {
                 look.skipped.push(g.name.clone());
@@ -387,6 +402,20 @@ impl Look {
             };
             match g.name.as_str() {
                 "forceadditive" => look.blend = Blend::Additive,
+                "disablelighting" | "nolighting" => look.lit = false,
+                "darkentex" => look.darken[0] *= g.float("scale"),
+                "darkentex_prelight" => look.darken[1] *= g.float("scale"),
+                "perparticle_albedomulti" => {
+                    let [low, high] = g.floats::<2>("00. Min & Max Variance");
+                    let [centre, steepness] = g.floats::<2>("01. Variance Steepness");
+                    look.vary = Some([low, high, centre, steepness]);
+                }
+                // Over vertex alpha rather than time, which the particles here do not carry.
+                "scroll_uvs" if g.uint("Scroll Over:") != 0 => look.skipped.push(g.name.clone()),
+                "scroll_uvs" => {
+                    let speed = g.floats::<2>("00. Scrolling Speed");
+                    uv_scroll = [uv_scroll[0] + speed[0], uv_scroll[1] + speed[1]];
+                }
                 "forceaddablend" => look.blend = Blend::Premultiplied,
                 "forcealpha" | "forcedownscaledalphablend" | "forcenozwritealphablend" => look.blend = Blend::Alpha,
                 "basiccolour" | "basiccolourlod" | "dielectricspecgloss" => {
@@ -623,6 +652,10 @@ impl Look {
         } else {
             None
         };
+        // The coordinates every texture is read at moved, so each layer's own tiling scales the move.
+        for layer in layers.iter_mut().filter(|l| l.texture.is_some()) {
+            layer.scroll = std::array::from_fn(|i| layer.scroll[i] + uv_scroll[i] * layer.tiling[i]);
+        }
         let mut textures = 0;
         look.layers = layers
             .into_iter()
@@ -662,7 +695,7 @@ mod tests {
     use super::*;
 
     fn instance(name: &str, params: &str) -> Instance {
-        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap(), blend: None }
+        Instance { name: name.to_string(), params: serde_json::from_str(params).unwrap(), blend: None, unlit: false }
     }
 
     #[test]
@@ -690,6 +723,29 @@ mod tests {
         assert!((ramp[RAMP - 1][0] - 10.0).abs() < 1e-3 && (ramp[RAMP - 1][2] - 5.0).abs() < 1e-3);
         assert_eq!(ramp[0], [0.0; 3]);
         assert_eq!(look.skipped, vec!["warp_tunnel".to_string()]);
+    }
+
+    #[test]
+    fn lighting_darkening_variance_and_scrolling_come_from_their_modules() {
+        let texture = r#"{"Texture": {"path": "Art/n.dds"}, "Channel to Affect": {"value": 1}, "UV Tiling": {"value": [2.0, 2.0, 1.0, 1.0]}}"#;
+        let look = Look::from_instances(&[
+            instance("mask_texturestatic", texture),
+            instance("darkentex", r#"{"scale": {"value": 0.5}}"#),
+            instance("darkentex_prelight", r#"{"scale": {"value": 0.01}}"#),
+            instance("perparticle_albedomulti", r#"{"00. Min & Max Variance": {"value": [0.2, 0.8]}, "01. Variance Steepness": {"value": [0.5, 0.3]}}"#),
+            instance("scroll_uvs", r#"{"00. Scrolling Speed": {"value": [0.25, -1.0]}, "Scroll Over:": {"value": false}}"#),
+        ]);
+        assert!(look.lit);
+        assert_eq!(look.darken, [0.5, 0.01]);
+        assert_eq!(look.vary, Some([0.2, 0.8, 0.5, 0.3]));
+        // Moved before the layer reads them, the coordinates' scroll is tiled with the layer.
+        assert_eq!(look.layers[0].scroll, [0.5, -1.0]);
+        assert!(look.skipped.is_empty(), "{:?}", look.skipped);
+        assert!(!Look::from_instances(&[instance("disablelighting", "{}")]).lit);
+        let graph_unlit = Instance { unlit: true, ..instance("hdr", "{}") };
+        assert!(!Look::from_instances(&[graph_unlit]).lit);
+        let over_alpha = Look::from_instances(&[instance("scroll_uvs", r#"{"Scroll Over:": {"value": true}}"#)]);
+        assert_eq!(over_alpha.skipped, vec!["scroll_uvs".to_string()]);
     }
 
     #[test]
@@ -748,7 +804,7 @@ mod tests {
 
     #[test]
     fn a_graph_that_forces_a_blend_sets_it_or_leaves_the_material_out() {
-        let forcing = |name: &str, mode: &str| Instance { name: name.to_string(), params: HashMap::new(), blend: Some(mode.to_string()) };
+        let forcing = |name: &str, mode: &str| Instance { name: name.to_string(), params: HashMap::new(), blend: Some(mode.to_string()), unlit: false };
         assert_eq!(Look::from_instances(&[forcing("forcepremulalphablend", "PremultipliedAlphaBlend")]).blend, Blend::Premultiplied);
         let blur = Look::from_instances(&[forcing("blur_centerobject", "Shimmer")]);
         assert_eq!((blur.left_out, blur.bend, blur.skipped.len()), (None, Some(Bend::Blur(100.0)), 0));
@@ -814,5 +870,61 @@ mod tests {
         let power = 2.0 / 0.9 - 1.0;
         assert!((smooth_step(0.5, 2.0, 0.1) - 2.0 * 0.25_f32.powf(power)).abs() < 1e-5);
         assert_eq!(smooth_step(3.0, 2.0, 0.1), 1.0);
+    }
+}
+
+#[cfg(test)]
+mod survey {
+    use super::*;
+
+    /// `cargo test --release effect_materials_real_data -- --ignored --nocapture`: what the effect materials use that this view skips.
+    #[test]
+    #[ignore]
+    fn effect_materials_real_data() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let mut paths: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.ends_with(".mat") && p.to_ascii_lowercase().contains("effects")).collect();
+        paths.sort();
+        println!("reading {} materials", paths.len());
+        // All at once, a bundle each, then the graphs one by one as they come up.
+        let read: HashMap<String, Vec<u8>> = paths.iter().cloned().zip(crate::bundles::extract::extract_many(&paths, &index, reader.as_ref(), steam.as_ref())).filter_map(|(p, b)| Some((p.to_ascii_lowercase(), b?))).collect();
+        let mut loader = |p: &str| {
+            read.get(&p.to_ascii_lowercase()).cloned().or_else(|| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref())))
+        };
+        let mut graphs = Graphs { defaults: HashMap::new() };
+        let (mut skipped, mut left, mut bends, mut chains, mut done, mut lit, mut darkened) = (HashMap::<String, usize>::new(), HashMap::<&str, usize>::new(), 0, 0, 0, 0, 0);
+        let mut modules = HashMap::<String, usize>::new();
+        for path in &paths {
+            let Some(doc) = read_json(path, &mut loader) else { continue };
+            let instances = graphs.instances(&doc, &mut loader);
+            for i in &instances {
+                *modules.entry(i.name.clone()).or_default() += 1;
+            }
+            let look = Look::from_instances(&instances);
+            done += 1;
+            for s in look.skipped.iter().collect::<std::collections::HashSet<_>>() {
+                *skipped.entry(s.clone()).or_default() += 1;
+            }
+            if let Some(why) = look.left_out {
+                *left.entry(why).or_default() += 1;
+            }
+            bends += look.bend.is_some() as usize;
+            chains += look.chains as usize;
+            lit += (look.lit && look.bend.is_none()) as usize;
+            darkened += (look.darken != [1.0; 2]) as usize;
+        }
+        println!("{done} of {} effect materials read; {lit} lit, {darkened} darkened, {bends} bend, {chains} chain into trails", paths.len());
+        let mut left: Vec<_> = left.into_iter().collect();
+        left.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        println!("left out: {left:?}");
+        let mut skipped: Vec<_> = skipped.into_iter().collect();
+        skipped.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for (name, n) in skipped.iter().take(60) {
+            println!("skipped {n:>6} {name}");
+        }
+        let mut modules: Vec<_> = modules.into_iter().collect();
+        modules.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for (name, n) in modules.iter().take(80) {
+            println!("module {n:>6} {name}");
+        }
     }
 }

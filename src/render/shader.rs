@@ -18,6 +18,7 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("frame", include_str!("shaders/frame.wgsl")),
     ("material", include_str!("shaders/material.wgsl")),
     ("lighting", include_str!("shaders/lighting.wgsl")),
+    ("scene_light", include_str!("shaders/scene_light.wgsl")),
     ("skin", include_str!("shaders/skin.wgsl")),
     ("mesh", include_str!("shaders/mesh.wgsl")),
     ("shadow", include_str!("shaders/shadow.wgsl")),

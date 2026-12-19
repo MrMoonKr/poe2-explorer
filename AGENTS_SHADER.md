@@ -128,9 +128,9 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 - 한 장면은 egui의 `prepare` 단계에서 자체 인코더 명령으로 모두 그립니다: 그림자 맵, 그다음 배경, 모델, 와이어프레임, 바닥을 장면 타깃에. 이어서 이펙트 패스(깊이는 읽기 전용으로 테스트하면서 소프트 파티클용으로 샘플), 아지랑이(`Bend`)가 있으면 그림을 `behind`로 복사한 뒤 마지막 패스. `paint` 단계는 완성된 그림을 egui 프레임에 복사만 합니다(`present`, 이때 화면용 감마 인코딩). 이후 패스(G-buffer, 화면 공간 효과, 후처리, 컴퓨트)는 이 두 단계 사이에 넣습니다.
 - 장면 버퍼는 선형 빛(Rgba16Float)이고 1을 넘을 수 있습니다. 톤 곡선(`tonemap`: 0.9까지 그대로, 그 위는 1을 향해 눌림)은 `present`에서 한 번만 겁니다. 게임은 노출을 곱하고 지역의 3D 색 보정 표로 그리는데(`postprocessuber.hlsl`의 `ApplyToneMapping`, `ApplyColorGrading`), 미리보기에는 그 표가 없어서 이 곡선이 대신합니다.
 - 화면 인코딩은 게임의 `OETF_REC709`(sRGB 구간 곡선)이고, 배경·바닥·와이어 색의 선형 변환(`to_linear`)도 그 역함수입니다. sRGB 타깃이 쓰는 곡선과 같습니다.
-- 한 프레임의 미리보기 여러 개는 모두 prepare된 뒤에 paint되므로, 그림마다 슬롯(타깃, 유니폼 버퍼, 바인드 그룹)을 따로 둡니다. 메시(8개)와 머티리얼(128개) 캐시는 공유합니다.
+- 한 프레임의 미리보기 여러 개는 모두 prepare된 뒤에 paint되므로, 그림마다 슬롯(타깃, 유니폼 버퍼, 바인드 그룹)을 따로 둡니다. 메시(512개)와 머티리얼(128개) 캐시는 공유합니다.
 - 머티리얼 텍스처는 바인드 그룹 하나에 묶고(bindless 없음), 없는 텍스처는 1×1 흰색으로 채웁니다. 그리기마다 설정은 동적 오프셋 유니폼(256바이트 간격)입니다.
-- 이펙트는 카드/모델 × 블렌드(알파, 가산, premultiplied) 6개 파이프라인입니다. 그리기마다 설정(`EffectUniform`, 1248바이트)은 1280바이트 간격 동적 오프셋으로 한 버퍼에 담고, 레이어 텍스처는 그리기마다 바인드 그룹을 만듭니다. 색은 선형으로 내보내고 그림의 알파는 건드리지 않습니다. `effects::look`에 `Blend`가 늘면 `blend_mode`와 `Pipelines::effects`도 늘려야 합니다.
+- 이펙트는 카드/모델 × 블렌드(알파, 가산, premultiplied) 6개 파이프라인입니다. 그리기마다 설정(`EffectUniform`, 1280바이트, 컴파일 때 간격을 넘지 않는지 확인)은 1280바이트 간격 동적 오프셋으로 한 버퍼에 담고, 레이어 텍스처는 그리기마다 바인드 그룹을 만듭니다. 색은 선형으로 내보내고 그림의 알파는 건드리지 않습니다. `effects::look`에 `Blend`가 늘면 `blend_mode`와 `Pipelines::effects`도 늘려야 합니다.
 - 와이어프레임은 `POLYGON_MODE_LINE`(모든 장치에 있지 않음) 대신 삼각형마다 변 세 개를 담은 선 인덱스 버퍼(`edges`)로 그립니다. 선 토폴로지에는 depth bias가 안 되므로 `vs_wire`가 clip z를 조금 당깁니다.
 - 모델 조명(1단계, 2026-12-19)은 게임의 `lighting.ffx`를 따릅니다([lighting.wgsl](src/render/shaders/lighting.wgsl)).
   - 직접광: Lambert 확산과 GGX 스페큘러(`GGXSpecular`: Smith 기하 항, 게임의 Fresnel 근사 `exp2((-5.55473v-6.98316)v)`, 거칠기 = 1-gloss, α = max(거칠기², 0.002)). 게임처럼 빛에 1/π가 없습니다.
@@ -156,6 +156,15 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - 은신처 쪽(`Hideout::place_doodads`): `.arm` 두대드의 `.ao`를 종류마다 한 번 읽습니다(`AnimatedObject::load_carrying`). 스킨 메시는 바인드 포즈로 굳힙니다(`MeshData::frozen`). 자리는 `float_pairs`의 첫 쌍이 있으면 그 값, 없으면 서브타일 가운데(`(x + 0.5) × 250 / 23`). 높이는 그 자리 바로 위아래에 있는 지면 삼각형 중 가장 높은 것(가장 작은 z)입니다. 회전은 `trig1..4` 사원수(x, y, z, w), 없으면 `radians1`만큼 위 축 둘레로. `scale`을 곱합니다.
   - 실제 데이터(93개 은신처)에서 두대드 4,838개를 놓습니다. 지면 밖에 놓이는 것(바다 조각, 조각 타일이 빠진 방)은 높이 0으로 두고 "Left out"에 수를 적습니다. 읽지 못하는 `.ao`(모델이 없는 표식 등)도 종류 수를 적습니다.
   - 모르는 것: `floats`(예: 바다 조각의 690)의 뜻. 높이 오프셋일 수 있으나 쓰지 않습니다. 은신처 장식(`.hideout`의 JSON, 해시로 된 dat 키)은 아직 놓지 않습니다.
+- 이펙트(4단계, 2026-12-19)는 게임의 이펙트 머티리얼처럼 조명을 받습니다.
+  - 실제 이펙트 머티리얼 167,437개(`effects`가 들어간 경로의 `.mat`)를 읽어 쓰인 그래프 모듈을 셌습니다(`cargo test --release effect_materials_real_data -- --ignored --nocapture`). 빠진 모듈 대부분은 이미터·중력·바람 같은 시뮬레이션(5단계)이고, 그리기 쪽은 `channeltochannel` 11,320, `uv_ctrls` 9,467, `fx_ring_ctrls` 8,114, `lifetimedata_tochannel` 7,944, `utility_muddletexture` 4,624 순입니다.
+  - 조명: 조명을 끄는 모듈(`DisableLighting`, 그래프의 `"lighting_disabled": true`)이 없는 머티리얼은 게임에서 장면의 빛을 받습니다. 실제 데이터에서 98,267개(59%)입니다. 전에는 모두 빛 없이 알베도를 그대로 그렸습니다. 지금은 알베도에 키 라이트(그림자 맵 포함), 필 라이트, 하늘 빛을 Lambert로 곱하고 발광(glow)은 그 뒤에 더합니다(`effect.wgsl`의 `particle_light`). 노멀은 모델 파티클은 모델의 것, 카드는 화면 미분으로 얻은 면 노멀을 카메라 쪽으로 돌린 것입니다. 연기 같은 머티리얼은 `TWEAK_Gloss`·`TWEAK_SpecColour`를 0으로 두어 스페큘러가 없으므로 확산광만 씁니다. 미리보기의 빛 상수는 메시와 같이 `scene_light.wgsl`에 있습니다.
+  - `DarkenTex`(Texturing 단계, 램프 전)와 `DarkenTex_PreLight`(조명 직전, 램프 뒤)는 알베도에 `scale`을 곱합니다. 13,261개가 씁니다. 연기는 0.01처럼 아주 어둡게 두고 빛으로 밝힙니다.
+  - `PerParticle_AlbedoMulti`: 입자마다 시드를 게임의 SmoothStep(중심, 가파름)에 넣어 최소~최대 사이 값을 알베도에 곱합니다.
+  - `Scroll_UVs`(시간 기준): 모든 텍스처 레이어가 읽기 전에 좌표를 옮기므로 레이어마다 자기 타일링을 곱해 스크롤에 더합니다. 정점 알파 기준(`Scroll Over:` 켜짐)은 건너뜁니다.
+  - sRGB 레이어 텍스처는 `pow 2.2` 대신 `to_linear`(게임의 OETF 역함수)로 풉니다. 이펙트마다 걸던 밝기 어깨(0.7 위를 누르던 것)를 없앴고, 선형 빛을 그대로 내보내 `present`의 톤 곡선 한 번만 받습니다.
+  - 그림자 맵은 그릴 모델이 없어도 조명이 켜져 있으면 지웁니다. 이펙트도 읽기 때문입니다.
+  - 아직 없는 것: `FXLit_Init`(SpecGlossPbr 조명 모델, 알베도·발광 덮어쓰기, 서브서피스 투과), `DarkenTex_ByAlpha`, `UV_Ctrls`, `FX_Ring_Ctrls`, `ChannelToChannel`의 나머지 변형, `LifetimeData_ToChannel`, 디졸브·왜곡의 나머지, 트레일 전용 모듈.
 - wgpu는 잡히지 않은 오류가 나면 프로그램을 끝냅니다. 그래서 파이프라인은 오류 스코프 안에서 만들고, 장치에 오류 처리기를 달아 오류가 나면 미리보기를 소프트웨어로 돌립니다.
 - 행렬은 열 우선, 클립 깊이 -1~1로 만들고 `depth_zero_to_one`으로 바꿉니다. 화면 공간 y와 텍스처 v는 wgpu에서 아래쪽이 양수라서, 그림자 맵 좌표는 `0.5 - y * 0.5`로 읽습니다.
 - egui 0.38은 패널을 `Ui` 안에서만 엽니다(`App::ui`). 테스트에서 패스를 돌릴 때는 `crate::ui::run_ui`를 씁니다. 출력의 텍스처 변경분을 비워야 egui의 디버그 단언에 걸리지 않습니다.
@@ -163,7 +172,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 ### 검증
 
 - `cargo test render::`: 모든 셰이더와 변형을 조립해 naga로 파싱·검증합니다.
-- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 카드의 스키닝이 CPU 스키닝과 같은 픽셀에 그리는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지, 한 모델의 사본 둘이 각자의 행렬(이동·크기)대로 놓이는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
+- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 카드의 스키닝이 CPU 스키닝과 같은 픽셀에 그리는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지, 한 모델의 사본 둘이 각자의 행렬(이동·크기)대로 놓이는지, 조명을 받는 카드가 빛으로 밝아지고 `DarkenTex_PreLight`로 어두워지는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
 - 실제 게임 모델을 OpenGL 경로와 나란히 비교하지 않고 OpenGL 경로를 지웠습니다. 앞으로 그림이 맞는지는 게임 HLSL과 게임 화면을 기준으로 봅니다.
 
 ## 셰이더 구현 순서
@@ -175,7 +184,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 | 1. 정적 메시 | `.fmt`, `.tgm` | 게임 기본 그래프대로 맵 해석(유전체·금속), GGX 직접광, 반구 환경광, 톤 곡선은 `present`로(2026-12-19) | 남음: 지역 `.env`의 빛과 큐브맵, `PBRMetallicOpacity`·디테일 맵 같은 다른 그래프, 실제 모델로 화면 확인 | `renderer/lighting.ffx`, `shadows.ffx`, include `tonemapping`, `cubemap*filter` |
 | 2. 스킨 메시 | `.sm`/`.smd`, `.ast` | GPU 스키닝(뼈 행렬 스토리지 버퍼, 정점별 뼈·가중치), 포즈마다 뼈 행렬만 업로드, CPU 포즈는 필요할 때만(2026-12-19) | 남음: 뼈별 UV·알파 팔레트, 실제 애니메이션으로 화면 확인 | `renderer/skinning.ffx` |
 | 3. 두대드 | `.ao`(애니메이션 오브젝트), `.ddt`, `.dlp` | 오브젝트 하나씩 미리보기, 사본 행렬 인스턴싱, 은신처 `.arm` 두대드를 지면 위에 배치(2026-12-19) | 남음: 움직이는 두대드(한 뼈 버퍼에 오프셋), 부착물·머티리얼 오버라이드, `floats`의 뜻, 은신처 장식, 실제 방으로 화면 확인 | `.ao`의 렌더 컴포넌트, 셰이더 캐시의 인스턴싱 정점 셰이더 |
-| 4. 이펙트 | `.epk`, `.pet`, `.trl` | 카드·모델 파티클, 블렌드 3종, 소프트 파티클, 아지랑이 | 게임의 이펙트 머티리얼 그래프에 맞춘 레이어 조합, 트레일, 왜곡·디졸브 | `renderer/particles.ffx`, `trails.ffx` |
+| 4. 이펙트 | `.epk`, `.pet`, `.trl` | 카드·모델 파티클, 블렌드 3종, 소프트 파티클, 아지랑이, 조명 받는 이펙트(키·필·하늘, 그림자), `DarkenTex`, 입자별 알베도, UV 스크롤, 선형 HDR 출력(2026-12-19) | 남음: `FXLit_Init`·서브서피스, `UV_Ctrls`·`FX_Ring_Ctrls`·`ChannelToChannel` 변형, 트레일 전용 모듈, 디졸브·왜곡, 실제 이펙트로 화면 확인 | `renderer/particles.ffx`, `trails.ffx` |
 | 5. 파티클 | GPU 파티클 | CPU 시뮬레이션(`effects::sim`) | 컴퓨트 셰이더 시뮬레이션과 정렬, 바람 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |
 | 6. 레벨 | `.tdt`, `.tgt`, `.tgm`, `.gt`, `.arm` | 은신처 방 하나의 타일 지면과 두대드 | 지면 머티리얼 블렌딩, 조각 타일, `.arm`의 데칼 3D 배치, 물 | `renderer/ground.ffx`, `grass.ffx`, `water.ffx` |
 | 7. 씬 | 방 하나를 게임처럼 | 없음 | G-buffer(또는 깊이·노멀 프리패스), 타일 라이트, SSAO, 화면 공간 그림자, 환경(`.env`), 블룸·DoF·SMAA | `tiledlightassign`, `screenspace*`, `postprocessuber` |

@@ -229,7 +229,12 @@ struct EffectUniform {
     soft: [f32; 4],
     alpha_step: [f32; 4],
     screen: [f32; 4],
+    light: [f32; 4],
+    vary: [f32; 4],
 }
+
+// Every effect draw's settings sit `EFFECT_STRIDE` apart, so they may not outgrow it.
+const _: () = assert!(std::mem::size_of::<EffectUniform>() as u64 <= EFFECT_STRIDE);
 
 /// Which way an effect draw blends: alpha, additive or premultiplied, as `amounts.w` in `effect.wgsl` numbers them.
 fn blend_mode(draw: &gpu::EffectDraw) -> usize {
@@ -282,6 +287,8 @@ impl EffectUniform {
         u.soft = with(look.soft_particle.unwrap_or([0.0; 3]), 0.0);
         u.alpha_step = look.alpha_step.map_or([0.0; 4], |[centre, steepness]| [1.0, centre, steepness, 0.0]);
         u.screen = [size[0] as f32, size[1] as f32, scene.depth_range[0], scene.depth_range[1]];
+        u.light = [look.lit as u8 as f32, look.darken[0], look.darken[1], look.vary.is_some() as u8 as f32];
+        u.vary = look.vary.unwrap_or([1.0, 1.0, 0.0, 0.0]);
         u
     }
 }
@@ -1092,7 +1099,8 @@ impl Preview {
             }
         };
 
-        if scene.lit && !items.is_empty() {
+        // Cleared even with no model to cast a shadow, since lit effects read it too.
+        if scene.lit {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("preview shadow"),
                 color_attachments: &[],
@@ -1283,6 +1291,10 @@ mod tests {
 
     /// A card of two triangles over the square's middle, nearer the camera, coloured `colour`.
     fn card(cam: &Camera, colour: [f32; 4]) -> EffectScene {
+        card_with(cam, colour, Blend::Additive, Look::default())
+    }
+
+    fn card_with(cam: &Camera, colour: [f32; 4], blend: Blend, look: Look) -> EffectScene {
         let near = |a: f32, b: f32| [0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b - cam.fwd[k]);
         let mut vertices = Vec::new();
         for (a, b, u, v) in [(-1.0, -1.0, 0.0, 1.0), (1.0, -1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, -1.0, 0.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, 1.0, 0.0, 0.0)] {
@@ -1293,7 +1305,7 @@ mod tests {
             vertices.extend_from_slice(&[1.0, 0.0, -1.0]);
         }
         assert_eq!(vertices.len(), 6 * VERTEX);
-        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, blend: Blend::Additive, look: Look::default(), cells: [1.0, 1.0], textures: Vec::new() };
+        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, blend, look, cells: [1.0, 1.0], textures: Vec::new() };
         EffectScene { vertices, instances: Vec::new(), models: Arc::from(Vec::new()), draws: vec![draw], time: 0.0 }
     }
 
@@ -1476,6 +1488,22 @@ mod tests {
 
 
     /// A soft card reads the depth it is tested against, and haze reads the picture behind it; both must pass validation.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn a_lit_card_takes_the_light_and_its_darkening() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let shot = |look: Look, name| shoot(&state, false, |cam| Some(card_with(cam, [0.2, 0.2, 0.2, 1.0], Blend::Alpha, look)), name);
+        let unlit = shot(Look { lit: false, ..Look::default() }, "card_unlit").at(WIDTH / 2, HEIGHT / 2);
+        let lit = shot(Look::default(), "card_lit").at(WIDTH / 2, HEIGHT / 2);
+        let dark = shot(Look { darken: [1.0, 0.1], ..Look::default() }, "card_darkened").at(WIDTH / 2, HEIGHT / 2);
+        // The key light falls nearly head-on, so the lit card is brighter than its albedo alone, and darkened far darker.
+        assert!(lit[1] > unlit[1] + 30, "lit {:?}, unlit {:?}", lit, unlit);
+        assert!(dark[1] + 40 < unlit[1], "darkened {:?}, unlit {:?}", dark, unlit);
+    }
+
     #[test]
     #[ignore = "needs a graphics card"]
     fn soft_cards_and_haze_draw_without_errors() {

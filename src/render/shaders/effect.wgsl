@@ -3,7 +3,12 @@
 // remapped by a sampled curve and written into albedo, alpha or glow. Writes linear colour.
 // MODEL: the model variant, whose vertices are a model's corners placed by each particle.
 // MULTISAMPLED: the picture's depth has more than one sample a pixel.
+// A material whose graphs leave lighting on has its albedo lit as the game lights a particle with no specular
+// (its TWEAK_Gloss and TWEAK_SpecColour at zero): the key light with its shadow, the fill and the sky. Glow is added after.
 #include "frame"
+#include "colour"
+#include "shadow_lookup"
+#include "scene_light"
 
 const LAYERS: i32 = 8;
 
@@ -33,6 +38,10 @@ struct Effect {
     alpha_step: vec4<f32>,
     // xy the picture's size in pixels, zw the camera's near and far.
     screen: vec4<f32>,
+    // x 1 when lit, y albedo before the ramp, z albedo before lighting, w 1 when each particle varies its albedo.
+    light: vec4<f32>,
+    // Each particle's albedo: x least and y most, picked by its seed through the smoothstep of centre z and steepness w.
+    vary: vec4<f32>,
 }
 
 @group(1) @binding(0) var layer_sampler: sampler;
@@ -174,6 +183,22 @@ fn smooth_step(x: f32, centre: f32, steepness: f32) -> f32 {
     return clamp(y, 0.0, 1.0);
 }
 
+// The light on a particle's surface: Lambert from the key light where its shadow lets it through and from the fill,
+// and the sky by the normal. `n` need not be unit length, nor face the camera.
+fn particle_light(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    var normal = frame.eye.xyz - world;
+    if (dot(n, n) > 1e-12) {
+        normal = n * sign(dot(n, normal) + 1e-20);
+    }
+    normal = normalize(normal);
+    var direct = FILL_LIGHT * max(dot(normal, frame.fill.xyz), 0.0);
+    let key = dot(normal, frame.key.xyz);
+    if (key > 0.0) {
+        direct += KEY_LIGHT * key * light_reaching(world);
+    }
+    return direct + sky_light(normal);
+}
+
 fn linear_depth(d: f32) -> f32 {
     let near = effect.screen.z;
     let far = effect.screen.w;
@@ -246,7 +271,7 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
             }
             var t = sample_layer(i32(how.w + 0.5), uv, dx, dy);
             if (how.z > 0.5) {
-                t = vec4<f32>(pow(max(t.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)), t.a);
+                t = vec4<f32>(to_linear(max(t.rgb, vec3<f32>(0.0))), t.a);
             }
             let channel = i32(kind.z + 0.5);
             var picked = t.rgb * t.a;
@@ -309,17 +334,29 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     if (effect.modes.z > 0.5) {
         alpha *= smoothstep(0.0, 0.4, 1.0 - abs(in.uv.y * 2.0 - 1.0));
     }
-    var colour = albedo + glow;
+    albedo *= effect.light.y;
+    if (effect.light.w > 0.5) {
+        albedo *= mix(effect.vary.x, effect.vary.y, smooth_step(seed, effect.vary.z, effect.vary.w));
+    }
+    // The ramp recolours albedo and glow together, from the alpha or the brightness built so far.
+    var base = albedo;
+    var emitted = glow;
     let ramp_mode = i32(effect.modes.y + 0.5);
     if (ramp_mode != 0) {
-        var k = dot(colour, vec3<f32>(0.3, 0.59, 0.11));
+        var k = dot(albedo + glow, vec3<f32>(0.3, 0.59, 0.11));
         if (ramp_mode == 1) {
             k = alpha;
         }
         let p = clamp(k, 0.0, 1.0) * 15.0;
         let j = i32(min(floor(p), 14.0));
-        colour = mix(effect.ramp[j].rgb, effect.ramp[j + 1].rgb, p - f32(j));
+        base = mix(effect.ramp[j].rgb, effect.ramp[j + 1].rgb, p - f32(j));
+        emitted = vec3<f32>(0.0);
     }
+    base *= effect.light.z;
+    if (effect.light.x > 0.5 && frame.key.w > 0.5 && bend == 0) {
+        base *= particle_light(normal, in.world);
+    }
+    var colour = base + emitted;
     if (effect.alpha_step.x > 0.5) {
         alpha = smooth_step(alpha, effect.alpha_step.y, effect.alpha_step.z);
     }
@@ -372,11 +409,8 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     if (blend != 0) {
         lit = colour * alpha;
     }
+    // Linear light past 1 where it is that bright; `present` applies the tone curve once for everything.
     lit = max(lit, vec3<f32>(0.0));
-    let peak = max(max(lit.r, lit.g), lit.b);
-    if (peak > 0.7) {
-        lit = lit * (0.7 + 0.3 * (1.0 - exp((0.7 - peak) / 0.3))) / peak;
-    }
     if (blend == 0) {
         return vec4<f32>(lit, alpha);
     }
