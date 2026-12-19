@@ -25,12 +25,16 @@ const DRAW_STRIDE: u64 = 256;
 const EFFECT_STRIDE: u64 = 1280;
 /// Floats per corner of a particle model: position, texture coordinates, normal.
 const CORNER: usize = 8;
+/// Bytes per vertex of a skinned mesh's bones and weights: four `u16` bone numbers, then four weights out of 255.
+const SKIN_STRIDE: u64 = 12;
 const SAMPLES: u32 = 4;
 
 /// What the window's side knows of the card's: why it cannot draw, and the pose it holds for each mesh it has.
 #[derive(Default)]
 struct Shared {
     failed: Option<String>,
+    /// The device skins meshes itself, so a skinned mesh is sent in its bind pose with its bone matrices.
+    skins: bool,
     meshes: Vec<(u64, Option<u64>)>,
 }
 
@@ -53,8 +57,9 @@ pub(super) fn installed(ctx: &egui::Context) -> bool {
 pub fn install(state: &egui_wgpu::RenderState, ctx: &egui::Context) {
     let status = Status::default();
     let preview = Preview::new(state, status.clone());
-    if let Err(problem) = &preview.pipelines {
-        lock(&status).failed = Some(problem.clone());
+    match &preview.pipelines {
+        Ok(pipelines) => lock(&status).skins = pipelines.skinned.is_some(),
+        Err(problem) => lock(&status).failed = Some(problem.clone()),
     }
     // wgpu ends the program on an error nobody catches; one here is reported and the preview falls back to software instead.
     let caught = status.clone();
@@ -64,6 +69,11 @@ pub fn install(state: &egui_wgpu::RenderState, ctx: &egui::Context) {
     }));
     state.renderer.write().callback_resources.insert(preview);
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mesh_preview_wgpu"), status));
+}
+
+/// Whether the card moves skinned meshes by their bones itself.
+pub(super) fn skins(ctx: &egui::Context) -> bool {
+    status(ctx).is_some_and(|s| lock(&s).skins)
 }
 
 /// Why the graphics card cannot draw the preview, once that is known.
@@ -280,6 +290,8 @@ struct GpuMesh {
     indices: wgpu::Buffer,
     /// Each triangle's three edges, six indices where the triangle has three, for the wireframe.
     lines: wgpu::Buffer,
+    /// Each vertex's bones and weights (`SKIN_STRIDE` bytes), for a skinned mesh.
+    skin: Option<wgpu::Buffer>,
     vertices: usize,
     index_count: usize,
     pose: Option<u64>,
@@ -290,6 +302,18 @@ struct GpuMaterial {
     flags: [u32; 4],
     glow_colour: [f32; 3],
     shading: Shading,
+}
+
+/// The bones and weights of each vertex as the skinned pipelines read them: four little-endian `u16`, then four bytes.
+fn skin_bytes(skin: &[([u16; 4], [u8; 4])]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(skin.len() * SKIN_STRIDE as usize);
+    for (bones, weights) in skin {
+        for bone in bones {
+            out.extend_from_slice(&bone.to_le_bytes());
+        }
+        out.extend_from_slice(weights);
+    }
+    out
 }
 
 /// Each triangle's edges as pairs of indices: a, b, b, c, c, a.
@@ -347,6 +371,8 @@ struct Slot {
     instances: Stream,
     effect_settings: Stream,
     models: Option<Models>,
+    /// This picture's bone matrices, for a mesh the card skins.
+    bones: Stream,
 }
 
 struct Pipelines {
@@ -357,12 +383,12 @@ struct Pipelines {
     present_layout: wgpu::BindGroupLayout,
     effect_layout: wgpu::BindGroupLayout,
     inputs_layout: wgpu::BindGroupLayout,
-    /// Without and with back faces culled.
-    mesh: [wgpu::RenderPipeline; 2],
-    wire: wgpu::RenderPipeline,
+    /// The model drawn from vertices as they are, and skinned by its bones where the device can.
+    still: ModelPipelines,
+    skinned: Option<ModelPipelines>,
+    bones_layout: wgpu::BindGroupLayout,
     /// Cards then models, each by `blend_mode`.
     effects: [[wgpu::RenderPipeline; 3]; 2],
-    shadow: wgpu::RenderPipeline,
     ground: wgpu::RenderPipeline,
     backdrop: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
@@ -373,6 +399,89 @@ struct Pipelines {
     white: wgpu::TextureView,
     /// The material of a draw that has none: every texture white.
     plain: wgpu::BindGroup,
+}
+
+/// What draws the model itself, the faces, their edges and their shadow, in one of the two vertex forms.
+struct ModelPipelines {
+    /// Without and with back faces culled.
+    mesh: [wgpu::RenderPipeline; 2],
+    wire: wgpu::RenderPipeline,
+    shadow: wgpu::RenderPipeline,
+}
+
+impl ModelPipelines {
+    /// `skinned`: the vertices come in their bind pose with their bones and weights, a third vertex buffer, and the pose's bone
+    /// matrices are bound as group 3.
+    fn new(device: &wgpu::Device, skinned: bool, model_layout: &wgpu::PipelineLayout, shadow_layout: &wgpu::PipelineLayout, samples: u32) -> Result<Self, String> {
+        let defines: &[&str] = if skinned { &["SKINNED"] } else { &[] };
+        let moving_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
+        let uv_attributes = wgpu::vertex_attr_array![3 => Float32x2];
+        let skin_attributes = wgpu::vertex_attr_array![4 => Uint16x4, 5 => Unorm8x4];
+        let mut buffers = vec![
+            Some(wgpu::VertexBufferLayout { array_stride: (MOVING * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &moving_attributes }),
+            Some(wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &uv_attributes }),
+        ];
+        if skinned {
+            buffers.push(Some(wgpu::VertexBufferLayout { array_stride: SKIN_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &skin_attributes }));
+        }
+        let less = wgpu::CompareFunction::Less;
+        let triangles = wgpu::PrimitiveTopology::TriangleList;
+        let label = |still: &'static str, moving: &'static str| if skinned { moving } else { still };
+        let mesh_module = render::module(device, "mesh", defines)?;
+        let mesh = |cull| {
+            render::pipeline(
+                device,
+                PipelineParts {
+                    label: label("preview model", "preview skinned model"),
+                    layout: model_layout,
+                    module: &mesh_module,
+                    vertex_entry: "vs_main",
+                    fragment_entry: "fs_main",
+                    topology: triangles,
+                    buffers: &buffers,
+                    target: Some((SCENE_FORMAT, None)),
+                    depth: Some(render::depth(less, true)),
+                    cull,
+                    samples,
+                },
+            )
+        };
+        let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+        let wire = render::pipeline(
+            device,
+            PipelineParts {
+                label: label("preview wireframe", "preview skinned wireframe"),
+                layout: model_layout,
+                module: &mesh_module,
+                vertex_entry: "vs_wire",
+                fragment_entry: "fs_wire",
+                topology: wgpu::PrimitiveTopology::LineList,
+                buffers: &buffers,
+                target: Some((SCENE_FORMAT, Some(wgpu::BlendState { color: over, alpha: over }))),
+                depth: Some(render::depth(wgpu::CompareFunction::LessEqual, false)),
+                cull: None,
+                samples,
+            },
+        )?;
+        let shadow_module = render::module(device, "shadow", defines)?;
+        let shadow = render::pipeline(
+            device,
+            PipelineParts {
+                label: label("preview shadow", "preview skinned shadow"),
+                layout: shadow_layout,
+                module: &shadow_module,
+                vertex_entry: "vs_main",
+                fragment_entry: "fs_main",
+                topology: triangles,
+                buffers: &buffers,
+                target: None,
+                depth: Some(wgpu::DepthStencilState { bias: wgpu::DepthBiasState { constant: 4, slope_scale: 2.0, clamp: 0.0 }, ..render::depth(less, true) }),
+                cull: None,
+                samples: 1,
+            },
+        )?;
+        Ok(Self { mesh: [mesh(None)?, mesh(Some(wgpu::Face::Back))?], wire, shadow })
+    }
 }
 
 /// The card's side of the preview, kept in egui's callback resources.
@@ -466,56 +575,25 @@ impl Pipelines {
             let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &groups, immediate_size: 0 })
         };
+        let bones_layout = layout(
+            "preview bones",
+            &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: vertex, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None }],
+        );
         let model_layout = pipeline_layout("preview model", &[&frame_layout, &material_layout, &draw_layout]);
         let shadow_layout = pipeline_layout("preview shadow", &[&light_layout, &material_layout, &draw_layout]);
+        let skinned_layout = pipeline_layout("preview skinned model", &[&frame_layout, &material_layout, &draw_layout, &bones_layout]);
+        let skinned_shadow_layout = pipeline_layout("preview skinned shadow", &[&light_layout, &material_layout, &draw_layout, &bones_layout]);
         let screen_layout = pipeline_layout("preview screen", &[&frame_layout]);
         let present_pipeline_layout = pipeline_layout("preview present", &[&present_layout]);
         let effect_pipeline_layout = pipeline_layout("preview effect", &[&frame_layout, &material_layout, &effect_layout, &inputs_layout]);
 
-        let moving_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
-        let uv_attributes = wgpu::vertex_attr_array![3 => Float32x2];
-        let buffers = [
-            Some(wgpu::VertexBufferLayout { array_stride: (MOVING * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &moving_attributes }),
-            Some(wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &uv_attributes }),
-        ];
         let less = wgpu::CompareFunction::Less;
         let triangles = wgpu::PrimitiveTopology::TriangleList;
-        let mesh_module = render::module(device, "mesh", &[])?;
-        let mesh = |cull| {
-            render::pipeline(
-                device,
-                PipelineParts {
-                    label: "preview model",
-                    layout: &model_layout,
-                    module: &mesh_module,
-                    vertex_entry: "vs_main",
-                    fragment_entry: "fs_main",
-                    topology: triangles,
-                    buffers: &buffers,
-                    target: Some((SCENE_FORMAT, None)),
-                    depth: Some(render::depth(less, true)),
-                    cull,
-                    samples,
-                },
-            )
-        };
-        let shadow_module = render::module(device, "shadow", &[])?;
-        let shadow = render::pipeline(
-            device,
-            PipelineParts {
-                label: "preview shadow",
-                layout: &shadow_layout,
-                module: &shadow_module,
-                vertex_entry: "vs_main",
-                fragment_entry: "fs_main",
-                topology: triangles,
-                buffers: &buffers,
-                target: None,
-                depth: Some(wgpu::DepthStencilState { bias: wgpu::DepthBiasState { constant: 4, slope_scale: 2.0, clamp: 0.0 }, ..render::depth(less, true) }),
-                cull: None,
-                samples: 1,
-            },
-        )?;
+        let still = ModelPipelines::new(device, false, &model_layout, &shadow_layout, samples)?;
+        // Skinning reads the bone matrices from a storage buffer in the vertex shader, which some older devices lack;
+        // there the processor moves the vertices instead.
+        let skins = state.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) && device.limits().max_storage_buffers_per_shader_stage > 0;
+        let skinned = if skins { Some(ModelPipelines::new(device, true, &skinned_layout, &skinned_shadow_layout, samples)?) } else { None };
         let premultiplied = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
         let screen = |name: &str, blend, depth| -> Result<wgpu::RenderPipeline, String> {
             let module = render::module(device, name, &[])?;
@@ -556,23 +634,6 @@ impl Pipelines {
             },
         )?;
 
-        let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
-        let wire = render::pipeline(
-            device,
-            PipelineParts {
-                label: "preview wireframe",
-                layout: &model_layout,
-                module: &mesh_module,
-                vertex_entry: "vs_wire",
-                fragment_entry: "fs_wire",
-                topology: wgpu::PrimitiveTopology::LineList,
-                buffers: &buffers,
-                target: Some((SCENE_FORMAT, Some(wgpu::BlendState { color: over, alpha: over }))),
-                depth: Some(render::depth(wgpu::CompareFunction::LessEqual, false)),
-                cull: None,
-                samples,
-            },
-        )?;
 
         // Effects keep the picture's alpha as it is; only colour blends.
         let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
@@ -667,8 +728,9 @@ impl Pipelines {
         let white = white.create_view(&Default::default());
         let plain = material_group(device, &material_layout, &material_sampler, [&white, &white, &white, &white]);
         Ok(Self {
-            mesh: [mesh(None)?, mesh(Some(wgpu::Face::Back))?],
-            wire,
+            still,
+            skinned,
+            bones_layout,
             effects,
             effect_layout,
             inputs_layout,
@@ -677,7 +739,6 @@ impl Pipelines {
             draw_layout,
             light_layout,
             present_layout,
-            shadow,
             ground,
             backdrop,
             present,
@@ -744,6 +805,7 @@ impl Slot {
             instances: Stream::new("preview effect instances", wgpu::BufferUsages::VERTEX),
             effect_settings: Stream::new("preview effect settings", wgpu::BufferUsages::UNIFORM),
             models: None,
+            bones: Stream::new("preview bones", wgpu::BufferUsages::STORAGE),
         }
     }
 }
@@ -778,6 +840,7 @@ impl Preview {
                 uvs: data_buffer(device, "preview uvs", bytemuck::cast_slice(&geometry.uvs), vertex),
                 indices: data_buffer(device, "preview indices", bytemuck::cast_slice(&geometry.indices), wgpu::BufferUsages::INDEX),
                 lines: data_buffer(device, "preview edges", bytemuck::cast_slice(&edges(&geometry.indices)), wgpu::BufferUsages::INDEX),
+                skin: (geometry.skin.len() == geometry.vertices).then(|| data_buffer(device, "preview skin", &skin_bytes(&geometry.skin), vertex)),
                 vertices: geometry.vertices,
                 index_count: geometry.indices.len(),
                 pose: None,
@@ -929,10 +992,31 @@ impl Preview {
                 .collect(),
             None => Vec::new(),
         };
+        // A skinned mesh the card can move: its bones and weights, and this pose's bone matrices as group 3.
+        let skinning = match (mesh, scene.bones.as_ref(), pipelines.skinned.as_ref()) {
+            (Some(mesh), Some(bones), Some(skinned)) if !bones.is_empty() => mesh.skin.as_ref().and_then(|skin| {
+                let buffer = picture.bones.write(device, queue, bytemuck::cast_slice(bones))?.clone();
+                let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("preview bones"),
+                    layout: &pipelines.bones_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &buffer, offset: 0, size: wgpu::BufferSize::new((bones.len() * 64) as u64) }),
+                    }],
+                });
+                Some((skin, group, skinned))
+            }),
+            _ => None,
+        };
+        let models = skinning.as_ref().map_or(&pipelines.still, |(_, _, skinned)| *skinned);
         let bind_mesh = |pass: &mut wgpu::RenderPass, mesh: &GpuMesh| {
             pass.set_vertex_buffer(0, mesh.moving.slice(..));
             pass.set_vertex_buffer(1, mesh.uvs.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if let Some((skin, group, _)) = &skinning {
+                pass.set_vertex_buffer(2, skin.slice(..));
+                pass.set_bind_group(3, group, &[]);
+            }
         };
 
         if let (Some(mesh), true) = (mesh, scene.lit) {
@@ -946,7 +1030,7 @@ impl Preview {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&pipelines.shadow);
+            pass.set_pipeline(&models.shadow);
             pass.set_bind_group(0, &picture.light_group, &[]);
             bind_mesh(&mut pass, mesh);
             // A material the game draws only as a shadow still casts one.
@@ -970,7 +1054,7 @@ impl Preview {
             pass.draw(0..3, 0..1);
             if let Some(mesh) = mesh {
                 let shown = || runs.iter().filter(|(i, _, _)| !scene.draws[*i].hidden);
-                pass.set_pipeline(&pipelines.mesh[scene.cull as usize]);
+                pass.set_pipeline(&models.mesh[scene.cull as usize]);
                 bind_mesh(&mut pass, mesh);
                 for (i, range, group) in shown() {
                     pass.set_bind_group(1, *group, &[]);
@@ -978,7 +1062,7 @@ impl Preview {
                     pass.draw_indexed(range.clone(), 0, 0..1);
                 }
                 if scene.wireframe {
-                    pass.set_pipeline(&pipelines.wire);
+                    pass.set_pipeline(&models.wire);
                     pass.set_index_buffer(mesh.lines.slice(..), wgpu::IndexFormat::Uint32);
                     for (i, range, group) in shown() {
                         pass.set_bind_group(1, *group, &[]);
@@ -1139,11 +1223,19 @@ mod tests {
     /// Draws a red square facing the camera, with its wireframe and effects if asked for, and reads back what egui's frame would get.
     /// The floor is left out (its level NaN, which no ray meets) so the backdrop shows around the square.
     fn shoot(state: &egui_wgpu::RenderState, wireframe: bool, effects: impl FnOnce(&Camera) -> Option<EffectScene>, name: &str) -> Shot {
-        shoot_with(state, wireframe, effects, None, name)
+        shoot_with(state, wireframe, effects, None, None, name)
     }
 
-    /// `shoot`, with the square drawn in `material`.
-    fn shoot_with(state: &egui_wgpu::RenderState, wireframe: bool, effects: impl FnOnce(&Camera) -> Option<EffectScene>, material: Option<Arc<Material>>, name: &str) -> Shot {
+    /// `shoot`, with the square drawn in `material`, and bound to bone 1 of `skinning` when given: moved by the card
+    /// when its flag is set, by the processor otherwise.
+    fn shoot_with(
+        state: &egui_wgpu::RenderState,
+        wireframe: bool,
+        effects: impl FnOnce(&Camera) -> Option<EffectScene>,
+        material: Option<Arc<Material>>,
+        skinning: Option<(&dyn Fn(&Camera) -> Vec<crate::parsers::model::pose::Mat4>, bool)>,
+        name: &str,
+    ) -> Shot {
         let (width, height) = (WIDTH, HEIGHT);
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
         let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
@@ -1152,14 +1244,24 @@ mod tests {
         mesh.positions = vec![corner(-2.0, -2.0), corner(2.0, -2.0), corner(2.0, 2.0), corner(-2.0, 2.0)];
         mesh.normals = vec![cam.fwd.map(|v| -v); 4];
         mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        if skinning.is_some() {
+            mesh.skin = vec![([1, 0, 0, 0], [255, 0, 0, 0]); 4];
+        }
         let mesh = mesh.finish();
+        let bones = skinning.as_ref().map(|(bones, _)| bones(&cam));
+        let on_card = skinning.as_ref().is_some_and(|(_, card)| *card);
+        let posed = bones.as_ref().filter(|_| !on_card).map(|bones| mesh.posed(bones));
+        let (positions, normals, tangents) = match &posed {
+            Some(p) => (&p.positions[..], &p.normals[..], &p.tangents[..]),
+            None => (&mesh.positions[..], &mesh.normals[..], &mesh.tangents[..]),
+        };
         let key = super::super::norm([0, 1, 2].map(|k| -cam.fwd[k] + cam.up[k] * 0.5));
         let view = gpu::View {
             mesh: &mesh,
-            positions: &mesh.positions,
-            normals: &mesh.normals,
-            tangents: &mesh.tangents,
-            pose: 1,
+            positions,
+            normals,
+            tangents,
+            pose: if on_card { gpu::BIND_POSE } else { 1 },
             draws: vec![Draw { first: 0, count: 6, material, tint: [0.9, 0.1, 0.1], darkest: 0.3, hidden: false }],
             cam: &cam,
             rect,
@@ -1180,6 +1282,7 @@ mod tests {
             step: 1.0,
             line: egui::Color32::GRAY,
             effects: effects(&cam),
+            skinning: bones.as_deref().filter(|_| on_card),
         };
         let scene = gpu::scene(view, None);
 
@@ -1324,12 +1427,46 @@ mod tests {
             let surface = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 200])));
             Some(Arc::new(Material { colour: Some(colour), surface: Some((surface, SurfaceMap::NormalGlossAo)), glow: None, shading, hidden: false }))
         };
-        let plastic = shoot_with(&state, false, |_| None, material(false), "plastic");
-        let metal = shoot_with(&state, false, |_| None, material(true), "metal");
+        let plastic = shoot_with(&state, false, |_| None, material(false), None, "plastic");
+        let metal = shoot_with(&state, false, |_| None, material(true), None, "metal");
         let (p, m) = (plastic.at(WIDTH / 2, HEIGHT / 2), metal.at(WIDTH / 2, HEIGHT / 2));
         assert!(p[0] > 200 && p[0] > p[1] + 80, "the plastic square's middle is {:?}", p);
         assert!(m[0] < p[0] - 40, "the metal square's middle is {:?}, the plastic one's {:?}", m, p);
         assert_eq!(plastic.at(2, 2), metal.at(2, 2));
+    }
+
+
+    /// The card skins the square as the processor does: bound to a bone that turns it a quarter about the view axis,
+    /// moves it aside and lifts it, it lands on the same pixels whichever moves it, and away from where it was.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn the_card_skins_as_the_processor_does() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        if !Preview::new(&state, Status::default()).pipelines.as_ref().is_ok_and(|p| p.skinned.is_some()) {
+            eprintln!("this device cannot skin on the card; skipped");
+            return;
+        }
+        // Rows act on a point as a row vector: the turn about the view axis, then the shift.
+        let bones = |cam: &Camera| {
+            let (r, u, f) = (cam.right, cam.up, cam.fwd);
+            let to = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
+            let cols = [0, 1, 2].map(|k| [0, 1, 2].map(|j| r[k] * u[j] - u[k] * r[j] + f[k] * f[j]));
+            let mut turn: crate::parsers::model::pose::Mat4 = [to(cols[0]), to(cols[1]), to(cols[2]), [0.0, 0.0, 0.0, 1.0]];
+            for k in 0..3 {
+                turn[3][k] = r[k] * 3.0 + u[k] * 1.0;
+            }
+            vec![crate::parsers::model::pose::IDENTITY, turn]
+        };
+        let still = shoot(&state, false, |_| None, "unskinned");
+        let card = shoot_with(&state, false, |_| None, None, Some((&bones, true)), "skinned_card");
+        let processor = shoot_with(&state, false, |_| None, None, Some((&bones, false)), "skinned_processor");
+        let differ = |a: &Shot, b: &Shot| a.0.chunks(4).zip(b.0.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 3)).count();
+        let total = (WIDTH * HEIGHT) as usize;
+        assert!(differ(&card, &processor) < total / 200, "{} pixels differ between the card's and the processor's skinning", differ(&card, &processor));
+        assert!(differ(&card, &still) > total / 20, "the skinned square did not move");
     }
 
 }

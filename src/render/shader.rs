@@ -18,6 +18,7 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("frame", include_str!("shaders/frame.wgsl")),
     ("material", include_str!("shaders/material.wgsl")),
     ("lighting", include_str!("shaders/lighting.wgsl")),
+    ("skin", include_str!("shaders/skin.wgsl")),
     ("mesh", include_str!("shaders/mesh.wgsl")),
     ("shadow", include_str!("shaders/shadow.wgsl")),
     ("ground", include_str!("shaders/ground.wgsl")),
@@ -129,6 +130,9 @@ mod tests {
             check(name, &[]).unwrap_or_else(|e| panic!("{}:\n{}", name, e));
         }
         check("present", &["TARGET_SRGB"]).unwrap_or_else(|e| panic!("present (sRGB):\n{}", e));
+        for name in ["mesh", "shadow"] {
+            check(name, &["SKINNED"]).unwrap_or_else(|e| panic!("{} (skinned):\n{}", name, e));
+        }
         for defines in [&["MODEL"][..], &["MULTISAMPLED"], &["MODEL", "MULTISAMPLED"]] {
             check("effect", defines).unwrap_or_else(|e| panic!("effect {:?}:\n{}", defines, e));
         }

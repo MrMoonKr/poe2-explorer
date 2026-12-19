@@ -141,7 +141,12 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - `PBRDielectric`(`AlbedoTransparency`, `NormalOcclusionGloss`), `PBRMetallicOpaque`(`AlbedoMetallic`): `Gloss | Roughness Toggle`. 금속 그래프는 색 텍스처의 알파가 금속도라서 알베도 = rgb×(1-금속도), 스페큘러 = lerp(0.04, rgb, 금속도).
   - `base_normalspec_texture`(예전 포장)는 게임의 Phong 계열이라 근사합니다: gloss 0.35, 스페큘러 = R×0.3.
   - 아직 없는 것: `PBRMetallicOpacity`, 디테일 맵, 이방성(`AnisotropicSpecGloss`), 서브서피스, 벤트 노멀.
-- 스킨 메시의 포즈는 아직 CPU에서 계산해 정점(`MOVING`, 위치·노멀·탄젠트)을 포즈가 바뀔 때마다 다시 보냅니다.
+- 스킨 메시(2단계, 2026-12-19)는 카드가 움직입니다([skin.wgsl](src/render/shaders/skin.wgsl)).
+  - 바인드 포즈 정점(`MOVING`)과 정점마다 뼈 4개·가중치(`SKIN_STRIDE` 12바이트: `u16`×4, `u8`×4)는 메시를 처음 보낼 때 한 번만 보냅니다(포즈 번호 `gpu::BIND_POSE`). 포즈마다 보내는 것은 뼈 행렬(`Skeleton::skinning`, 뼈당 64바이트, 그림 슬롯마다 스토리지 버퍼, 그룹 3)뿐입니다.
+  - 정점 셰이더가 가중치를 합으로 나눠 행렬을 섞고, 위치·노멀·탄젠트를 옮깁니다. `MeshData::posed`와 같은 계산입니다(가중치가 없거나 뼈 번호가 넘치면 0번 뼈).
+  - 메시, 와이어프레임, 그림자 파이프라인에 `SKINNED` 변형이 있습니다(`ModelPipelines`). 정점 셰이더에서 스토리지 버퍼를 못 읽는 장치(`DownlevelFlags::VERTEX_STORAGE` 없음)에서는 예전처럼 CPU가 포즈마다 정점을 계산해 보냅니다.
+  - CPU 쪽 포즈 정점(`mesh_preview::Pose::vertices`)은 필요할 때만 계산합니다: 더블클릭 선택, 소프트웨어 그림, 첫 프레임의 화면 맞춤.
+  - 게임도 뼈 행렬을 한 버퍼(`animation_matrices`)에 두고 오브젝트마다 오프셋(`animation_matrices_indices`)으로 읽습니다(`skinning.ffx`). 3단계(두대드)에서 여러 오브젝트를 한 번에 그릴 때 이 방식으로 합칩니다. 뼈별 UV·알파 팔레트(`ReadUVAlphaVector`)는 아직 없습니다.
 - wgpu는 잡히지 않은 오류가 나면 프로그램을 끝냅니다. 그래서 파이프라인은 오류 스코프 안에서 만들고, 장치에 오류 처리기를 달아 오류가 나면 미리보기를 소프트웨어로 돌립니다.
 - 행렬은 열 우선, 클립 깊이 -1~1로 만들고 `depth_zero_to_one`으로 바꿉니다. 화면 공간 y와 텍스처 v는 wgpu에서 아래쪽이 양수라서, 그림자 맵 좌표는 `0.5 - y * 0.5`로 읽습니다.
 - egui 0.38은 패널을 `Ui` 안에서만 엽니다(`App::ui`). 테스트에서 패스를 돌릴 때는 `crate::ui::run_ui`를 씁니다. 출력의 텍스처 변경분을 비워야 egui의 디버그 단언에 걸리지 않습니다.
@@ -149,7 +154,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 ### 검증
 
 - `cargo test render::`: 모든 셰이더와 변형을 조립해 naga로 파싱·검증합니다.
-- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
+- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 카드의 스키닝이 CPU 스키닝과 같은 픽셀에 그리는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
 - 실제 게임 모델을 OpenGL 경로와 나란히 비교하지 않고 OpenGL 경로를 지웠습니다. 앞으로 그림이 맞는지는 게임 HLSL과 게임 화면을 기준으로 봅니다.
 
 ## 셰이더 구현 순서
@@ -159,7 +164,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 | 단계 | 대상 | 지금 있는 것 | 할 일 | 참고 원본 |
 |---|---|---|---|---|
 | 1. 정적 메시 | `.fmt`, `.tgm` | 게임 기본 그래프대로 맵 해석(유전체·금속), GGX 직접광, 반구 환경광, 톤 곡선은 `present`로(2026-12-19) | 남음: 지역 `.env`의 빛과 큐브맵, `PBRMetallicOpacity`·디테일 맵 같은 다른 그래프, 실제 모델로 화면 확인 | `renderer/lighting.ffx`, `shadows.ffx`, include `tonemapping`, `cubemap*filter` |
-| 2. 스킨 메시 | `.sm`/`.smd`, `.ast` | CPU 스키닝 결과를 포즈마다 업로드 | GPU 스키닝(뼈 행렬 스토리지 버퍼, 정점별 뼈 인덱스·가중치), 애니메이션 재생 시 업로드 줄이기 | 셰이더 캐시의 스키닝 정점 셰이더 반사 정보 |
+| 2. 스킨 메시 | `.sm`/`.smd`, `.ast` | GPU 스키닝(뼈 행렬 스토리지 버퍼, 정점별 뼈·가중치), 포즈마다 뼈 행렬만 업로드, CPU 포즈는 필요할 때만(2026-12-19) | 남음: 뼈별 UV·알파 팔레트, 실제 애니메이션으로 화면 확인 | `renderer/skinning.ffx` |
 | 3. 두대드 | `.ao`(애니메이션 오브젝트), `.ddt`, `.dlp` | 오브젝트 하나씩 미리보기 | 같은 메시를 여러 개 그리는 인스턴싱, 오브젝트의 부착물·머티리얼 오버라이드 | `.ao`의 렌더 컴포넌트, 셰이더 캐시의 인스턴싱 정점 셰이더 |
 | 4. 이펙트 | `.epk`, `.pet`, `.trl` | 카드·모델 파티클, 블렌드 3종, 소프트 파티클, 아지랑이 | 게임의 이펙트 머티리얼 그래프에 맞춘 레이어 조합, 트레일, 왜곡·디졸브 | `renderer/particles.ffx`, `trails.ffx` |
 | 5. 파티클 | GPU 파티클 | CPU 시뮬레이션(`effects::sim`) | 컴퓨트 셰이더 시뮬레이션과 정렬, 바람 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |

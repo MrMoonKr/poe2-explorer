@@ -1,5 +1,8 @@
 // The model's depth as the key light sees it. Cut-out texels leave holes in the shadow as they do in the model.
 #include "material"
+#ifdef SKINNED
+#include "skin"
+#endif
 
 @group(0) @binding(0) var<uniform> light_clip: mat4x4<f32>;
 
@@ -8,9 +11,23 @@ struct VertexOut {
     @location(0) uv: vec2<f32>,
 }
 
+struct VertexIn {
+    @location(0) position: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+#ifdef SKINNED
+    @location(4) joints: vec4<u32>,
+    @location(5) weights: vec4<f32>,
+#endif
+}
+
 @vertex
-fn vs_main(@location(0) position: vec3<f32>, @location(3) uv: vec2<f32>) -> VertexOut {
+fn vs_main(v: VertexIn) -> VertexOut {
     var out: VertexOut;
+    var position = v.position;
+#ifdef SKINNED
+    position = (skin_matrix(v.joints, v.weights) * vec4<f32>(position, 1.0)).xyz;
+#endif
+    let uv = v.uv;
     out.clip = light_clip * vec4<f32>(position, 1.0);
     out.uv = uv;
     return out;

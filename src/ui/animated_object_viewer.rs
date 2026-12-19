@@ -6,7 +6,7 @@ use crate::ui::effects::sim::{self, Clock, Poses};
 use crate::ui::effects::{Effects, Held, Shown, Socket, When};
 use crate::ui::links;
 use std::collections::HashMap;
-use crate::ui::mesh_preview::{Materials, MeshData, MeshPreview, MeshPreviewState, Motion, Posed};
+use crate::ui::mesh_preview::{Materials, MeshData, MeshPreview, MeshPreviewState, Motion, Pose};
 use crate::ui::object_viewer::Loader;
 use eframe::egui::{self, Color32, RichText};
 
@@ -413,7 +413,7 @@ impl AnimatedObject {
 /// A moment of an animation, worked out once and kept while it is on screen.
 struct Frame {
     key: (Option<usize>, u32),
-    posed: Option<Posed>,
+    pose: Option<Pose>,
     joints: Vec<[f32; 3]>,
     version: u64,
 }
@@ -513,7 +513,7 @@ impl AnimatedObjectViewer {
             Self::refresh_effects(ui, skeleton, object.effects.as_ref(), anim);
         }
         let motion = anim.frame.as_ref().map(|frame| Motion {
-            posed: frame.posed.as_ref(),
+            pose: frame.pose.as_ref(),
             joints: &frame.joints,
             links: &object.links,
             version: frame.version,
@@ -530,11 +530,12 @@ impl AnimatedObjectViewer {
         let key = (anim.clip, at.to_bits());
         if anim.frame.as_ref().is_none_or(|f| f.key != key) {
             let world = skeleton.pose(anim.clip, at);
-            let posed = mesh.filter(|m| m.is_skinned()).map(|m| m.posed(&skeleton.skinning(&world)));
+            let pose = mesh.filter(|m| m.is_skinned()).map(|_| Pose::new(skeleton.skinning(&world)));
             let joints: Vec<[f32; 3]> = world.iter().map(|m| [m[3][0], m[3][1], m[3][2]]).collect();
             if anim.view.is_none() {
                 let (mut low, mut high) = rest.unwrap_or(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]));
-                for p in posed.as_ref().map_or(&joints[..], |p| &p.positions[..]) {
+                let posed = mesh.zip(pose.as_ref()).map(|(mesh, pose)| &pose.vertices(mesh).positions[..]);
+                for p in posed.unwrap_or(&joints[..]) {
                     for k in 0..3 {
                         low[k] = low[k].min(p[k]);
                         high[k] = high[k].max(p[k]);
@@ -543,7 +544,7 @@ impl AnimatedObjectViewer {
                 anim.view = low[0].is_finite().then_some((low, high));
             }
             anim.frames_made += 1;
-            anim.frame = Some(Frame { key, posed, joints, version: anim.frames_made });
+            anim.frame = Some(Frame { key, pose, joints, version: anim.frames_made });
         }
     }
 

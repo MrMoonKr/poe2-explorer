@@ -5,6 +5,9 @@
 #include "material"
 #include "colour"
 #include "lighting"
+#ifdef SKINNED
+#include "skin"
+#endif
 
 // The preview's lights stand in for an area's: a warm key that casts the shadow, a cool fill, and the sky above and the ground below.
 const KEY_LIGHT = vec3<f32>(1.7, 1.65, 1.56);
@@ -22,6 +25,10 @@ struct VertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) tangent: vec4<f32>,
     @location(3) uv: vec2<f32>,
+#ifdef SKINNED
+    @location(4) joints: vec4<u32>,
+    @location(5) weights: vec4<f32>,
+#endif
 }
 
 struct VertexOut {
@@ -32,13 +39,25 @@ struct VertexOut {
     @location(3) uv: vec2<f32>,
 }
 
+// SKINNED: the vertex comes in its bind pose and is carried into the pose by its bones.
 fn place(v: VertexIn) -> VertexOut {
     var out: VertexOut;
-    out.world = v.position;
-    out.normal = v.normal;
-    out.tangent = v.tangent;
+    var position = v.position;
+    var normal = v.normal;
+    var tangent = v.tangent;
+#ifdef SKINNED
+    let m = skin_matrix(v.joints, v.weights);
+    position = (m * vec4<f32>(position, 1.0)).xyz;
+    normal = skin_direction(m, normal);
+    if (tangent.w != 0.0) {
+        tangent = vec4<f32>(skin_direction(m, tangent.xyz), tangent.w);
+    }
+#endif
+    out.world = position;
+    out.normal = normal;
+    out.tangent = tangent;
     out.uv = v.uv;
-    out.clip = frame.clip * vec4<f32>(v.position, 1.0);
+    out.clip = frame.clip * vec4<f32>(position, 1.0);
     return out;
 }
 

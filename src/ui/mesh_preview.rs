@@ -436,9 +436,38 @@ pub struct Posed {
     pub tangents: Vec<[f32; 4]>,
 }
 
-/// What moves a mesh in the preview: its vertices in a pose, the bones as joints and links, and a number that changes with the pose.
+/// A skinned mesh's pose: a matrix per bone, and the vertices it gives, worked out on the processor only when something asks
+/// (picking, the software picture, framing), since the graphics card moves the vertices itself.
+pub struct Pose {
+    pub skinning: Vec<crate::parsers::model::pose::Mat4>,
+    posed: std::sync::OnceLock<Posed>,
+}
+
+impl Pose {
+    pub fn new(skinning: Vec<crate::parsers::model::pose::Mat4>) -> Self {
+        Self { skinning, posed: std::sync::OnceLock::new() }
+    }
+
+    /// The mesh's vertices in this pose.
+    pub fn vertices(&self, mesh: &MeshData) -> &Posed {
+        self.posed.get_or_init(|| mesh.posed(&self.skinning))
+    }
+}
+
+/// A mesh's positions, normals and tangents, in `pose` when it is skinned and has one.
+fn vertices<'a>(mesh: &'a MeshData, pose: Option<&'a Pose>) -> (&'a [[f32; 3]], &'a [[f32; 3]], &'a [[f32; 4]]) {
+    match pose.filter(|_| mesh.is_skinned()) {
+        Some(pose) => {
+            let posed = pose.vertices(mesh);
+            (&posed.positions, &posed.normals, &posed.tangents)
+        }
+        None => (&mesh.positions, &mesh.normals, &mesh.tangents),
+    }
+}
+
+/// What moves a mesh in the preview: its pose, the bones as joints and links, and a number that changes with the pose.
 pub struct Motion<'a> {
-    pub posed: Option<&'a Posed>,
+    pub pose: Option<&'a Pose>,
     pub joints: &'a [[f32; 3]],
     pub links: &'a [(usize, usize)],
     pub version: u64,
@@ -1047,10 +1076,7 @@ impl MeshPreview {
     pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
-        let (positions, normals, tangents) = match motion.and_then(|m| m.posed) {
-            Some(posed) => (&posed.positions[..], &posed.normals[..], &posed.tangents[..]),
-            None => (&mesh.positions[..], &mesh.normals[..], &mesh.tangents[..]),
-        };
+        let pose = motion.and_then(|m| m.pose).filter(|_| mesh.is_skinned());
         let joints = motion.map_or(&mesh.positions[..], |m| m.joints);
         let links = motion.map_or(&mesh.lines[..], |m| m.links);
         let pose_version = motion.map_or(0, |m| m.version);
@@ -1126,7 +1152,7 @@ impl MeshPreview {
             true => vec![(tri_start, tri_end)],
             false => mesh.shapes.iter().enumerate().filter(|(i, _)| !undrawn(*i)).map(|(_, (_, start, count))| (*start.max(&tri_start), (start + count).min(tri_end))).filter(|(first, end)| first < end).collect(),
         };
-        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, |eye, ray| navigate::pick(positions, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
+        let gizmo = navigate::steer(ui, &resp, rect, &frame, state, |eye, ray| navigate::pick(vertices(mesh, pose).0, &mesh.indices, drawn.into_iter().flat_map(|(first, end)| first..end), eye, ray));
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, if dark { Color32::from_rgb(22, 22, 28) } else { Color32::from_rgb(240, 240, 246) });
@@ -1210,12 +1236,16 @@ impl MeshPreview {
                 draws.push(gpu::Draw { first: 0, count: mesh.indices.len(), material: None, tint, darkest, hidden: false });
             }
             let world_up = if state.z_up { [0.0, 0.0, -1.0] } else { [0.0, 1.0, 0.0] };
+            // The card skins the mesh when it can: the bind pose goes once and each pose sends only its bone matrices.
+            let on_card = pose.filter(|_| gpu::skins(ui.ctx()));
+            let (positions, normals, tangents) = vertices(mesh, if on_card.is_some() { None } else { pose });
             let view = gpu::View {
                 mesh,
                 positions,
                 normals,
                 tangents,
-                pose: pose_version,
+                pose: if on_card.is_some() { gpu::BIND_POSE } else { pose_version },
+                skinning: on_card.map(|p| &p.skinning[..]),
                 draws,
                 cam: &cam,
                 rect,
@@ -1245,6 +1275,7 @@ impl MeshPreview {
                 return;
             }
         }
+        let (positions, normals, tangents) = vertices(mesh, pose);
         let projected: Vec<Option<(Pos2, f32)>> = positions.iter().map(|p| cam.project(*p)).collect();
         // Below 1.5 pixels a point, edges are drawn at twice the size and averaged down by the sampler.
         let scale = ui.ctx().pixels_per_point() * if ui.ctx().pixels_per_point() < 1.5 { 2.0 } else { 1.0 };

@@ -5,10 +5,14 @@ use super::{Camera, Material, MeshData};
 use crate::ui::effects::look::{Blend, Look};
 use crate::ui::effects::ParticleMesh;
 use eframe::egui::{self, Color32, Rect};
+use crate::parsers::model::pose::Mat4;
 use std::sync::Arc;
 
 /// Floats per vertex in the buffer that moves with the pose: position, normal, tangent.
 pub(super) const MOVING: usize = 10;
+
+/// The pose number of a skinned mesh's bind pose, sent once when the card moves the vertices itself.
+pub(super) const BIND_POSE: u64 = u64::MAX;
 
 /// One run of triangles drawn with one material.
 pub(super) struct Draw {
@@ -70,6 +74,8 @@ pub(super) struct View<'a> {
     pub step: f32,
     pub line: Color32,
     pub effects: Option<EffectScene>,
+    /// For a skinned mesh the card moves itself: one matrix per bone, carrying its bind-pose vertices (`positions` above) into the pose.
+    pub skinning: Option<&'a [Mat4]>,
 }
 
 /// The same, owned, for the paint callback to carry.
@@ -94,12 +100,16 @@ pub(super) struct Scene {
     pub dark: bool,
     pub ground: Ground,
     pub effects: Option<EffectScene>,
+    /// The bone matrices of this pose, when the card skins the mesh.
+    pub bones: Option<Vec<Mat4>>,
 }
 
 pub(super) struct Geometry {
     pub vertices: usize,
     pub uvs: Vec<f32>,
     pub indices: Vec<u32>,
+    /// Each vertex's bones and their weights out of 255, for a skinned mesh; empty otherwise.
+    pub skin: Vec<([u16; 4], [u8; 4])>,
 }
 
 /// The floor as an endless plane that each pixel's ray meets, so its horizon is a straight line.
@@ -123,6 +133,11 @@ pub(super) fn problem(ctx: &egui::Context) -> Option<String> {
     super::wgpu_view::problem(ctx)
 }
 
+/// Whether the card moves a skinned mesh by its bones itself, so the caller can send the bind pose and the bone matrices.
+pub(super) fn skins(ctx: &egui::Context) -> bool {
+    super::wgpu_view::skins(ctx)
+}
+
 /// Queues the picture for egui's painter; false when the graphics card cannot draw it and the caller should.
 pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
     super::wgpu_view::installed(painter.ctx()) && super::wgpu_view::draw(painter, view)
@@ -133,7 +148,8 @@ pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
 pub(super) fn scene(view: View, known: Option<Option<u64>>) -> Scene {
     let geometry = known.is_none().then(|| {
         let uvs = view.mesh.uvs.iter().flatten().copied().collect();
-        Arc::new(Geometry { vertices: view.mesh.positions.len(), uvs, indices: view.mesh.indices.clone() })
+        let skin = if view.mesh.skin.len() == view.mesh.positions.len() { view.mesh.skin.clone() } else { Vec::new() };
+        Arc::new(Geometry { vertices: view.mesh.positions.len(), uvs, indices: view.mesh.indices.clone(), skin })
     });
     let moving = (known.flatten() != Some(view.pose)).then(|| {
         let mut data = Vec::with_capacity(view.positions.len() * MOVING);
@@ -178,6 +194,7 @@ pub(super) fn scene(view: View, known: Option<Option<u64>>) -> Scene {
         dark: view.dark,
         ground,
         effects: view.effects,
+        bones: view.skinning.map(|m| m.to_vec()),
     }
 }
 
