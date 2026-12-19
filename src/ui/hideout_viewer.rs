@@ -3,7 +3,7 @@
 use crate::parsers::arm::{ArmFile, Direction, Slot, SlotK};
 use crate::parsers::tdt::TdtHeader;
 use crate::ui::links;
-use crate::ui::mesh_preview::{MeshData, MeshPreview, MeshPreviewState, Turn};
+use crate::ui::mesh_preview::{MeshData, MeshPreview, MeshPreviewState, Placed, Turn};
 use egui::{Color32, RichText};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -32,8 +32,17 @@ pub struct Hideout {
     pub tiles: Vec<(String, usize)>,
     /// The `.tgt` files a lone tile is drawn from.
     pub graphics: Vec<String>,
+    /// The room's doodads: each model once, with every place the room puts it.
+    pub doodads: Vec<DoodadSet>,
     /// What could not be drawn, a sentence each.
     pub left_out: Vec<String>,
+}
+
+/// One doodad model, fixed in its bind pose, and the matrix (rows acting on a point) of each copy the room places.
+pub struct DoodadSet {
+    pub path: String,
+    pub mesh: MeshData,
+    pub placed: Vec<crate::parsers::model::pose::Mat4>,
 }
 
 /// A tile the tile set offers, with its weight for a random pick.
@@ -115,6 +124,7 @@ impl Hideout {
                 hideout.room = Some(room);
                 let placements = hideout.place(&arm, &candidates);
                 hideout.build(&candidates, &placements, files);
+                hideout.place_doodads(&arm, files);
             }
             Err(why) => hideout.left_out.push(why),
         }
@@ -123,7 +133,7 @@ impl Hideout {
 
     /// Nothing placed yet, for a note to go in.
     pub fn empty() -> Self {
-        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), left_out: Vec::new() }
+        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), left_out: Vec::new() }
     }
 
     /// The tile at `path` alone.
@@ -228,6 +238,51 @@ impl Hideout {
         }
     }
 
+    /// Loads each doodad the room names once and stands every copy on the ground where the room puts it.
+    fn place_doodads(&mut self, arm: &ArmFile, files: &Files) {
+        if arm.doodads.is_empty() {
+            return;
+        }
+        let heights = self.ground.as_ref().map(Heights::new);
+        let mut sets: Vec<DoodadSet> = Vec::new();
+        let mut unread: Vec<String> = Vec::new();
+        let mut aloft = 0;
+        for doodad in &arm.doodads {
+            let path = links::normalize(&doodad.ao_file);
+            if unread.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                continue;
+            }
+            let at = match sets.iter().position(|s| s.path.eq_ignore_ascii_case(&path)) {
+                Some(at) => at,
+                None => match doodad_mesh(&path, files) {
+                    Some(mesh) => {
+                        sets.push(DoodadSet { path: path.clone(), mesh, placed: Vec::new() });
+                        sets.len() - 1
+                    }
+                    None => {
+                        unread.push(path);
+                        continue;
+                    }
+                },
+            };
+            let [x, y] = doodad_spot(doodad);
+            let z = heights.as_ref().and_then(|h| h.top(x, y)).unwrap_or_else(|| {
+                aloft += 1;
+                0.0
+            });
+            sets[at].placed.push(doodad_matrix(doodad, [x, y, z]));
+        }
+        if !unread.is_empty() {
+            let verb = if unread.len() == 1 { "names" } else { "name" };
+            self.left_out.push(format!("{} of the room's doodads {verb} no model this view reads.", counted(unread.len(), "kind")));
+        }
+        if aloft > 0 {
+            let verb = if aloft == 1 { "stands" } else { "stand" };
+            self.left_out.push(format!("{} {verb} where no ground was laid, at height 0.", counted(aloft, "doodad")));
+        }
+        self.doodads = sets;
+    }
+
     /// The cells of each tile placed, and their meshes by path; notes the tiles that cannot be drawn.
     fn read_cells(&mut self, candidates: &[Candidate], placements: &[Placement], files: &Files) -> (Cells, HashMap<String, MeshData>) {
         let mut uses = vec![0usize; candidates.len()];
@@ -273,6 +328,90 @@ impl Hideout {
             })
             .collect();
         (cells, meshes)
+    }
+}
+
+/// A doodad's model as the client builds it from its `.ao`, held still in its bind pose.
+fn doodad_mesh(path: &str, files: &Files) -> Option<MeshData> {
+    let mut loader = |p: &str| (files.one)(p);
+    let object = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(path, None, &mut loader)?;
+    let mesh = object.mesh?;
+    let mesh = match &object.skeleton {
+        Some(skeleton) => mesh.frozen(&skeleton.skinning(&skeleton.bind)),
+        None => mesh,
+    };
+    (mesh.triangle_count() > 0).then_some(mesh)
+}
+
+/// Where a doodad stands on the ground, in world units from the room's south-west corner: the exact spot a newer room gives,
+/// else the middle of its subtile.
+fn doodad_spot(doodad: &crate::parsers::arm::Doodad) -> [f32; 2] {
+    if let Some(&(x, y)) = doodad.float_pairs.as_ref().and_then(|p| p.first()) {
+        return [x, y];
+    }
+    let subtile = TILE / crate::parsers::arm::SUBTILES_PER_TILE;
+    [(doodad.x as f32 + 0.5) * subtile, (doodad.y as f32 + 0.5) * subtile]
+}
+
+/// The doodad's turn (the room's quaternion x, y, z, w, or its angle about the up axis in older rooms), its scale, then its spot.
+fn doodad_matrix(doodad: &crate::parsers::arm::Doodad, at: [f32; 3]) -> crate::parsers::model::pose::Mat4 {
+    let half = doodad.radians1 * 0.5;
+    let q = match (doodad.trig1, doodad.trig2, doodad.trig3, doodad.trig4) {
+        (Some(x), Some(y), Some(z), Some(w)) if x * x + y * y + z * z + w * w > 1e-6 => [x, y, z, w],
+        _ => [0.0, 0.0, half.sin(), half.cos()],
+    };
+    let length = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let [x, y, z, w] = q.map(|v| v / length);
+    // The turn as it acts on a column vector; a point here is a row, so each row of the matrix is a column of the turn.
+    let turn = [
+        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+        [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
+        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
+    ];
+    let scale = if doodad.scale.is_finite() && doodad.scale > 0.0 { doodad.scale } else { 1.0 };
+    let row = |i: usize| [turn[0][i] * scale, turn[1][i] * scale, turn[2][i] * scale, 0.0];
+    [row(0), row(1), row(2), [at[0], at[1], at[2], 1.0]]
+}
+
+/// The ground's triangles by the tile they lie over, to find the ground's height under a point.
+struct Heights<'a> {
+    mesh: &'a MeshData,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl<'a> Heights<'a> {
+    fn new(mesh: &'a MeshData) -> Self {
+        let mut cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+        for tri in 0..mesh.triangle_count() {
+            let corners = [0, 1, 2].map(|k| mesh.positions[mesh.indices[tri * 3 + k] as usize]);
+            let cell = |v: f32| (v / TILE).floor() as i32;
+            let (x0, x1) = (corners.iter().map(|p| cell(p[0])).min().unwrap_or(0), corners.iter().map(|p| cell(p[0])).max().unwrap_or(0));
+            let (y0, y1) = (corners.iter().map(|p| cell(p[1])).min().unwrap_or(0), corners.iter().map(|p| cell(p[1])).max().unwrap_or(0));
+            for cx in x0..=x1.min(x0 + 4) {
+                for cy in y0..=y1.min(y0 + 4) {
+                    cells.entry((cx, cy)).or_default().push(tri);
+                }
+            }
+        }
+        Self { mesh, cells }
+    }
+
+    /// The highest ground over (x, y): the least z, as up is -z.
+    fn top(&self, x: f32, y: f32) -> Option<f32> {
+        let tris = self.cells.get(&((x / TILE).floor() as i32, (y / TILE).floor() as i32))?;
+        tris.iter()
+            .filter_map(|&tri| {
+                let [a, b, c] = [0, 1, 2].map(|k| self.mesh.positions[self.mesh.indices[tri * 3 + k] as usize]);
+                let det = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1]);
+                if det.abs() < 1e-6 {
+                    return None;
+                }
+                let u = ((b[1] - c[1]) * (x - c[0]) + (c[0] - b[0]) * (y - c[1])) / det;
+                let v = ((c[1] - a[1]) * (x - c[0]) + (a[0] - c[0]) * (y - c[1])) / det;
+                let w = 1.0 - u - v;
+                (u >= -1e-4 && v >= -1e-4 && w >= -1e-4).then(|| u * a[2] + v * b[2] + w * c[2])
+            })
+            .min_by(f32::total_cmp)
     }
 }
 
@@ -370,7 +509,10 @@ impl HideoutViewer {
             egui::ScrollArea::vertical().id_salt(("hideout_details_scroll", id)).show(ui, |ui| Self::details(ui, id, hideout, &mut opened));
         });
         match &hideout.ground {
-            Some(ground) => MeshPreview::show(ui, id, ground, preview, materials, wanted),
+            Some(ground) => {
+                let placed: Vec<Placed> = hideout.doodads.iter().map(|d| Placed { mesh: &d.mesh, at: &d.placed }).collect();
+                MeshPreview::show_placed(ui, id, ground, &placed, preview, materials, wanted)
+            }
             None => {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Nothing to draw.").weak());
@@ -401,6 +543,18 @@ impl HideoutViewer {
                     ui.horizontal(|ui| {
                         ui.add_sized([32.0, 16.0], egui::Label::new(RichText::new(format!("{uses}×")).weak().small()));
                         links::labelled_link(ui, &file_name(path), path, opened);
+                    });
+                }
+            });
+        }
+        if !hideout.doodads.is_empty() {
+            let copies: usize = hideout.doodads.iter().map(|d| d.placed.len()).sum();
+            let title = format!("{} of {}", counted(copies, "doodad"), counted(hideout.doodads.len(), "model"));
+            egui::CollapsingHeader::new(title).id_salt(("hideout_doodads", id)).default_open(false).show(ui, |ui| {
+                for doodad in &hideout.doodads {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([32.0, 16.0], egui::Label::new(RichText::new(format!("{}×", doodad.placed.len())).weak().small()));
+                        links::labelled_link(ui, &file_name(&doodad.path), &doodad.path, opened);
                     });
                 }
             });
@@ -472,17 +626,50 @@ mod tests {
         }
     }
 
+    fn doodad(radians: f32, quaternion: Option<[f32; 4]>, scale: f32) -> crate::parsers::arm::Doodad {
+        let mut d = crate::parsers::arm::Doodad::default();
+        d.radians1 = radians;
+        d.scale = scale;
+        if let Some([x, y, z, w]) = quaternion {
+            (d.trig1, d.trig2, d.trig3, d.trig4) = (Some(x), Some(y), Some(z), Some(w));
+        }
+        d
+    }
+
+    fn apply(m: &crate::parsers::model::pose::Mat4, p: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| p[0] * m[0][i] + p[1] * m[1][i] + p[2] * m[2][i] + m[3][i])
+    }
+
+    #[test]
+    fn a_doodad_turns_about_up_scales_and_stands_at_its_spot() {
+        let half = std::f32::consts::FRAC_PI_4;
+        for d in [doodad(std::f32::consts::FRAC_PI_2, None, 2.0), doodad(0.0, Some([0.0, 0.0, half.sin(), half.cos()]), 2.0)] {
+            let p = apply(&doodad_matrix(&d, [100.0, 200.0, -5.0]), [1.0, 0.0, 0.0]);
+            assert!((p[0] - 100.0).abs() < 1e-4 && (p[1] - 202.0).abs() < 1e-4 && (p[2] + 5.0).abs() < 1e-4, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn the_ground_is_found_under_a_point_and_the_highest_wins() {
+        let mut ground = crate::ui::mesh_preview::empty();
+        ground.positions = vec![[0.0, 0.0, -10.0], [500.0, 0.0, -10.0], [0.0, 500.0, -10.0], [0.0, 0.0, -40.0], [500.0, 0.0, -40.0], [0.0, 500.0, -40.0]];
+        ground.indices = vec![0, 1, 2, 3, 4, 5];
+        let heights = Heights::new(&ground);
+        assert_eq!(heights.top(100.0, 100.0), Some(-40.0));
+        assert_eq!(heights.top(400.0, 400.0), None);
+    }
+
     /// `cargo test --release hideouts_real_data -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn hideouts_real_data() {
-        let (reader, index) = crate::parsers::real_source();
-        let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, Some(&reader), None));
-        let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, Some(&reader), None);
+        let (reader, steam, index) = crate::parsers::real_install();
+        let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_ref(), steam.as_ref());
         let files = Files { one: &one, many: &many };
         let mut paths: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.ends_with(".hideout")).collect();
         paths.sort();
-        let (mut drawn, mut triangles) = (0, 0);
+        let (mut drawn, mut triangles, mut doodads) = (0, 0, 0);
         for path in &paths {
             let started = std::time::Instant::now();
             let hideout = Hideout::load(path, &files);
@@ -494,9 +681,23 @@ mod tests {
                 assert!(ground.positions.iter().all(|p| p.iter().all(|v| v.is_finite())));
             }
             let slots: usize = hideout.tiles.iter().map(|(_, n)| n).sum();
-            println!("{:<34} {:>4} slots {:>9} tris {:>6} ms  {}", hideout.name, slots, tris, started.elapsed().as_millis(), hideout.left_out.join(" "));
+            let copies: usize = hideout.doodads.iter().map(|d| d.placed.len()).sum();
+            for doodad in &hideout.doodads {
+                assert!(doodad.placed.iter().flatten().flatten().all(|v| v.is_finite()), "{}", doodad.path);
+            }
+            doodads += copies;
+            println!(
+                "{:<34} {:>4} slots {:>9} tris {:>4} doodads of {:>3} models {:>6} ms  {}",
+                hideout.name,
+                slots,
+                tris,
+                copies,
+                hideout.doodads.len(),
+                started.elapsed().as_millis(),
+                hideout.left_out.join(" ")
+            );
         }
-        println!("{} of {} hideouts draw ground, {} triangles in all", drawn, paths.len(), triangles);
+        println!("{} of {} hideouts draw ground, {} triangles and {} doodads in all", drawn, paths.len(), triangles, doodads);
         assert!(drawn * 10 >= paths.len() * 9, "{drawn} of {}", paths.len());
     }
 }

@@ -91,7 +91,7 @@ pub struct PoI {
     pub tag: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Doodad {
     pub x: u32,
     pub y: u32,

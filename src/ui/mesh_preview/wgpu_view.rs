@@ -4,7 +4,9 @@
 //! finished picture into egui's frame. Effects follow the model in a pass that tests against its depth and reads it
 //! for soft particles, and haze last, over a copy of everything drawn before it.
 
-use super::gpu::{self, EffectScene, Scene, MOVING};
+use super::gpu::{self, Batch, EffectScene, Scene, MOVING};
+use crate::parsers::model::pose::Mat4;
+use std::collections::HashMap;
 use super::{Material, MeshTexture};
 use crate::render::{self, targets::SceneTargets, wgpu, PipelineParts, DEPTH_FORMAT, SCENE_FORMAT};
 use crate::ui::effects::look::{Bend, Blend, MAX_LAYERS, MAX_TEXTURES};
@@ -17,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 const SHADOW_SIZE: u32 = 2048;
-const KEEP_MESHES: usize = 8;
+const KEEP_MESHES: usize = 512;
 const KEEP_MATERIALS: usize = 128;
 /// Bytes between one draw's settings and the next, which every device accepts as a dynamic offset.
 const DRAW_STRIDE: u64 = 256;
@@ -28,6 +30,8 @@ const CORNER: usize = 8;
 /// Bytes per vertex of a skinned mesh's bones and weights: four `u16` bone numbers, then four weights out of 255.
 const SKIN_STRIDE: u64 = 12;
 const SAMPLES: u32 = 4;
+/// Bytes per copy of a model: the four rows of its matrix.
+const COPY_STRIDE: u64 = 64;
 
 /// What the window's side knows of the card's: why it cannot draw, and the pose it holds for each mesh it has.
 #[derive(Default)]
@@ -35,7 +39,7 @@ struct Shared {
     failed: Option<String>,
     /// The device skins meshes itself, so a skinned mesh is sent in its bind pose with its bone matrices.
     skins: bool,
-    meshes: Vec<(u64, Option<u64>)>,
+    meshes: HashMap<u64, Option<u64>>,
 }
 
 type Status = Arc<Mutex<Shared>>;
@@ -91,10 +95,10 @@ pub(super) fn draw(painter: &egui::Painter, view: gpu::View) -> bool {
         if shared.failed.is_some() {
             return false;
         }
-        shared.meshes.iter().find(|(serial, _)| *serial == view.mesh.serial).map(|(_, pose)| *pose)
+        shared.meshes.clone()
     };
     let rect = view.rect;
-    let picture = Picture { scene: gpu::scene(view, known), rect, pass: painter.ctx().cumulative_pass_nr(), slot: AtomicUsize::new(usize::MAX) };
+    let picture = Picture { scene: gpu::scene(view, |serial| known.get(&serial).copied()), rect, pass: painter.ctx().cumulative_pass_nr(), slot: AtomicUsize::new(usize::MAX) };
     painter.add(egui_wgpu::Callback::new_paint_callback(rect, picture));
     true
 }
@@ -295,6 +299,31 @@ struct GpuMesh {
     vertices: usize,
     index_count: usize,
     pose: Option<u64>,
+    /// The last picture that drew it, by `Preview::drawn`.
+    used: u64,
+}
+
+/// One draw of a model's triangles with one material: its settings' offset in the draws buffer.
+struct Run<'a> {
+    at: u32,
+    range: std::ops::Range<u32>,
+    group: &'a wgpu::BindGroup,
+    hidden: bool,
+}
+
+/// One model of the picture ready to draw: its buffers, its runs, and its copies in the copies buffer.
+struct Item<'a> {
+    /// The picture's own model, which the card may skin.
+    first: bool,
+    mesh: &'a GpuMesh,
+    runs: Vec<Run<'a>>,
+    copies: std::ops::Range<u64>,
+}
+
+impl Item<'_> {
+    fn count(&self) -> u32 {
+        (self.copies.end - self.copies.start) as u32
+    }
 }
 
 struct GpuMaterial {
@@ -373,6 +402,8 @@ struct Slot {
     models: Option<Models>,
     /// This picture's bone matrices, for a mesh the card skins.
     bones: Stream,
+    /// The matrix of every copy of every model in the picture.
+    placed: Stream,
 }
 
 struct Pipelines {
@@ -410,16 +441,19 @@ struct ModelPipelines {
 }
 
 impl ModelPipelines {
-    /// `skinned`: the vertices come in their bind pose with their bones and weights, a third vertex buffer, and the pose's bone
+    /// Every copy's matrix comes as the third vertex buffer, one a copy.
+    /// `skinned`: the vertices come in their bind pose with their bones and weights, a fourth vertex buffer, and the pose's bone
     /// matrices are bound as group 3.
     fn new(device: &wgpu::Device, skinned: bool, model_layout: &wgpu::PipelineLayout, shadow_layout: &wgpu::PipelineLayout, samples: u32) -> Result<Self, String> {
         let defines: &[&str] = if skinned { &["SKINNED"] } else { &[] };
         let moving_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
         let uv_attributes = wgpu::vertex_attr_array![3 => Float32x2];
         let skin_attributes = wgpu::vertex_attr_array![4 => Uint16x4, 5 => Unorm8x4];
+        let copy_attributes = wgpu::vertex_attr_array![6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
         let mut buffers = vec![
             Some(wgpu::VertexBufferLayout { array_stride: (MOVING * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &moving_attributes }),
             Some(wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &uv_attributes }),
+            Some(wgpu::VertexBufferLayout { array_stride: COPY_STRIDE, step_mode: wgpu::VertexStepMode::Instance, attributes: &copy_attributes }),
         ];
         if skinned {
             buffers.push(Some(wgpu::VertexBufferLayout { array_stride: SKIN_STRIDE, step_mode: wgpu::VertexStepMode::Vertex, attributes: &skin_attributes }));
@@ -489,7 +523,9 @@ struct Preview {
     status: Status,
     pipelines: Result<Pipelines, String>,
     samples: u32,
-    meshes: Vec<GpuMesh>,
+    meshes: HashMap<u64, GpuMesh>,
+    /// Pictures drawn so far, to tell which meshes went longest unused.
+    drawn: u64,
     materials: Vec<(Arc<Material>, GpuMaterial)>,
     effect_textures: Vec<(Arc<Material>, wgpu::TextureView)>,
     slots: Vec<Slot>,
@@ -806,6 +842,7 @@ impl Slot {
             effect_settings: Stream::new("preview effect settings", wgpu::BufferUsages::UNIFORM),
             models: None,
             bones: Stream::new("preview bones", wgpu::BufferUsages::STORAGE),
+            placed: Stream::new("preview copies", wgpu::BufferUsages::VERTEX),
         }
     }
 }
@@ -813,7 +850,7 @@ impl Slot {
 impl Preview {
     fn new(state: &egui_wgpu::RenderState, status: Status) -> Self {
         let samples = render::samples(&state.adapter, &[SCENE_FORMAT, DEPTH_FORMAT], SAMPLES);
-        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: Vec::new(), materials: Vec::new(), effect_textures: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0 }
+        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0 }
     }
 
     /// The slot for the next picture of egui's pass `pass`; slots no picture of the last pass used are let go.
@@ -827,44 +864,55 @@ impl Preview {
         self.used - 1
     }
 
-    /// The mesh's buffers, sent first if the card has not seen it, and moved to the scene's pose.
-    fn mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) -> Option<usize> {
-        if let Some(at) = self.meshes.iter().position(|m| m.serial == scene.mesh) {
-            let mesh = self.meshes.remove(at);
-            self.meshes.push(mesh);
-        } else if let Some(geometry) = scene.geometry.as_ref().filter(|g| g.vertices > 0 && !g.indices.is_empty() && g.uvs.len() == g.vertices * 2) {
+    /// The batch's mesh buffers, sent first if the card has not seen it, and moved to the batch's pose.
+    fn mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, batch: &Batch) {
+        if !self.meshes.contains_key(&batch.mesh) {
+            let Some(geometry) = batch.geometry.as_ref().filter(|g| g.vertices > 0 && !g.indices.is_empty() && g.uvs.len() == g.vertices * 2) else {
+                return;
+            };
             let vertex = wgpu::BufferUsages::VERTEX;
-            self.meshes.push(GpuMesh {
-                serial: scene.mesh,
-                moving: device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview pose"), size: (geometry.vertices * MOVING * 4) as u64, usage: vertex | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
-                uvs: data_buffer(device, "preview uvs", bytemuck::cast_slice(&geometry.uvs), vertex),
-                indices: data_buffer(device, "preview indices", bytemuck::cast_slice(&geometry.indices), wgpu::BufferUsages::INDEX),
-                lines: data_buffer(device, "preview edges", bytemuck::cast_slice(&edges(&geometry.indices)), wgpu::BufferUsages::INDEX),
-                skin: (geometry.skin.len() == geometry.vertices).then(|| data_buffer(device, "preview skin", &skin_bytes(&geometry.skin), vertex)),
-                vertices: geometry.vertices,
-                index_count: geometry.indices.len(),
-                pose: None,
-            });
-            if self.meshes.len() > KEEP_MESHES {
-                self.meshes.remove(0);
-            }
-        } else {
-            return None;
+            self.meshes.insert(
+                batch.mesh,
+                GpuMesh {
+                    serial: batch.mesh,
+                    moving: device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview pose"), size: (geometry.vertices * MOVING * 4) as u64, usage: vertex | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                    uvs: data_buffer(device, "preview uvs", bytemuck::cast_slice(&geometry.uvs), vertex),
+                    indices: data_buffer(device, "preview indices", bytemuck::cast_slice(&geometry.indices), wgpu::BufferUsages::INDEX),
+                    lines: data_buffer(device, "preview edges", bytemuck::cast_slice(&edges(&geometry.indices)), wgpu::BufferUsages::INDEX),
+                    skin: (geometry.skin.len() == geometry.vertices).then(|| data_buffer(device, "preview skin", &skin_bytes(&geometry.skin), vertex)),
+                    vertices: geometry.vertices,
+                    index_count: geometry.indices.len(),
+                    pose: None,
+                    used: 0,
+                },
+            );
         }
-        let mesh = self.meshes.last_mut().expect("the mesh was just placed last");
-        if let Some(moving) = scene.moving.as_ref().filter(|m| m.len() == mesh.vertices * MOVING && mesh.pose != Some(scene.pose)) {
+        let Some(mesh) = self.meshes.get_mut(&batch.mesh) else { return };
+        mesh.used = self.drawn;
+        if let Some(moving) = batch.moving.as_ref().filter(|m| m.len() == mesh.vertices * MOVING && mesh.pose != Some(batch.pose)) {
             queue.write_buffer(&mesh.moving, 0, bytemuck::cast_slice(moving));
-            mesh.pose = Some(scene.pose);
+            mesh.pose = Some(batch.pose);
         }
-        mesh.pose.is_some().then_some(self.meshes.len() - 1)
+    }
+
+    /// Lets the meshes go that went longest undrawn, past `KEEP_MESHES`, keeping those this picture draws.
+    fn forget_meshes(&mut self) {
+        if self.meshes.len() <= KEEP_MESHES {
+            return;
+        }
+        let mut ages: Vec<(u64, u64)> = self.meshes.values().filter(|m| m.used != self.drawn).map(|m| (m.used, m.serial)).collect();
+        ages.sort_unstable();
+        for (_, serial) in ages.into_iter().take(self.meshes.len() - KEEP_MESHES) {
+            self.meshes.remove(&serial);
+        }
     }
 
     /// The card's copy of each draw's material, sent the first time it is drawn.
-    fn materials(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) -> Vec<Option<usize>> {
+    fn materials(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) -> Vec<Vec<Option<usize>>> {
         let Ok(pipelines) = &self.pipelines else {
             return Vec::new();
         };
-        for material in scene.draws.iter().filter_map(|d| d.material.as_ref()) {
+        for material in scene.batches.iter().flat_map(|b| &b.draws).filter_map(|d| d.material.as_ref()) {
             if self.materials.iter().any(|(m, _)| Arc::ptr_eq(m, material)) {
                 continue;
             }
@@ -888,7 +936,8 @@ impl Preview {
                 self.materials.remove(0);
             }
         }
-        scene.draws.iter().map(|d| d.material.as_ref().and_then(|m| self.materials.iter().position(|(known, _)| Arc::ptr_eq(known, m)))).collect()
+        let find = |d: &gpu::Draw| d.material.as_ref().and_then(|m| self.materials.iter().position(|(known, _)| Arc::ptr_eq(known, m)));
+        scene.batches.iter().map(|b| b.draws.iter().map(find).collect()).collect()
     }
 
     /// Each effect draw's textures by layer, sending any the card has not seen.
@@ -921,10 +970,14 @@ impl Preview {
         if lock(&self.status).failed.is_some() {
             return Ok(());
         }
-        let mesh = self.mesh(device, queue, scene);
+        self.drawn += 1;
+        for batch in &scene.batches {
+            self.mesh(device, queue, batch);
+        }
+        self.forget_meshes();
         let materials = self.materials(device, queue, scene);
         let effect_units = self.effect_units(device, queue, scene);
-        lock(&self.status).meshes = self.meshes.iter().map(|m| (m.serial, m.pose)).collect();
+        lock(&self.status).meshes = self.meshes.values().map(|m| (m.serial, m.pose)).collect();
         let Ok(pipelines) = &self.pipelines else {
             return Ok(());
         };
@@ -953,47 +1006,65 @@ impl Preview {
             }));
             picture.targets = Some(targets);
         }
-        if picture.capacity < scene.draws.len() {
-            picture.capacity = scene.draws.len().next_power_of_two();
+        let total: usize = scene.batches.iter().map(|b| b.draws.len()).sum();
+        if picture.capacity < total {
+            picture.capacity = total.next_power_of_two();
             picture.draws = uniform_buffer(device, "preview draws", DRAW_STRIDE * picture.capacity as u64);
             picture.draws_group = draws_group(device, pipelines, &picture.draws);
         }
 
         queue.write_buffer(&picture.frame, 0, bytemuck::bytes_of(&FrameUniform::new(scene)));
         queue.write_buffer(&picture.light, 0, bytemuck::cast_slice(&render::depth_zero_to_one(scene.light_clip)));
-        let mut settings = vec![0u8; DRAW_STRIDE as usize * scene.draws.len()];
-        for (i, (draw, material)) in scene.draws.iter().zip(&materials).enumerate() {
-            let material = material.map(|at| &self.materials[at].1);
-            let (surface, metal) = shading_uniform(material.map_or(&Shading::default(), |m| &m.shading));
-            let uniform = DrawUniform {
-                tint: with(draw.tint, draw.darkest),
-                glow_colour: with(material.map_or([0.0; 3], |m| m.glow_colour), 0.0),
-                flags: material.map_or([0; 4], |m| m.flags),
-                surface,
-                metal,
-            };
-            let at = i * DRAW_STRIDE as usize;
-            settings[at..at + std::mem::size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+        // Each batch's draws follow the one before's in the draws buffer, and its copies the one before's in the copies buffer.
+        let mut settings = vec![0u8; DRAW_STRIDE as usize * total];
+        let mut placed: Vec<Mat4> = Vec::new();
+        let mut items: Vec<Item> = Vec::new();
+        let mut first_draw = 0;
+        for (b, (batch, materials)) in scene.batches.iter().zip(&materials).enumerate() {
+            for (i, (draw, material)) in batch.draws.iter().zip(materials).enumerate() {
+                let material = material.map(|at| &self.materials[at].1);
+                let (surface, metal) = shading_uniform(material.map_or(&Shading::default(), |m| &m.shading));
+                let uniform = DrawUniform {
+                    tint: with(draw.tint, draw.darkest),
+                    glow_colour: with(material.map_or([0.0; 3], |m| m.glow_colour), 0.0),
+                    flags: material.map_or([0; 4], |m| m.flags),
+                    surface,
+                    metal,
+                };
+                let at = (first_draw + i) * DRAW_STRIDE as usize;
+                settings[at..at + std::mem::size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+            }
+            let base = placed.len() as u64;
+            placed.extend_from_slice(&batch.placed);
+            if let Some(mesh) = self.meshes.get(&batch.mesh).filter(|m| m.pose.is_some() && !batch.placed.is_empty()) {
+                // Each draw that fits in the mesh's indices, with its material's textures.
+                let runs = batch
+                    .draws
+                    .iter()
+                    .zip(materials)
+                    .enumerate()
+                    .filter(|(_, (draw, _))| draw.count > 0 && draw.first + draw.count <= mesh.index_count)
+                    .map(|(i, (draw, material))| Run {
+                        at: ((first_draw + i) as u64 * DRAW_STRIDE) as u32,
+                        range: draw.first as u32..(draw.first + draw.count) as u32,
+                        group: material.map_or(&pipelines.plain, |at| &self.materials[at].1.group),
+                        hidden: draw.hidden,
+                    })
+                    .collect();
+                items.push(Item { first: b == 0, mesh, runs, copies: base..placed.len() as u64 });
+            }
+            first_draw += batch.draws.len();
         }
         if !settings.is_empty() {
             queue.write_buffer(&picture.draws, 0, &settings);
         }
-
-        let mesh = mesh.map(|at| &self.meshes[at]);
-        // Each draw that fits in the mesh's indices, with its material's textures.
-        let runs: Vec<(usize, std::ops::Range<u32>, &wgpu::BindGroup)> = match mesh {
-            Some(mesh) => scene
-                .draws
-                .iter()
-                .zip(&materials)
-                .enumerate()
-                .filter(|(_, (draw, _))| draw.count > 0 && draw.first + draw.count <= mesh.index_count)
-                .map(|(i, (draw, material))| (i, draw.first as u32..(draw.first + draw.count) as u32, material.map_or(&pipelines.plain, |at| &self.materials[at].1.group)))
-                .collect(),
-            None => Vec::new(),
+        let Some(copies) = picture.placed.write(device, queue, bytemuck::cast_slice(&placed)).cloned() else {
+            return Ok(());
         };
+
         // A skinned mesh the card can move: its bones and weights, and this pose's bone matrices as group 3.
-        let skinning = match (mesh, scene.bones.as_ref(), pipelines.skinned.as_ref()) {
+        let first = items.first().filter(|item| item.first).map(|item| item.mesh);
+        let skinning = match (first, scene.bones.as_ref(), pipelines.skinned.as_ref()) {
             (Some(mesh), Some(bones), Some(skinned)) if !bones.is_empty() => mesh.skin.as_ref().and_then(|skin| {
                 let buffer = picture.bones.write(device, queue, bytemuck::cast_slice(bones))?.clone();
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1008,18 +1079,20 @@ impl Preview {
             }),
             _ => None,
         };
-        let models = skinning.as_ref().map_or(&pipelines.still, |(_, _, skinned)| *skinned);
-        let bind_mesh = |pass: &mut wgpu::RenderPass, mesh: &GpuMesh| {
-            pass.set_vertex_buffer(0, mesh.moving.slice(..));
-            pass.set_vertex_buffer(1, mesh.uvs.slice(..));
-            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            if let Some((skin, group, _)) = &skinning {
-                pass.set_vertex_buffer(2, skin.slice(..));
+        let skinned = |item: &Item| item.first && skinning.is_some();
+        let models = |item: &Item| skinning.as_ref().filter(|_| item.first).map_or(&pipelines.still, |(_, _, skinned)| *skinned);
+        let bind = |pass: &mut wgpu::RenderPass, item: &Item| {
+            pass.set_vertex_buffer(0, item.mesh.moving.slice(..));
+            pass.set_vertex_buffer(1, item.mesh.uvs.slice(..));
+            pass.set_vertex_buffer(2, copies.slice(item.copies.start * COPY_STRIDE..item.copies.end * COPY_STRIDE));
+            pass.set_index_buffer(item.mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if let (Some((skin, group, _)), true) = (&skinning, skinned(item)) {
+                pass.set_vertex_buffer(3, skin.slice(..));
                 pass.set_bind_group(3, group, &[]);
             }
         };
 
-        if let (Some(mesh), true) = (mesh, scene.lit) {
+        if scene.lit && !items.is_empty() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("preview shadow"),
                 color_attachments: &[],
@@ -1030,14 +1103,16 @@ impl Preview {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&models.shadow);
             pass.set_bind_group(0, &picture.light_group, &[]);
-            bind_mesh(&mut pass, mesh);
-            // A material the game draws only as a shadow still casts one.
-            for (i, range, group) in &runs {
-                pass.set_bind_group(1, *group, &[]);
-                pass.set_bind_group(2, &picture.draws_group, &[(*i as u64 * DRAW_STRIDE) as u32]);
-                pass.draw_indexed(range.clone(), 0, 0..1);
+            for item in &items {
+                pass.set_pipeline(&models(item).shadow);
+                bind(&mut pass, item);
+                // A material the game draws only as a shadow still casts one.
+                for run in &item.runs {
+                    pass.set_bind_group(1, run.group, &[]);
+                    pass.set_bind_group(2, &picture.draws_group, &[run.at]);
+                    pass.draw_indexed(run.range.clone(), 0, 0..item.count());
+                }
             }
         }
 
@@ -1052,22 +1127,24 @@ impl Preview {
             pass.set_bind_group(0, &picture.frame_group, &[]);
             pass.set_pipeline(&pipelines.backdrop);
             pass.draw(0..3, 0..1);
-            if let Some(mesh) = mesh {
-                let shown = || runs.iter().filter(|(i, _, _)| !scene.draws[*i].hidden);
-                pass.set_pipeline(&models.mesh[scene.cull as usize]);
-                bind_mesh(&mut pass, mesh);
-                for (i, range, group) in shown() {
-                    pass.set_bind_group(1, *group, &[]);
-                    pass.set_bind_group(2, &picture.draws_group, &[(*i as u64 * DRAW_STRIDE) as u32]);
-                    pass.draw_indexed(range.clone(), 0, 0..1);
+            for item in &items {
+                pass.set_pipeline(&models(item).mesh[scene.cull as usize]);
+                bind(&mut pass, item);
+                for run in item.runs.iter().filter(|r| !r.hidden) {
+                    pass.set_bind_group(1, run.group, &[]);
+                    pass.set_bind_group(2, &picture.draws_group, &[run.at]);
+                    pass.draw_indexed(run.range.clone(), 0, 0..item.count());
                 }
-                if scene.wireframe {
-                    pass.set_pipeline(&models.wire);
-                    pass.set_index_buffer(mesh.lines.slice(..), wgpu::IndexFormat::Uint32);
-                    for (i, range, group) in shown() {
-                        pass.set_bind_group(1, *group, &[]);
-                        pass.set_bind_group(2, &picture.draws_group, &[(*i as u64 * DRAW_STRIDE) as u32]);
-                        pass.draw_indexed(range.start * 2..range.end * 2, 0, 0..1);
+            }
+            if scene.wireframe {
+                for item in &items {
+                    pass.set_pipeline(&models(item).wire);
+                    bind(&mut pass, item);
+                    pass.set_index_buffer(item.mesh.lines.slice(..), wgpu::IndexFormat::Uint32);
+                    for run in item.runs.iter().filter(|r| !r.hidden) {
+                        pass.set_bind_group(1, run.group, &[]);
+                        pass.set_bind_group(2, &picture.draws_group, &[run.at]);
+                        pass.draw_indexed(run.range.start * 2..run.range.end * 2, 0, 0..item.count());
                     }
                 }
             }
@@ -1223,7 +1300,7 @@ mod tests {
     /// Draws a red square facing the camera, with its wireframe and effects if asked for, and reads back what egui's frame would get.
     /// The floor is left out (its level NaN, which no ray meets) so the backdrop shows around the square.
     fn shoot(state: &egui_wgpu::RenderState, wireframe: bool, effects: impl FnOnce(&Camera) -> Option<EffectScene>, name: &str) -> Shot {
-        shoot_with(state, wireframe, effects, None, None, name)
+        shoot_with(state, wireframe, effects, None, None, &|_| Vec::new(), name)
     }
 
     /// `shoot`, with the square drawn in `material`, and bound to bone 1 of `skinning` when given: moved by the card
@@ -1234,6 +1311,7 @@ mod tests {
         effects: impl FnOnce(&Camera) -> Option<EffectScene>,
         material: Option<Arc<Material>>,
         skinning: Option<(&dyn Fn(&Camera) -> Vec<crate::parsers::model::pose::Mat4>, bool)>,
+        copies: &dyn Fn(&Camera) -> Vec<Mat4>,
         name: &str,
     ) -> Shot {
         let (width, height) = (WIDTH, HEIGHT);
@@ -1256,6 +1334,18 @@ mod tests {
             None => (&mesh.positions[..], &mesh.normals[..], &mesh.tangents[..]),
         };
         let key = super::super::norm([0, 1, 2].map(|k| -cam.fwd[k] + cam.up[k] * 0.5));
+        // A green square half a unit across, drawn at each of `copies`.
+        let mut small = empty();
+        small.positions = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(a, b)| corner(a, b)).to_vec();
+        small.normals = vec![cam.fwd.map(|v| -v); 4];
+        small.indices = vec![0, 1, 2, 0, 2, 3];
+        let small = small.finish();
+        let placed = copies(&cam);
+        let extras = if placed.is_empty() {
+            Vec::new()
+        } else {
+            vec![gpu::Extra { mesh: &small, draws: vec![Draw { first: 0, count: 6, material: None, tint: [0.1, 0.9, 0.1], darkest: 0.3, hidden: false }], placed: &placed }]
+        };
         let view = gpu::View {
             mesh: &mesh,
             positions,
@@ -1283,8 +1373,9 @@ mod tests {
             line: egui::Color32::GRAY,
             effects: effects(&cam),
             skinning: bones.as_deref().filter(|_| on_card),
+            extras,
         };
-        let scene = gpu::scene(view, None);
+        let scene = gpu::scene(view, |_| None);
 
         let status = Status::default();
         let mut preview = Preview::new(state, status.clone());
@@ -1427,8 +1518,8 @@ mod tests {
             let surface = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 200])));
             Some(Arc::new(Material { colour: Some(colour), surface: Some((surface, SurfaceMap::NormalGlossAo)), glow: None, shading, hidden: false }))
         };
-        let plastic = shoot_with(&state, false, |_| None, material(false), None, "plastic");
-        let metal = shoot_with(&state, false, |_| None, material(true), None, "metal");
+        let plastic = shoot_with(&state, false, |_| None, material(false), None, &|_| Vec::new(), "plastic");
+        let metal = shoot_with(&state, false, |_| None, material(true), None, &|_| Vec::new(), "metal");
         let (p, m) = (plastic.at(WIDTH / 2, HEIGHT / 2), metal.at(WIDTH / 2, HEIGHT / 2));
         assert!(p[0] > 200 && p[0] > p[1] + 80, "the plastic square's middle is {:?}", p);
         assert!(m[0] < p[0] - 40, "the metal square's middle is {:?}, the plastic one's {:?}", m, p);
@@ -1438,6 +1529,37 @@ mod tests {
 
     /// The card skins the square as the processor does: bound to a bone that turns it a quarter about the view axis,
     /// moves it aside and lifts it, it lands on the same pixels whichever moves it, and away from where it was.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn each_copy_of_a_model_stands_where_its_matrix_puts_it() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        // In front of the red square: one copy as it is, one at half the size, each a unit to a side.
+        let spot = |cam: &Camera, side: f32| [0, 1, 2].map(|k| cam.right[k] * side - cam.fwd[k]);
+        let copies = |cam: &Camera| {
+            let place = |scale: f32, at: [f32; 3]| -> Mat4 { [[scale, 0.0, 0.0, 0.0], [0.0, scale, 0.0, 0.0], [0.0, 0.0, scale, 0.0], [at[0], at[1], at[2], 1.0]] };
+            vec![place(1.0, spot(cam, -1.0)), place(0.5, spot(cam, 1.0))]
+        };
+        let shot = shoot_with(&state, false, |_| None, None, None, &copies, "copies");
+        let at = |p: [f32; 3]| {
+            let (screen, _) = cam.project(p).expect("in front of the camera");
+            shot.at(screen.x as u32, screen.y as u32)
+        };
+        for side in [-1.0, 1.0] {
+            let p = at(spot(&cam, side));
+            assert!(p[1] > p[0] + 80, "the copy at {side} is {:?}, not green", p);
+        }
+        let between = at([0.0; 3]);
+        assert!(between[0] > between[1] + 80, "between the copies the red square shows, not {:?}", between);
+        // The half-size copy reaches half a unit's width less far: past it, the red square again.
+        let past = at(spot(&cam, 1.4));
+        assert!(past[0] > past[1] + 80, "past the small copy is {:?}", past);
+    }
+
     #[test]
     #[ignore = "needs a graphics card"]
     fn the_card_skins_as_the_processor_does() {
@@ -1461,8 +1583,8 @@ mod tests {
             vec![crate::parsers::model::pose::IDENTITY, turn]
         };
         let still = shoot(&state, false, |_| None, "unskinned");
-        let card = shoot_with(&state, false, |_| None, None, Some((&bones, true)), "skinned_card");
-        let processor = shoot_with(&state, false, |_| None, None, Some((&bones, false)), "skinned_processor");
+        let card = shoot_with(&state, false, |_| None, None, Some((&bones, true)), &|_| Vec::new(), "skinned_card");
+        let processor = shoot_with(&state, false, |_| None, None, Some((&bones, false)), &|_| Vec::new(), "skinned_processor");
         let differ = |a: &Shot, b: &Shot| a.0.chunks(4).zip(b.0.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 3)).count();
         let total = (WIDTH * HEIGHT) as usize;
         assert!(differ(&card, &processor) < total / 200, "{} pixels differ between the card's and the processor's skinning", differ(&card, &processor));

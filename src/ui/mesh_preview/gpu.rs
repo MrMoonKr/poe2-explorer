@@ -14,6 +14,9 @@ pub(super) const MOVING: usize = 10;
 /// The pose number of a skinned mesh's bind pose, sent once when the card moves the vertices itself.
 pub(super) const BIND_POSE: u64 = u64::MAX;
 
+/// The matrix that leaves every point where it is.
+pub(super) const IDENTITY: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
 /// One run of triangles drawn with one material.
 pub(super) struct Draw {
     pub first: usize,
@@ -76,15 +79,31 @@ pub(super) struct View<'a> {
     pub effects: Option<EffectScene>,
     /// For a skinned mesh the card moves itself: one matrix per bone, carrying its bind-pose vertices (`positions` above) into the pose.
     pub skinning: Option<&'a [Mat4]>,
+    /// Other still models drawn with this one, each as many times as it has places.
+    pub extras: Vec<Extra<'a>>,
 }
 
-/// The same, owned, for the paint callback to carry.
-pub(super) struct Scene {
+/// A still model drawn once at each of `placed`, matrices whose rows act on a point.
+pub(super) struct Extra<'a> {
+    pub mesh: &'a MeshData,
+    pub draws: Vec<Draw>,
+    pub placed: &'a [Mat4],
+}
+
+/// One model of the picture as the card draws it: its buffers, sent when the card lacks them, and the copies to draw.
+pub(super) struct Batch {
     pub mesh: u64,
     pub geometry: Option<Arc<Geometry>>,
     pub pose: u64,
     pub moving: Option<Arc<Vec<f32>>>,
     pub draws: Vec<Draw>,
+    pub placed: Vec<Mat4>,
+}
+
+/// The same, owned, for the paint callback to carry.
+pub(super) struct Scene {
+    /// The model itself first, once where it stands, then the extras.
+    pub batches: Vec<Batch>,
     pub clip: [f32; 16],
     pub depth_range: [f32; 2],
     pub light_clip: [f32; 16],
@@ -100,7 +119,7 @@ pub(super) struct Scene {
     pub dark: bool,
     pub ground: Ground,
     pub effects: Option<EffectScene>,
-    /// The bone matrices of this pose, when the card skins the mesh.
+    /// The bone matrices of this pose, when the card skins the first batch's mesh.
     pub bones: Option<Vec<Mat4>>,
 }
 
@@ -143,23 +162,34 @@ pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
     super::wgpu_view::installed(painter.ctx()) && super::wgpu_view::draw(painter, view)
 }
 
-/// The picture to draw, owned. `known` is the pose the card holds for the mesh, `None` if it has not seen the mesh:
+/// One model to draw: `known` is the pose the card holds for the mesh, `None` if it has not seen the mesh:
 /// its geometry is sent only then, and its moving vertices only when the pose has changed.
-pub(super) fn scene(view: View, known: Option<Option<u64>>) -> Scene {
+#[allow(clippy::too_many_arguments)]
+fn batch(mesh: &MeshData, positions: &[[f32; 3]], normals: &[[f32; 3]], tangents: &[[f32; 4]], pose: u64, draws: Vec<Draw>, placed: Vec<Mat4>, known: Option<Option<u64>>) -> Batch {
     let geometry = known.is_none().then(|| {
-        let uvs = view.mesh.uvs.iter().flatten().copied().collect();
-        let skin = if view.mesh.skin.len() == view.mesh.positions.len() { view.mesh.skin.clone() } else { Vec::new() };
-        Arc::new(Geometry { vertices: view.mesh.positions.len(), uvs, indices: view.mesh.indices.clone(), skin })
+        let uvs = mesh.uvs.iter().flatten().copied().collect();
+        let skin = if mesh.skin.len() == mesh.positions.len() { mesh.skin.clone() } else { Vec::new() };
+        Arc::new(Geometry { vertices: mesh.positions.len(), uvs, indices: mesh.indices.clone(), skin })
     });
-    let moving = (known.flatten() != Some(view.pose)).then(|| {
-        let mut data = Vec::with_capacity(view.positions.len() * MOVING);
-        for ((p, n), t) in view.positions.iter().zip(view.normals).zip(view.tangents) {
+    let moving = (known.flatten() != Some(pose)).then(|| {
+        let mut data = Vec::with_capacity(positions.len() * MOVING);
+        for ((p, n), t) in positions.iter().zip(normals).zip(tangents) {
             data.extend_from_slice(p);
             data.extend_from_slice(n);
             data.extend_from_slice(t);
         }
         Arc::new(data)
     });
+    Batch { mesh: mesh.serial, geometry, pose, moving, draws, placed }
+}
+
+/// The picture to draw, owned. `known` gives the pose the card holds for a mesh by its serial, as `batch` takes it.
+pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> Scene {
+    let mut batches = vec![batch(view.mesh, view.positions, view.normals, view.tangents, view.pose, view.draws, vec![IDENTITY], known(view.mesh.serial))];
+    for extra in view.extras {
+        let mesh = extra.mesh;
+        batches.push(batch(mesh, &mesh.positions, &mesh.normals, &mesh.tangents, 0, extra.draws, extra.placed.to_vec(), known(mesh.serial)));
+    }
     let cam = view.cam;
     let (half_w, half_h) = (view.rect.width() * 0.5, view.rect.height() * 0.5);
     let pan = cam.center - view.rect.center();
@@ -174,11 +204,7 @@ pub(super) fn scene(view: View, known: Option<Option<u64>>) -> Scene {
         shaded: if view.z_up { cam.eye[2] < view.floor } else { cam.eye[1] > view.floor },
     };
     Scene {
-        mesh: view.mesh.serial,
-        geometry,
-        pose: view.pose,
-        moving,
-        draws: view.draws,
+        batches,
         clip: clip_matrix(cam, view.rect, view.target, view.radius),
         depth_range: depth_range(cam, view.target, view.radius),
         light_clip: light_matrix(view.key, view.centre, view.reach),

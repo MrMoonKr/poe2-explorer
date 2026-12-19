@@ -62,6 +62,24 @@ pub fn parse(format: FileFormat, bytes: &[u8]) -> Result<ParsedContent, String> 
     parser.parse(bytes)
 }
 
+/// The configured install, a GGPK or else a Steam install's bundles, with its bundle index, for `#[ignore]`d real-data tests.
+#[cfg(test)]
+pub fn real_install() -> (Option<crate::ggpk::reader::GgpkReader>, Option<crate::bundles::steam::SteamBundleLoader>, crate::bundles::index::Index) {
+    let settings = crate::settings::AppSettings::load();
+    if settings.ggpk_path.is_some() {
+        let (reader, index) = real_source();
+        return (Some(reader), None, index);
+    }
+    let steam = crate::bundles::steam::SteamBundleLoader::new(settings.steam_path.expect("neither ggpk_path nor steam_path is configured").into());
+    let bytes = steam.load_index_bytes().expect("the Steam install has no bundle index");
+    let mut cursor = std::io::Cursor::new(&bytes);
+    let bundle = crate::bundles::bundle::Bundle::read_header(&mut cursor).unwrap();
+    let mut index = crate::bundles::index::Index::read(&bundle.decompress(&mut cursor).unwrap()).unwrap();
+    steam.add_loose_files_to_index(&mut index);
+    steam.add_streamed_textures_to_index(&mut index);
+    (None, Some(steam), index)
+}
+
 /// The configured install's GGPK and bundle index, for `#[ignore]`d real-data tests.
 #[cfg(test)]
 pub fn real_source() -> (crate::ggpk::reader::GgpkReader, crate::bundles::index::Index) {

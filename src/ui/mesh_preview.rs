@@ -436,6 +436,40 @@ pub struct Posed {
     pub tangents: Vec<[f32; 4]>,
 }
 
+/// A still model the preview draws at each of its places, matrices whose rows act on a point.
+pub struct Placed<'a> {
+    pub mesh: &'a MeshData,
+    pub at: &'a [crate::parsers::model::pose::Mat4],
+}
+
+/// The card's draws of every shape of a model drawn beside the one shown, asking for the materials not yet read.
+fn extra_draws(mesh: &MeshData, textured: bool, lit: bool, dark: bool, materials: &Materials, wanted: &mut Vec<String>) -> Vec<gpu::Draw> {
+    let material = |i: usize, wanted: &mut Vec<String>| {
+        let name = mesh.materials.get(i)?.as_ref().filter(|_| textured)?;
+        match materials.get(name) {
+            Some(known) => known.clone(),
+            None => {
+                if !wanted.contains(name) {
+                    wanted.push(name.clone());
+                }
+                None
+            }
+        }
+    };
+    if mesh.shapes.is_empty() {
+        let (tint, darkest) = surface_tint(false, lit, shape_color(0, dark));
+        return vec![gpu::Draw { first: 0, count: mesh.indices.len(), material: None, tint, darkest, hidden: false }];
+    }
+    (0..mesh.shapes.len())
+        .map(|i| {
+            let (_, start, count) = &mesh.shapes[i];
+            let material = material(i, wanted);
+            let (tint, darkest) = surface_tint(material.as_ref().is_some_and(|m| m.colour.is_some()), lit, shape_color(i, dark));
+            gpu::Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest }
+        })
+        .collect()
+}
+
 /// A skinned mesh's pose: a matrix per bone, and the vertices it gives, worked out on the processor only when something asks
 /// (picking, the software picture, framing), since the graphics card moves the vertices itself.
 pub struct Pose {
@@ -613,6 +647,17 @@ impl MeshData {
         posed
     }
 
+    /// The mesh fixed in the pose `skinning` gives it, no longer bound to bones; an unskinned mesh stays as it is.
+    pub fn frozen(mut self, skinning: &[crate::parsers::model::pose::Mat4]) -> Self {
+        if !self.is_skinned() || skinning.is_empty() {
+            return self;
+        }
+        let posed = self.posed(skinning);
+        (self.positions, self.normals, self.tangents) = (posed.positions, posed.normals, posed.tangents);
+        self.skin.clear();
+        self.finish()
+    }
+
     /// Gives each run of shapes its material, in the order a `.sm` lists them.
     pub fn set_materials<'a>(&mut self, runs: impl Iterator<Item = (Option<&'a str>, usize)>) {
         self.materials = runs.flat_map(|(material, shapes)| std::iter::repeat_n(material.and_then(material_key), shapes)).collect();
@@ -641,7 +686,7 @@ fn next_serial() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn empty() -> MeshData {
+pub(crate) fn empty() -> MeshData {
     MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), skin: Vec::new(), min: [0.0; 3], max: [0.0; 3], serial: 0 }
 }
 
@@ -1074,6 +1119,17 @@ impl MeshPreview {
 
     /// The mesh as `motion` moves it, with its bones drawn over it when asked; the camera still frames the bind pose.
     pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+        Self::show_all(ui, id, mesh, motion, &[], state, materials, wanted);
+    }
+
+    /// The mesh with other still models standing around it, each at its places. Only the graphics card draws those;
+    /// the software picture and picking see the mesh alone.
+    pub fn show_placed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, placed: &[Placed], state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+        Self::show_all(ui, id, mesh, None, placed, state, materials, wanted);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_all(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, placed: &[Placed], state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
         let pose = motion.and_then(|m| m.pose).filter(|_| mesh.is_skinned());
@@ -1266,6 +1322,11 @@ impl MeshPreview {
                 step,
                 line: grid_c,
                 effects: motion.and_then(|m| m.effects.as_ref()).map(|shown| Self::effect_scene(shown, &cam, materials, wanted)),
+                extras: placed
+                    .iter()
+                    .filter(|p| !p.at.is_empty() && !p.mesh.indices.is_empty())
+                    .map(|p| gpu::Extra { mesh: p.mesh, draws: extra_draws(p.mesh, state.textured, lit, dark, materials, wanted), placed: p.at })
+                    .collect(),
             };
             if gpu::draw(&painter, view) {
                 if state.bones {

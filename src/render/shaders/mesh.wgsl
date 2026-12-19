@@ -29,6 +29,11 @@ struct VertexIn {
     @location(4) joints: vec4<u32>,
     @location(5) weights: vec4<f32>,
 #endif
+    // Where this copy of the model stands: the rows of its matrix, acting on the point as a row.
+    @location(6) row0: vec4<f32>,
+    @location(7) row1: vec4<f32>,
+    @location(8) row2: vec4<f32>,
+    @location(9) row3: vec4<f32>,
 }
 
 struct VertexOut {
@@ -39,7 +44,12 @@ struct VertexOut {
     @location(3) uv: vec2<f32>,
 }
 
-// SKINNED: the vertex comes in its bind pose and is carried into the pose by its bones.
+// The matrix of one copy turns and scales a direction by its first three rows.
+fn turn(v: VertexIn, d: vec3<f32>) -> vec3<f32> {
+    return d.x * v.row0.xyz + d.y * v.row1.xyz + d.z * v.row2.xyz;
+}
+
+// SKINNED: the vertex comes in its bind pose and is carried into the pose by its bones. Then the copy's matrix stands it in the world.
 fn place(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     var position = v.position;
@@ -53,6 +63,9 @@ fn place(v: VertexIn) -> VertexOut {
         tangent = vec4<f32>(skin_direction(m, tangent.xyz), tangent.w);
     }
 #endif
+    position = turn(v, position) + v.row3.xyz;
+    normal = turn(v, normal);
+    tangent = vec4<f32>(turn(v, tangent.xyz), tangent.w);
     out.world = position;
     out.normal = normal;
     out.tangent = tangent;

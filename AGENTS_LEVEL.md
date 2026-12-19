@@ -19,7 +19,7 @@
 아직 없는 것:
 
 - `.dgr` → `.et` 룸셋 → 여러 `.arm`으로 이어지는 레벨 전체의 3D 조립
-- `.arm`의 두대드(`.ao`), 데칼, 구역의 3D 배치. 2D 평면도에만 나옵니다.
+- `.arm`의 데칼과 구역의 3D 배치. 2D 평면도에만 나옵니다. 두대드는 은신처 미리보기에서 지면 위에 정지 모델로 놓습니다(`Hideout::place_doodads`, 자세한 것은 [AGENTS_SHADER.md](AGENTS_SHADER.md)의 3단계).
 - `.tgt`를 여러 개 쓰는 조각 타일. `Unbuilt::Pieces`로 건너뛰고 "Left out"에 적습니다.
 
 ## 에셋 위치
