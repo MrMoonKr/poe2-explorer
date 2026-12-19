@@ -396,6 +396,62 @@ fn raising(rooms: &[Room]) -> HashSet<String> {
 }
 
 /// A turn and shift in the ground plane, then a height, as the rows of a matrix acting on a point.
+/// Covers each of `spots` with fill tiles of `tiles`, picked by weight and the spot and turned by it, south-west first.
+/// A tile goes where its whole footprint is `free`, shifted back over the spot if it must be, and over another fill tile
+/// only where nothing else fits. Each tile laid, with the spot it was laid for: `(tile, its south-west spot, lie, spot)`.
+fn fill(spots: &[[i64; 2]], tiles: &[usize], candidates: &[Candidate], free: &dyn Fn([i64; 2]) -> bool) -> Vec<(usize, [i64; 2], Lie, [i64; 2])> {
+    let mut laid = Vec::new();
+    if tiles.is_empty() {
+        return laid;
+    }
+    let mut spots = spots.to_vec();
+    spots.sort_by_key(|s| (s[1], s[0]));
+    let mut covered: HashSet<[i64; 2]> = HashSet::new();
+    for spot in spots {
+        if covered.contains(&spot) {
+            continue;
+        }
+        let hash = (spot[0].rem_euclid(1 << 20) as usize, spot[1].rem_euclid(1 << 20) as usize);
+        let first = super::pick(tiles, candidates, hash.0, hash.1);
+        let start = tiles.iter().position(|&t| t == first).unwrap_or(0);
+        let order: Vec<usize> = tiles[start..].iter().chain(&tiles[..start]).copied().collect();
+        let turns = ((hash.0 * 7 + hash.1 * 13) % 4) as u8;
+        let mut found = None;
+        'search: for overlap in [false, true] {
+            for &tile in &order {
+                for turn in [turns, (turns + 1) % 4] {
+                    let lie = Lie { mirrored: false, turns: turn };
+                    let [w, h] = lie.size(candidates[tile].header.size).map(|v| v as i64);
+                    for (dy, dx) in (0..h).flat_map(|dy| (0..w).map(move |dx| (dy, dx))) {
+                        let at = [spot[0] - dx, spot[1] - dy];
+                        let footprint = (0..h).flat_map(|j| (0..w).map(move |i| [at[0] + i, at[1] + j]));
+                        if footprint.clone().all(|s| free(s) && (overlap || !covered.contains(&s))) {
+                            found = Some((tile, at, lie, footprint.collect::<Vec<_>>()));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((tile, at, lie, footprint)) = found {
+            covered.extend(footprint);
+            laid.push((tile, at, lie, spot));
+        }
+    }
+    laid
+}
+
+/// The tiles a fill slot takes: its section's, or for a forced blank the default section's blank ones.
+fn fill_tiles(kit: &Kit, name: &str) -> Vec<usize> {
+    if name.eq_ignore_ascii_case("forcedblank") {
+        let default = kit.fill("default");
+        let blank: Vec<usize> = default.iter().copied().filter(|&t| file_name(&kit.candidates[t].path).to_ascii_lowercase().starts_with("blank")).collect();
+        return if blank.is_empty() { default.to_vec() } else { blank };
+    }
+    let own = kit.fill(name);
+    if own.is_empty() { kit.fill("default").to_vec() } else { own.to_vec() }
+}
+
 fn matrix(m: super::Turn, o: [f32; 3]) -> Mat4 {
     [[m[0][0], m[1][0], 0.0, 0.0], [m[0][1], m[1][1], 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [o[0], o[1], o[2], 1.0]]
 }
@@ -429,7 +485,7 @@ impl Hideout {
         let grid = Grid::draw(&graph, &raising(&rooms));
         let laid = lay_rooms(&graph, &rooms, &grid, &mut notes);
         level.left_out.extend(notes);
-        level.build_rooms(&rooms, &laid, &kit.candidates, files, pitch, &terrain);
+        level.build_rooms(&rooms, &laid, &kit, files, pitch, &terrain);
         level
     }
 
@@ -447,10 +503,65 @@ impl Hideout {
         }
     }
 
+    /// Lays the outer ground type's fill tiles over every spot no room holds, out to `OuterBufferSize` tiles past the
+    /// rooms, each as high as the room nearest it stands. How many were laid.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_outside(&mut self, kit: &Kit, laid: &[Laid], owner: &HashMap<[i64; 2], usize>, files: &Files, meshes: &mut Meshes, terrain: &Terrain, copies: &mut HashMap<String, (std::sync::Arc<MeshData>, Vec<Mat4>)>, notes: &mut Vec<String>) -> usize {
+        let candidates = kit.candidates.as_slice();
+        let Some(outer) = kit.outer.as_deref() else { return 0 };
+        let tiles = kit.fill(outer);
+        if tiles.is_empty() || owner.is_empty() {
+            notes.push(format!("The tile set has no fill tiles for its outer ground {outer}."));
+            return 0;
+        }
+        let buffer = kit.number("OuterBufferSize").unwrap_or(0.0).max(0.0) as i64;
+        let (x0, x1) = (owner.keys().map(|k| k[0]).min().unwrap_or(0) - buffer, owner.keys().map(|k| k[0]).max().unwrap_or(0) + buffer);
+        let (y0, y1) = (owner.keys().map(|k| k[1]).min().unwrap_or(0) - buffer, owner.keys().map(|k| k[1]).max().unwrap_or(0) + buffer);
+        // Each open spot is as high as the room nearest it, spread out from the rooms' edges.
+        let mut nearest: HashMap<[i64; 2], usize> = HashMap::new();
+        let mut queue: VecDeque<[i64; 2]> = VecDeque::new();
+        for (&spot, &n) in owner {
+            nearest.insert(spot, n);
+            queue.push_back(spot);
+        }
+        while let Some(p) = queue.pop_front() {
+            let n = nearest[&p];
+            for d in STEP {
+                let q = [p[0] + d[0] as i64, p[1] + d[1] as i64];
+                if q[0] < x0 || q[0] > x1 || q[1] < y0 || q[1] > y1 || nearest.contains_key(&q) {
+                    continue;
+                }
+                nearest.insert(q, n);
+                queue.push_back(q);
+            }
+        }
+        let open: Vec<[i64; 2]> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| [x, y])).filter(|s| !owner.contains_key(s)).collect();
+        let placements: Vec<Placement> = fill(&open, tiles, candidates, &|s| !owner.contains_key(&s))
+            .into_iter()
+            .map(|(tile, at, lie, spot)| {
+                let storey = nearest.get(&spot).map_or(0, |&n| laid[n].storey);
+                Placement { tile, at, lie, corners: [storey; 4] }
+            })
+            .collect();
+        let mut scratch = Hideout::empty();
+        let cells = scratch.read_cells(candidates, &placements, files, meshes, terrain.ground.as_deref());
+        for (_, name, mesh, turn, at) in lay(candidates, &placements, &cells, meshes, &mut Bent::new(), terrain.storey) {
+            copies.entry(name).or_insert_with(|| (mesh.clone(), Vec::new())).1.push(matrix(turn, at));
+        }
+        for note in scratch.left_out {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        placements.len()
+    }
+
     /// Builds every room laid: its tiles, the doodads and decals it places, each carried into the world where the room lies.
     /// Rooms overlap their neighbours by a tile; a tile's place goes to the room laid there first.
-    fn build_rooms(&mut self, rooms: &[Room], laid: &[Laid], candidates: &[Candidate], files: &Files, pitch: u32, terrain: &Terrain) {
+    fn build_rooms(&mut self, rooms: &[Room], laid: &[Laid], kit: &Kit, files: &Files, pitch: u32, terrain: &Terrain) {
+        let candidates = kit.candidates.as_slice();
         let storey = terrain.storey;
+        let mut filled = 0;
         let (mut meshes, mut bent) = (Meshes::new(), Bent::new());
         let mut copies: HashMap<String, (std::sync::Arc<MeshData>, Vec<Mat4>)> = HashMap::new();
         let mut owner: HashMap<[i64; 2], usize> = HashMap::new();
@@ -470,6 +581,33 @@ impl Hideout {
             };
             let mut scratch = Hideout::empty();
             let mut placements: Vec<Placement> = scratch.place(&room.arm, candidates);
+            // The room's fill slots take fill tiles, standing as high as the slots' corners about them.
+            let mut heights: HashMap<[i64; 2], i32> = HashMap::new();
+            for p in &placements {
+                let [w, h] = p.lie.size(candidates[p.tile].header.size).map(|v| v as i64);
+                for (k, d) in [[0, 0], [w, 0], [w, h], [0, h]].into_iter().enumerate() {
+                    heights.insert([p.at[0] + d[0], p.at[1] + d[1]], p.corners[k]);
+                }
+            }
+            let mut slots: HashMap<String, Vec<[i64; 2]>> = HashMap::new();
+            for (row, line) in room.arm.grid.iter().enumerate() {
+                for (col, slot) in line.iter().enumerate() {
+                    if let Slot::F { fill } = slot {
+                        slots.entry(fill.clone().unwrap_or_default()).or_default().push([col as i64, row as i64]);
+                    }
+                }
+            }
+            for (name, spots) in &slots {
+                let free: HashSet<[i64; 2]> = spots.iter().copied().collect();
+                for (tile, at, lie, _) in fill(spots, &fill_tiles(kit, name), candidates, &|s| free.contains(&s)) {
+                    let [w, h] = lie.size(candidates[tile].header.size).map(|v| v as i64);
+                    let around: Vec<i32> = [[0, 0], [w, 0], [w, h], [0, h]].iter().map(|d| heights.get(&[at[0] + d[0], at[1] + d[1]]).copied().unwrap_or(i32::MIN)).collect();
+                    let known = around.iter().copied().filter(|&v| v != i32::MIN).min().unwrap_or(0);
+                    let corners = std::array::from_fn(|k| if around[k] == i32::MIN { known } else { around[k] });
+                    placements.push(Placement { tile, at, lie, corners });
+                    filled += 1;
+                }
+            }
             // A tile whose every place another room already holds is that room's to draw.
             placements.retain(|p| {
                 let [w, h] = p.lie.size(candidates[p.tile].header.size);
@@ -505,6 +643,10 @@ impl Hideout {
                     notes.push(note);
                 }
             }
+        }
+        filled += self.fill_outside(kit, laid, &owner, files, &mut meshes, terrain, &mut copies, &mut notes);
+        if filled > 0 {
+            notes.push(format!("{} of the tile set's fills cover its fill slots, void and outside.", counted(filled, "tile")));
         }
         let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         let mut sets: Vec<DoodadSet> = Vec::new();
@@ -556,6 +698,24 @@ mod tests {
             edges: edges.iter().map(|&(from, to, path)| crate::parsers::level::DgrEdge { from, to, path: path.into(), raw: format!("{from} {to} 0 100") }).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn fill_tiles_cover_open_spots_without_stepping_on_rooms() {
+        let tile = |size| Candidate { path: String::new(), header: crate::parsers::tdt::TdtHeader { version: 14, tgts: Vec::new(), tag: String::new(), size, edges: Default::default(), base: None, corners: [0; 4] }, weight: 1 };
+        let candidates = [tile([3, 3])];
+        // A strip 12 by 3 between rooms takes four tiles side by side.
+        let strip: Vec<[i64; 2]> = (0..3).flat_map(|y| (0..12).map(move |x| [x, y])).collect();
+        let inside: HashSet<[i64; 2]> = strip.iter().copied().collect();
+        let laid = fill(&strip, &[0], &candidates, &|s| inside.contains(&s));
+        assert_eq!(laid.iter().map(|l| l.1).collect::<Vec<_>>(), [[0, 0], [3, 0], [6, 0], [9, 0]]);
+        // A ring 4 wide round a room 2 by 2: every open spot is covered, and no tile steps on the room.
+        let room = |s: [i64; 2]| (0..2).contains(&s[0]) && (0..2).contains(&s[1]);
+        let open: Vec<[i64; 2]> = (-4..6).flat_map(|y| (-4..6).map(move |x| [x, y])).filter(|&s| !room(s)).collect();
+        let laid = fill(&open, &[0], &candidates, &|s| !room(s));
+        let covered: HashSet<[i64; 2]> = laid.iter().flat_map(|l| (0..3).flat_map(move |j| (0..3).map(move |i| [l.1[0] + i, l.1[1] + j]))).collect();
+        assert!(open.iter().all(|s| covered.contains(s)));
+        assert!(!covered.iter().any(|&s| room(s)));
     }
 
     #[test]

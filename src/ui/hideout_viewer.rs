@@ -244,7 +244,14 @@ pub(crate) struct Kit {
     pub folder: String,
     pub rooms: crate::parsers::text_formats::rs::RsFile,
     candidates: Vec<Candidate>,
+    /// The `.gft`'s fill tiles by ground type section, as places in `candidates`; they carry `FILL_TAG`, so no slot asks for them.
+    pub fills: Vec<(String, Vec<usize>)>,
+    /// The ground type the level's outside and void stand on: its `.gt`'s name, which names a fill section.
+    pub outer: Option<String>,
 }
+
+/// The tag fill tiles are given among the candidates, which no slot's tag can be.
+pub(crate) const FILL_TAG: &str = "\u{1}fill";
 
 pub(crate) fn text_of(path: &str, files: &Files) -> Option<String> {
     (files.one)(path).map(|b| crate::parsers::utils::decode_text_lossy(&b))
@@ -275,14 +282,28 @@ impl Kit {
         let paths: Vec<String> = entries.iter().map(|e| e.tdt_file.clone()).collect();
         let read: HashMap<String, Vec<u8>> = paths.iter().cloned().zip((files.many)(&paths)).filter_map(|(p, b)| Some((p.to_ascii_lowercase(), b?))).collect();
         let fetch = |p: &str| read.get(&p.to_ascii_lowercase()).cloned().or_else(|| (files.one)(p));
-        let candidates = entries
+        let mut candidates: Vec<Candidate> = entries
             .into_iter()
             .filter_map(|e| {
                 let header = crate::parsers::tdt::read_tile(&e.tdt_file, &fetch).ok()?;
                 Some(Candidate { path: e.tdt_file, header, weight: e.weight.unwrap_or(1).max(1) })
             })
             .collect();
-        Ok(Kit { tsi, folder: folder.to_string(), rooms, candidates })
+        // Fill tiles, whose `.arm` fills are not laid.
+        let gft = setting("FillTiles").and_then(|p| text(&p)).and_then(|t| crate::parsers::text_formats::gft::parse(&t).ok());
+        let mut fills = Vec::new();
+        for section in gft.map(|g| g.sections).unwrap_or_default() {
+            let mut tiles = Vec::new();
+            for file in section.files.iter().filter(|f| f.path.to_ascii_lowercase().ends_with(".tdt")) {
+                let Ok(mut header) = crate::parsers::tdt::read_tile(&file.path, &|p: &str| (files.one)(p)) else { continue };
+                header.tag = FILL_TAG.to_string();
+                tiles.push(candidates.len());
+                candidates.push(Candidate { path: file.path.clone(), header, weight: file.weight.max(1) });
+            }
+            fills.push((section.name, tiles));
+        }
+        let outer = setting("OuterGroundType").and_then(|p| text(&p)).and_then(|t| crate::parsers::text_formats::gt::parse(&t).ok()).map(|g| g.name);
+        Ok(Kit { tsi, folder: folder.to_string(), rooms, candidates, fills, outer })
     }
 
     /// How high the tile set's storeys stand and what its ground is drawn in.
@@ -296,6 +317,11 @@ impl Kit {
             Some(crate::ui::links::normalize(&group.entries.first()?.mat_file))
         });
         Terrain { storey, ground }
+    }
+
+    /// The fill tiles of a ground type's section, by name, case ignored.
+    pub fn fill(&self, section: &str) -> &[usize] {
+        self.fills.iter().find(|(name, _)| name.eq_ignore_ascii_case(section)).map_or(&[], |(_, tiles)| tiles.as_slice())
     }
 
     /// A setting of the `master.tsi` as a number.

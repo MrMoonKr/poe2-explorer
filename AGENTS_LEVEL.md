@@ -211,13 +211,16 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
    - 맞는 방이 없는 칸 수는 "Left out"에 적습니다.
 6. 겹침: 이웃 방은 한 타일씩 겹칩니다. 타일 자리는 먼저 놓인 방의 것이고, 다른 방이 가진 자리의 타일·두대드·데칼은 건너뜁니다.
 7. 방마다(`build_rooms`): 임시 `Hideout`에서 은신처와 같은 `place` → `read_cells` → `lay`를 하고, 높이를 위해 임시 지면을 합친 뒤 두대드(`stand_doodads`)와 데칼(`lay_decals`)을 월드 행렬로 옮겨 놓습니다.
-8. 그리기: 셀 메시는 이름별로 모아 `ground_sets`(`DoodadSet`: `Arc` 메시와 사본 행렬)로 인스턴싱합니다. `ground`는 범위만 잡는 빈 메시(`mesh_preview::span`)입니다. 화면 밖 사본은 CPU에서 거릅니다([AGENTS_SHADER.md](AGENTS_SHADER.md)의 8단계).
-9. 땅 그래프(`/GroundGraphs/` 부모) 머티리얼은 위에서 월드 xy / 250으로 텍스처를 깝니다(`Shading::ground_repeat`).
+8. 채움 타일(`FillTiles`의 `.gft`, `Kit::fills`): 섹션은 지면 종류 이름이고(`default`, `WoodsCliff` …), 줄마다 가중치와 `.tdt` 또는 `.arm`입니다. `.tdt`만 씁니다. 채움 타일은 후보 목록 끝에 `FILL_TAG`를 달고 붙이므로 일반 슬롯은 고르지 않습니다.
+   - 방의 `F` 슬롯: 이름의 섹션에서, 없으면 `default`에서 고릅니다. `forcedblank`는 `default`의 `Blank*` 타일(아무것도 없는 풀밭)입니다. 1_11의 `Entrance_Graveyard`에는 3×3 `forcedblank`가 있고 그 위에 기다리는 영혼 사슴이 섭니다. 높이는 둘레 K 슬롯 모서리의 높이입니다.
+   - void 칸과 바깥: 방이 갖지 않은 모든 타일 자리를, 방 범위에서 `OuterBufferSize`(1_11은 7) 타일 바깥까지, `OuterGroundType`의 `.gt` 이름(`WoodsCliff`)의 섹션으로 덮습니다(`fill_outside`). 높이는 가장 가까운 방의 층입니다(BFS). 타일은 남서부터 놓고, 방 자리를 밟지 않게 뒤로 밀며, 다른 채움 타일과는 달리 안 될 때만 겹칩니다(`fill`). 1_11에서 328개입니다.
+   - `.gft`의 `.arm` 채움 방(덤불, 돌)은 아직 놓지 않습니다.
+9. 그리기: 셀 메시는 이름별로 모아 `ground_sets`(`DoodadSet`: `Arc` 메시와 사본 행렬)로 인스턴싱합니다. `ground`는 범위만 잡는 빈 메시(`mesh_preview::span`)입니다. 화면 밖 사본은 CPU에서 거릅니다([AGENTS_SHADER.md](AGENTS_SHADER.md)의 8단계).
+10. 땅 그래프(`/GroundGraphs/` 부모) 머티리얼은 위에서 월드 xy / 250으로 텍스처를 깝니다(`Shading::ground_repeat`).
 
 추측과 남은 것:
 
 - 땅 종류별 블렌딩이 없어 지면은 기본 머티리얼 하나입니다. 레이캐스트 풀(`grassmeshworld.fxgraph`)은 숨깁니다(`is_unseen`).
-- void 칸과 끝 방 자리에 구멍이 있습니다.
 - bluff의 `Abyss_Streambank` 타일은 모서리 층 1이 메시에서 250 아래에 있습니다(다른 타일셋은 위). 물가 타일만의 규칙인지 아직 모릅니다.
 
 ### 실데이터 확인
