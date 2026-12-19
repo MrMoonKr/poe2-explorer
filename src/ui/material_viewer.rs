@@ -51,7 +51,7 @@ fn sampled(doc: &Value) -> impl Iterator<Item = (&str, String, bool)> + '_ {
 
 /// The texture a material is coloured by: the one its colour parameter samples, else the first sampled as sRGB, else its first texture.
 pub fn colour_texture(doc: &Value) -> Option<String> {
-    let named = sampled(doc).find(|(name, _, _)| ["base_color_texture", "AlbedoTransparency_TEX"].contains(name));
+    let named = sampled(doc).find(|(name, _, _)| ["base_color_texture", "AlbedoTransparency_TEX", "AlbedoTransparency", "AlbedoMetallic"].contains(name));
     let colour = named.or_else(|| sampled(doc).find(|(_, _, srgb)| *srgb)).map(|(_, path, _)| path);
     colour.or_else(|| texture_paths(doc).into_iter().next())
 }
@@ -59,10 +59,61 @@ pub fn colour_texture(doc: &Value) -> Option<String> {
 /// The map a material's surface detail is packed in, for the two packings the preview reads.
 pub fn surface_texture(doc: &Value) -> Option<(String, SurfaceMap)> {
     sampled(doc).find_map(|(name, path, _)| match name {
-        "NormalGlossAO_TEX" => Some((path, SurfaceMap::NormalGlossAo)),
+        "NormalGlossAO_TEX" | "NormalOcclusionGloss" => Some((path, SurfaceMap::NormalGlossAo)),
         "base_normalspec_texture" => Some((path, SurfaceMap::NormalSpec)),
         _ => None,
     })
+}
+
+/// How the game's base material graphs read a material's textures for lighting
+/// (`DielectricSpecGloss`, `PBRDielectric`, `PBRMetallicOpaque` and their `BN` forms).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shading {
+    /// The colour texture's alpha is metalness: the albedo darkens toward black and the specular colour turns toward the albedo.
+    pub metal_in_alpha: bool,
+    /// The surface map's alpha holds roughness rather than gloss.
+    pub roughness: bool,
+    /// The normal's green channel runs the other way.
+    pub flip_green: bool,
+    /// How far the normal map tilts the surface.
+    pub normal_scale: f32,
+    /// The specular colour of a dielectric, the graphs' constant.
+    pub specular: f32,
+}
+
+impl Default for Shading {
+    fn default() -> Self {
+        Self { metal_in_alpha: false, roughness: false, flip_green: false, normal_scale: 1.0, specular: 0.04 }
+    }
+}
+
+/// The shading a material's base graph sets up, from its parameters.
+pub fn shading(doc: &Value) -> Shading {
+    let mut shading = Shading::default();
+    for instance in doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten() {
+        let graph = instance.get("parent").and_then(|p| p.as_str()).map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase()).unwrap_or_default();
+        let value = |name: &str| -> Option<&Value> {
+            let parameter = instance.get("custom_parameters")?.as_array()?.iter().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(name))?;
+            parameter.get("parameters")?.as_array()?.first()?.get("value")
+        };
+        let flag = |name: &str| value(name).and_then(|v| v.as_bool().or_else(|| v.as_f64().map(|f| f != 0.0))).unwrap_or(false);
+        match graph.trim_end_matches(".fxgraph") {
+            "dielectricspecgloss" | "dielectricspecglossbn" => {
+                shading.roughness = flag("UseRoughness");
+                shading.flip_green = flag("Normal_G_Flip");
+                if let Some(scale) = value("Normal Intensity").and_then(|v| v.as_f64()) {
+                    shading.normal_scale = scale as f32;
+                }
+            }
+            "pbrdielectric" | "pbrdielectricbn" => shading.roughness = flag("Gloss | Roughness Toggle"),
+            "pbrmetallicopaque" | "pbrmetallicopaquebn" => {
+                shading.roughness = flag("Gloss | Roughness Toggle");
+                shading.metal_in_alpha = true;
+            }
+            _ => {}
+        }
+    }
+    shading
 }
 
 /// What a material adds to its colour after lighting: a texture, the texture whose red masks it, and its colour times its intensity.
@@ -303,6 +354,25 @@ mod tests {
         ] }] });
         assert_eq!(glow(&masked), Some(Glow { texture: "Art/noise.dds".into(), mask: Some("Art/Rune_Glow.dds".into()), colour: [15.0, 0.0, 0.0] }));
         assert_eq!(glow(&json!({ "graphinstances": [{ "parent": "Metadata/Materials/DielectricSpecGlossBN.fxgraph" }] })), None);
+    }
+
+    #[test]
+    fn base_graphs_say_how_the_surface_is_read() {
+        let metal = json!({ "graphinstances": [{ "parent": "Metadata/Materials/BaseGraphs/PBRMetallicOpaque.fxgraph", "custom_parameters": [
+            { "name": "AlbedoMetallic", "parameters": [{ "path": "Art/Sword_colour.dds", "srgb": true }] },
+            { "name": "NormalOcclusionGloss", "parameters": [{ "path": "Art/Sword_normal.dds", "srgb": false }] },
+            { "name": "Gloss | Roughness Toggle", "parameters": [{ "value": true }] }
+        ] }] });
+        assert_eq!(colour_texture(&metal).as_deref(), Some("Art/Sword_colour.dds"));
+        assert_eq!(surface_texture(&metal), Some(("Art/Sword_normal.dds".to_string(), SurfaceMap::NormalGlossAo)));
+        assert_eq!(shading(&metal), Shading { metal_in_alpha: true, roughness: true, ..Shading::default() });
+
+        let dielectric = json!({ "graphinstances": [{ "parent": "Metadata/Materials/DielectricSpecGloss.fxgraph", "custom_parameters": [
+            { "name": "Normal_G_Flip", "parameters": [{ "value": true }] },
+            { "name": "Normal Intensity", "parameters": [{ "value": 2.5 }] }
+        ] }] });
+        assert_eq!(shading(&dielectric), Shading { flip_green: true, normal_scale: 2.5, ..Shading::default() });
+        assert_eq!(shading(&json!({})), Shading::default());
     }
 
     #[test]

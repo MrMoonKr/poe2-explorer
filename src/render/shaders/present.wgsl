@@ -1,4 +1,4 @@
-// Copies the finished picture into egui's frame, encoded for the screen.
+// Copies the finished picture into egui's frame: the tone curve, then encoding for the screen.
 // TARGET_SRGB: egui's frame is an sRGB format that encodes on write, so the linear colour goes in as it is.
 #include "colour"
 #include "screen"
@@ -8,7 +8,7 @@
 
 @fragment
 fn fs_main(in: ScreenOut) -> @location(0) vec4<f32> {
-    let c = textureSample(picture, picture_sampler, in.uv).rgb;
+    let c = tonemap(textureSample(picture, picture_sampler, in.uv).rgb);
 #ifdef TARGET_SRGB
     return vec4<f32>(c, 1.0);
 #else

@@ -26,6 +26,8 @@ pub struct Material {
     /// The map the lit picture reads surface detail from, and how its channels are packed.
     pub surface: Option<(MeshTexture, SurfaceMap)>,
     pub glow: Option<GlowMap>,
+    /// How the lit picture reads the colour and surface maps.
+    pub shading: crate::ui::material_viewer::Shading,
     /// A material that only casts a shadow in the game, so its shapes are left out.
     pub hidden: bool,
 }
@@ -57,6 +59,12 @@ impl MeshTexture {
             levels.push(smaller);
         }
         Self { cut_out: image.pixels().any(|p| p.0[3] < 128), levels }
+    }
+
+    /// The same texture with its alpha kept for something other than coverage, so it cuts no holes.
+    pub fn solid(mut self) -> Self {
+        self.cut_out = false;
+        self
     }
 
     /// The level for a triangle that spends `share` of the texture's area on each pixel it fills.

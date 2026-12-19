@@ -3063,7 +3063,7 @@ fn fetch_mesh_textures(
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,
     materials: Vec<String>,
 ) -> Batch<crate::ui::mesh_preview::Material> {
-    use crate::ui::material_viewer::{colour_texture, glow, is_opaque, is_shadow_only, surface_texture};
+    use crate::ui::material_viewer::{colour_texture, glow, is_opaque, is_shadow_only, shading, surface_texture};
     use crate::ui::mesh_preview::{GlowMap, Material, MeshTexture};
     // PoE 2 keeps some textures only as a `.dds.header` stub of their smallest mips.
     let decode = |texture: &str| {
@@ -3076,13 +3076,18 @@ fn fetch_mesh_textures(
             // Effects ask for their textures by name, with no material around them.
             if material.to_ascii_lowercase().ends_with(".dds") {
                 let colour = decode(&material).map(|image| MeshTexture::new(&image));
-                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, hidden: false }));
+                return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, shading: Default::default(), hidden: false }));
             }
             let doc = find_file_info_by_path(index, &material)
                 .and_then(|info| extract_bundle_file_sync(info, index, reader, steam_loader))
                 .and_then(|bytes| json_body(&crate::parsers::utils::decode_text_lossy(&bytes)));
             let read = doc.map(|(_, doc)| {
+                let shading = shading(&doc);
                 let colour = colour_texture(&doc).and_then(|texture| decode(&texture)).map(|mut image| {
+                    // Metalness rides in the alpha channel, so it is kept, but it cuts no holes.
+                    if shading.metal_in_alpha {
+                        return MeshTexture::new(&image).solid();
+                    }
                     // An opaque material keeps something other than coverage in its colour texture's alpha channel.
                     if is_opaque(&doc) {
                         image.pixels_mut().for_each(|pixel| pixel.0[3] = 255);
@@ -3094,7 +3099,7 @@ fn fetch_mesh_textures(
                     let mask = g.mask.as_deref().and_then(decode).map(|image| MeshTexture::new(&image));
                     Some(GlowMap { texture: MeshTexture::new(&decode(&g.texture)?), mask, colour: g.colour })
                 });
-                Material { colour, surface, glow, hidden: is_shadow_only(&doc) }
+                Material { colour, surface, glow, shading, hidden: is_shadow_only(&doc) }
             });
             (material, read)
         })

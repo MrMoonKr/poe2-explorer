@@ -7,6 +7,11 @@ struct Draw {
     // x: has a colour texture, y: cuts out where alpha is under half,
     // z: surface map packing (0 none, 1 normal/gloss/occlusion, 2 normal/specular), w: glow (0 none, 1 texture, 2 texture with mask).
     flags: vec4<u32>,
+    // How the game's base material graph reads the maps: x the dielectric specular colour, y the normal's intensity,
+    // z -1 when the normal's green runs the other way, w 1 when the surface map's alpha is roughness rather than gloss.
+    surface: vec4<f32>,
+    // x: 1 when the colour texture's alpha is metalness.
+    metal: vec4<f32>,
 }
 
 @group(1) @binding(0) var material_sampler: sampler;

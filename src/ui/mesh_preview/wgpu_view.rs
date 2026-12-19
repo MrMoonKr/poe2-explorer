@@ -10,7 +10,7 @@ use crate::render::{self, targets::SceneTargets, wgpu, PipelineParts, DEPTH_FORM
 use crate::ui::effects::look::{Bend, Blend, MAX_LAYERS, MAX_TEXTURES};
 use crate::ui::effects::sim::{INSTANCE, VERTEX};
 use crate::ui::effects::ParticleMesh;
-use crate::ui::material_viewer::SurfaceMap;
+use crate::ui::material_viewer::{Shading, SurfaceMap};
 use eframe::egui::{self, Rect};
 use eframe::egui_wgpu;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -161,6 +161,14 @@ struct DrawUniform {
     tint: [f32; 4],
     glow_colour: [f32; 4],
     flags: [u32; 4],
+    surface: [f32; 4],
+    metal: [f32; 4],
+}
+
+/// `Draw::surface` and `Draw::metal` in `material.wgsl`, from how the material's base graph reads its maps.
+fn shading_uniform(shading: &Shading) -> ([f32; 4], [f32; 4]) {
+    let surface = [shading.specular, shading.normal_scale, if shading.flip_green { -1.0 } else { 1.0 }, shading.roughness as u8 as f32];
+    (surface, [shading.metal_in_alpha as u8 as f32, 0.0, 0.0, 0.0])
 }
 
 fn with(v: [f32; 3], w: f32) -> [f32; 4] {
@@ -281,6 +289,7 @@ struct GpuMaterial {
     group: wgpu::BindGroup,
     flags: [u32; 4],
     glow_colour: [f32; 3],
+    shading: Shading,
 }
 
 /// Each triangle's edges as pairs of indices: a, b, b, c, c, a.
@@ -810,7 +819,7 @@ impl Preview {
             let glow_kind = if glow.is_none() { 0 } else if mask.is_some() { 2 } else { 1 };
             let views = [&colour, &surface, &glow, &mask].map(|v| v.as_ref().unwrap_or(&pipelines.white));
             let group = material_group(device, &pipelines.material_layout, &pipelines.material_sampler, views);
-            let gpu = GpuMaterial { group, flags: [colour.is_some() as u32, cut_out as u32, kind, glow_kind], glow_colour: material.glow.as_ref().map_or([0.0; 3], |g| g.colour) };
+            let gpu = GpuMaterial { group, flags: [colour.is_some() as u32, cut_out as u32, kind, glow_kind], glow_colour: material.glow.as_ref().map_or([0.0; 3], |g| g.colour), shading: material.shading };
             self.materials.push((material.clone(), gpu));
             if self.materials.len() > KEEP_MATERIALS {
                 self.materials.remove(0);
@@ -892,10 +901,13 @@ impl Preview {
         let mut settings = vec![0u8; DRAW_STRIDE as usize * scene.draws.len()];
         for (i, (draw, material)) in scene.draws.iter().zip(&materials).enumerate() {
             let material = material.map(|at| &self.materials[at].1);
+            let (surface, metal) = shading_uniform(material.map_or(&Shading::default(), |m| &m.shading));
             let uniform = DrawUniform {
                 tint: with(draw.tint, draw.darkest),
                 glow_colour: with(material.map_or([0.0; 3], |m| m.glow_colour), 0.0),
                 flags: material.map_or([0; 4], |m| m.flags),
+                surface,
+                metal,
             };
             let at = i * DRAW_STRIDE as usize;
             settings[at..at + std::mem::size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
@@ -1127,6 +1139,11 @@ mod tests {
     /// Draws a red square facing the camera, with its wireframe and effects if asked for, and reads back what egui's frame would get.
     /// The floor is left out (its level NaN, which no ray meets) so the backdrop shows around the square.
     fn shoot(state: &egui_wgpu::RenderState, wireframe: bool, effects: impl FnOnce(&Camera) -> Option<EffectScene>, name: &str) -> Shot {
+        shoot_with(state, wireframe, effects, None, name)
+    }
+
+    /// `shoot`, with the square drawn in `material`.
+    fn shoot_with(state: &egui_wgpu::RenderState, wireframe: bool, effects: impl FnOnce(&Camera) -> Option<EffectScene>, material: Option<Arc<Material>>, name: &str) -> Shot {
         let (width, height) = (WIDTH, HEIGHT);
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
         let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
@@ -1143,7 +1160,7 @@ mod tests {
             normals: &mesh.normals,
             tangents: &mesh.tangents,
             pose: 1,
-            draws: vec![Draw { first: 0, count: 6, material: None, tint: [0.9, 0.1, 0.1], darkest: 0.3, hidden: false }],
+            draws: vec![Draw { first: 0, count: 6, material, tint: [0.9, 0.1, 0.1], darkest: 0.3, hidden: false }],
             cam: &cam,
             rect,
             lit: true,
@@ -1289,6 +1306,30 @@ mod tests {
             "haze",
         );
         assert_eq!(plain.at(2, 2), hazy.at(2, 2));
+    }
+
+
+    /// A white colour map that is all metal leaves no diffuse light: what shows is the sky's reflection, tinted by the colour,
+    /// so the red square turns from red to a dim, even colour.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn a_metal_material_reflects_rather_than_diffuses() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let material = |metal: bool| {
+            let shading = crate::ui::material_viewer::Shading { metal_in_alpha: metal, ..Default::default() };
+            let colour = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255])));
+            let surface = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 200])));
+            Some(Arc::new(Material { colour: Some(colour), surface: Some((surface, SurfaceMap::NormalGlossAo)), glow: None, shading, hidden: false }))
+        };
+        let plastic = shoot_with(&state, false, |_| None, material(false), "plastic");
+        let metal = shoot_with(&state, false, |_| None, material(true), "metal");
+        let (p, m) = (plastic.at(WIDTH / 2, HEIGHT / 2), metal.at(WIDTH / 2, HEIGHT / 2));
+        assert!(p[0] > 200 && p[0] > p[1] + 80, "the plastic square's middle is {:?}", p);
+        assert!(m[0] < p[0] - 40, "the metal square's middle is {:?}, the plastic one's {:?}", m, p);
+        assert_eq!(plastic.at(2, 2), metal.at(2, 2));
     }
 
 }

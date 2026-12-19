@@ -1,7 +1,21 @@
-// The model, lit by a key light that casts a shadow, a fill light and the sky, or flat-shaded. Writes linear colour.
+// The model, lit by a key light that casts a shadow, a fill light and the sky, or flat-shaded. Writes linear light,
+// above 1 where it is that bright; `present` applies the tone curve.
+// The lit surface follows the game's DielectricSpecGloss / PBR base graphs and its GGX lighting (see `lighting`).
 #include "shadow_lookup"
 #include "material"
 #include "colour"
+#include "lighting"
+
+// The preview's lights stand in for an area's: a warm key that casts the shadow, a cool fill, and the sky above and the ground below.
+const KEY_LIGHT = vec3<f32>(1.7, 1.65, 1.56);
+const FILL_LIGHT = vec3<f32>(0.37, 0.4, 0.45);
+const SKY = vec3<f32>(0.44, 0.47, 0.52);
+const EARTH = vec3<f32>(0.17, 0.16, 0.15);
+
+// The light reaching a surface from the sky in direction `dir`, the stand-in for the area's diffuse cube.
+fn sky_light(dir: vec3<f32>) -> vec3<f32> {
+    return mix(EARTH, SKY, dot(dir, frame.up.xyz) * 0.5 + 0.5);
+}
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -99,22 +113,31 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(flat_colour, 1.0);
     }
 
+    // The surface as the base graph reads it: albedo, specular colour, gloss, occlusion and the normal in texture space.
+    var albedo = texel.rgb * draw.tint.rgb;
+    var specular = vec3<f32>(draw.surface.x);
+    if (draw.metal.x > 0.5) {
+        let metal = select(0.0, texel.a, draw.flags.x == 1u);
+        specular = mix(specular, albedo, metal);
+        albedo = albedo * (1.0 - metal);
+    }
     var normal = n;
     var occlusion = 1.0;
     var gloss = 0.3;
-    var shine = 0.06;
     let kind = draw.flags.z;
     if (kind != 0u) {
         var xy: vec2<f32>;
         if (kind == 1u) {
-            xy = m.rg * 2.0 - 1.0;
+            // NormalGlossAO: normal in red and green, occlusion in blue, gloss (or roughness) in alpha.
+            let green = select(m.g, 1.0 - m.g, draw.surface.z < 0.0);
+            xy = (vec2<f32>(m.r, green) * 2.0 - 1.0) * draw.surface.y;
             occlusion = m.b;
-            gloss = m.a;
-            shine = 0.04 + 0.5 * m.a;
+            gloss = select(m.a, 1.0 - m.a, draw.surface.w > 0.5);
         } else {
+            // The older normal/specular packing: normal in alpha and green, specular in red, no gloss of its own.
             xy = vec2<f32>(m.a, m.g) * 2.0 - 1.0;
             gloss = 0.35;
-            shine = m.r * 0.9;
+            specular = vec3<f32>(m.r * 0.3);
         }
         var t = in.tangent.xyz;
         var handed = in.tangent.w;
@@ -133,28 +156,30 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (dot(along, along) > 1e-12 * max(dot(t, t), 1e-12)) {
             along = normalize(along);
             let down = cross(n, along) * sign(handed);
+            // NormalTexToTbn: the height of the normal from what is left of its length.
             let rise = sqrt(max(1.0 - dot(xy, xy), 0.0));
             normal = normalize(along * xy.x + down * xy.y + n * rise);
         }
     }
-    let view = normalize(to_eye);
+
+    let view_dir = -normalize(to_eye);
     let key = frame.key.xyz;
-    let direct = max(dot(normal, key), 0.0);
     var reach = 0.0;
-    if (direct > 0.0) {
+    if (dot(normal, key) > 0.0) {
         reach = light_reaching(in.world + face * frame.eye.w * 0.008);
     }
-    let sky = dot(normal, frame.up.xyz) * 0.5 + 0.5;
-    let ambient = mix(vec3<f32>(0.17, 0.16, 0.15), vec3<f32>(0.44, 0.47, 0.52), sky) * occlusion;
-    let spread_light = vec3<f32>(1.0, 0.97, 0.92) * (1.7 * direct * reach)
-        + vec3<f32>(0.37, 0.4, 0.45) * max(dot(normal, frame.fill.xyz), 0.0)
-        + ambient;
-    let halfway = normalize(key + view);
-    let glint = pow(max(dot(normal, halfway), 0.0), 8.0 + gloss * gloss * 240.0) * shine * (1.0 + gloss * 3.0) * reach;
-    let rim = pow(1.0 - max(dot(normal, view), 0.0), 3.0) * 0.1 * occlusion * sky;
-    var c = shoulder(texel.rgb * draw.tint.rgb * spread_light + vec3<f32>(glint + rim));
+    let key_lit = light_surface(key, KEY_LIGHT * reach, normal, view_dir, gloss, specular);
+    let fill_lit = light_surface(frame.fill.xyz, FILL_LIGHT, normal, view_dir, gloss, specular);
+    // The environment: diffuse sky light by the normal and specular sky light by the reflection, both held back by occlusion,
+    // as AddDiffuseEnvironmentLight and AddSpecularEnvironmentLight do with the area's cubes.
+    let reflected = reflect(view_dir, normal);
+    let blurred = mix(sky_light(reflected), sky_light(normal), gloss_to_roughness(gloss));
+    let environment_specular = blurred * environment_brdf(abs(dot(normal, -view_dir)), gloss, specular) * occlusion;
+    let environment_diffuse = sky_light(normal) * occlusion;
+
+    var c = (key_lit.diffuse + fill_lit.diffuse + environment_diffuse) * albedo + key_lit.specular + fill_lit.specular + environment_specular;
     if (glowing) {
-        c = keep_hue(c + glow);
+        c = c + glow;
     }
     return vec4<f32>(max(c, vec3<f32>(0.0)), 1.0);
 }

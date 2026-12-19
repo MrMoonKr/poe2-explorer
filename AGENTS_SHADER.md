@@ -120,17 +120,27 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 |---|---|
 | [src/render/mod.rs](src/render/mod.rs) | egui와 무관한 공용 부분: 셰이더 모듈 생성, 오류 스코프(`checked`), 파이프라인 도우미, 클립 깊이 -1~1→0~1 변환(`depth_zero_to_one`) |
 | [src/render/shader.rs](src/render/shader.rs) | WGSL 조립기. `#include "이름"`(한 셰이더에 한 번만), `#define`, `#ifdef`/`#ifndef`/`#else`/`#endif` |
-| [src/render/shaders/](src/render/shaders/) | WGSL 라이브러리: `colour`, `screen`, `frame`, `material`, `shadow_lookup`과 패스 `mesh`(와이어프레임 `vs_wire`/`fs_wire` 포함), `shadow`, `backdrop`, `ground`, `present`, `effect`(`MODEL`, `MULTISAMPLED` 변형) |
+| [src/render/shaders/](src/render/shaders/) | WGSL 라이브러리: `colour`, `screen`, `frame`, `material`, `lighting`, `shadow_lookup`과 패스 `mesh`(와이어프레임 `vs_wire`/`fs_wire` 포함), `shadow`, `backdrop`, `ground`, `present`, `effect`(`MODEL`, `MULTISAMPLED` 변형) |
 | [src/render/targets.rs](src/render/targets.rs) | 장면 타깃: MSAA 색(Rgba16Float, 선형)과 깊이(Depth32Float, 읽기 가능), 1샘플 resolve 색, 아지랑이용 사본(`copy_behind`) |
 | [src/ui/mesh_preview/gpu.rs](src/ui/mesh_preview/gpu.rs) | 장면 기술(`View` → `Scene`), 카메라·그림자 행렬 |
 | [src/ui/mesh_preview/wgpu_view.rs](src/ui/mesh_preview/wgpu_view.rs) | 미리보기: egui_wgpu `CallbackTrait`, 캐시, 패스 |
 
 - 한 장면은 egui의 `prepare` 단계에서 자체 인코더 명령으로 모두 그립니다: 그림자 맵, 그다음 배경, 모델, 와이어프레임, 바닥을 장면 타깃에. 이어서 이펙트 패스(깊이는 읽기 전용으로 테스트하면서 소프트 파티클용으로 샘플), 아지랑이(`Bend`)가 있으면 그림을 `behind`로 복사한 뒤 마지막 패스. `paint` 단계는 완성된 그림을 egui 프레임에 복사만 합니다(`present`, 이때 화면용 감마 인코딩). 이후 패스(G-buffer, 화면 공간 효과, 후처리, 컴퓨트)는 이 두 단계 사이에 넣습니다.
-- 장면 버퍼는 선형 색입니다. 지금은 모델 셰이더가 직접 `shoulder` 톤매핑을 하고, 배경과 바닥 색도 선형으로 바꿔 씁니다. 톤매핑을 후처리 패스로 옮기면 Rgba16Float의 1 넘는 범위를 쓸 수 있습니다.
+- 장면 버퍼는 선형 빛(Rgba16Float)이고 1을 넘을 수 있습니다. 톤 곡선(`tonemap`: 0.9까지 그대로, 그 위는 1을 향해 눌림)은 `present`에서 한 번만 겁니다. 게임은 노출을 곱하고 지역의 3D 색 보정 표로 그리는데(`postprocessuber.hlsl`의 `ApplyToneMapping`, `ApplyColorGrading`), 미리보기에는 그 표가 없어서 이 곡선이 대신합니다.
+- 화면 인코딩은 게임의 `OETF_REC709`(sRGB 구간 곡선)이고, 배경·바닥·와이어 색의 선형 변환(`to_linear`)도 그 역함수입니다. sRGB 타깃이 쓰는 곡선과 같습니다.
 - 한 프레임의 미리보기 여러 개는 모두 prepare된 뒤에 paint되므로, 그림마다 슬롯(타깃, 유니폼 버퍼, 바인드 그룹)을 따로 둡니다. 메시(8개)와 머티리얼(128개) 캐시는 공유합니다.
 - 머티리얼 텍스처는 바인드 그룹 하나에 묶고(bindless 없음), 없는 텍스처는 1×1 흰색으로 채웁니다. 그리기마다 설정은 동적 오프셋 유니폼(256바이트 간격)입니다.
 - 이펙트는 카드/모델 × 블렌드(알파, 가산, premultiplied) 6개 파이프라인입니다. 그리기마다 설정(`EffectUniform`, 1248바이트)은 1280바이트 간격 동적 오프셋으로 한 버퍼에 담고, 레이어 텍스처는 그리기마다 바인드 그룹을 만듭니다. 색은 선형으로 내보내고 그림의 알파는 건드리지 않습니다. `effects::look`에 `Blend`가 늘면 `blend_mode`와 `Pipelines::effects`도 늘려야 합니다.
 - 와이어프레임은 `POLYGON_MODE_LINE`(모든 장치에 있지 않음) 대신 삼각형마다 변 세 개를 담은 선 인덱스 버퍼(`edges`)로 그립니다. 선 토폴로지에는 depth bias가 안 되므로 `vs_wire`가 clip z를 조금 당깁니다.
+- 모델 조명(1단계, 2026-12-19)은 게임의 `lighting.ffx`를 따릅니다([lighting.wgsl](src/render/shaders/lighting.wgsl)).
+  - 직접광: Lambert 확산과 GGX 스페큘러(`GGXSpecular`: Smith 기하 항, 게임의 Fresnel 근사 `exp2((-5.55473v-6.98316)v)`, 거칠기 = 1-gloss, α = max(거칠기², 0.002)). 게임처럼 빛에 1/π가 없습니다.
+  - 환경광: 게임은 지역의 확산·스페큘러 큐브와 `environment_ggx_sampler` 표를 씁니다. 미리보기는 하늘·땅 두 색 반구(`sky_light`)와 그 표의 해석적 근사(`environment_brdf`)로 대신하고, 둘 다 AO(`indirect_color.a`에 해당)로 줄입니다.
+  - 빛: 키 라이트(그림자), 필 라이트, 반구 환경광. 지역의 `.env` 빛은 아직 읽지 않습니다.
+- 머티리얼은 게임 기본 그래프가 맵을 읽는 대로 읽습니다([material_viewer.rs](src/ui/material_viewer.rs)의 `shading`).
+  - `DielectricSpecGloss`(`AlbedoTransparency_TEX`, `NormalGlossAO_TEX`): 노멀 RG, AO B, gloss A. `UseRoughness`면 A가 거칠기, `Normal_G_Flip`이면 G 반전, `Normal Intensity`로 노멀 세기. 스페큘러 색 0.04.
+  - `PBRDielectric`(`AlbedoTransparency`, `NormalOcclusionGloss`), `PBRMetallicOpaque`(`AlbedoMetallic`): `Gloss | Roughness Toggle`. 금속 그래프는 색 텍스처의 알파가 금속도라서 알베도 = rgb×(1-금속도), 스페큘러 = lerp(0.04, rgb, 금속도).
+  - `base_normalspec_texture`(예전 포장)는 게임의 Phong 계열이라 근사합니다: gloss 0.35, 스페큘러 = R×0.3.
+  - 아직 없는 것: `PBRMetallicOpacity`, 디테일 맵, 이방성(`AnisotropicSpecGloss`), 서브서피스, 벤트 노멀.
 - 스킨 메시의 포즈는 아직 CPU에서 계산해 정점(`MOVING`, 위치·노멀·탄젠트)을 포즈가 바뀔 때마다 다시 보냅니다.
 - wgpu는 잡히지 않은 오류가 나면 프로그램을 끝냅니다. 그래서 파이프라인은 오류 스코프 안에서 만들고, 장치에 오류 처리기를 달아 오류가 나면 미리보기를 소프트웨어로 돌립니다.
 - 행렬은 열 우선, 클립 깊이 -1~1로 만들고 `depth_zero_to_one`으로 바꿉니다. 화면 공간 y와 텍스처 v는 wgpu에서 아래쪽이 양수라서, 그림자 맵 좌표는 `0.5 - y * 0.5`로 읽습니다.
@@ -139,7 +149,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 ### 검증
 
 - `cargo test render::`: 모든 셰이더와 변형을 조립해 naga로 파싱·검증합니다.
-- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
+- `cargo test wgpu_view -- --ignored`: 그래픽 카드로 사각형 하나를 화면 밖에 그리고 읽어 옵니다(그림은 `%TEMP%\ggpk_wgpu_*.png`). 배경색이 지운 OpenGL 경로의 값과 ±3 안에서 맞는지, 금속 머티리얼이 확산광 없이 반사만 하는지, 와이어프레임이 변만 바꾸는지, 가산 카드가 덮은 곳을 밝히는지, 소프트 카드와 아지랑이가 검증 오류 없이 그려지는지 확인합니다. VS Code의 "Rust: test wgpu_view on the GPU (debug)"로 디버거에서 돌릴 수 있습니다.
 - 실제 게임 모델을 OpenGL 경로와 나란히 비교하지 않고 OpenGL 경로를 지웠습니다. 앞으로 그림이 맞는지는 게임 HLSL과 게임 화면을 기준으로 봅니다.
 
 ## 셰이더 구현 순서
@@ -148,7 +158,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 
 | 단계 | 대상 | 지금 있는 것 | 할 일 | 참고 원본 |
 |---|---|---|---|---|
-| 1. 정적 메시 | `.fmt`, `.tgm` | 포워드 셰이딩(키·필 라이트, colour/surface/glow 맵), 그림자 맵, 바닥, 와이어프레임 | 게임 머티리얼(`.mat` → fxgraph)의 표면 모델과 조명: 노멀·글로스·AO 해석, 스페큘러, 환경광, 톤매핑을 후처리 패스로 | `renderer/lighting.ffx`, `shadows.ffx`, include `tonemapping`, `cubemap*filter` |
+| 1. 정적 메시 | `.fmt`, `.tgm` | 게임 기본 그래프대로 맵 해석(유전체·금속), GGX 직접광, 반구 환경광, 톤 곡선은 `present`로(2026-12-19) | 남음: 지역 `.env`의 빛과 큐브맵, `PBRMetallicOpacity`·디테일 맵 같은 다른 그래프, 실제 모델로 화면 확인 | `renderer/lighting.ffx`, `shadows.ffx`, include `tonemapping`, `cubemap*filter` |
 | 2. 스킨 메시 | `.sm`/`.smd`, `.ast` | CPU 스키닝 결과를 포즈마다 업로드 | GPU 스키닝(뼈 행렬 스토리지 버퍼, 정점별 뼈 인덱스·가중치), 애니메이션 재생 시 업로드 줄이기 | 셰이더 캐시의 스키닝 정점 셰이더 반사 정보 |
 | 3. 두대드 | `.ao`(애니메이션 오브젝트), `.ddt`, `.dlp` | 오브젝트 하나씩 미리보기 | 같은 메시를 여러 개 그리는 인스턴싱, 오브젝트의 부착물·머티리얼 오버라이드 | `.ao`의 렌더 컴포넌트, 셰이더 캐시의 인스턴싱 정점 셰이더 |
 | 4. 이펙트 | `.epk`, `.pet`, `.trl` | 카드·모델 파티클, 블렌드 3종, 소프트 파티클, 아지랑이 | 게임의 이펙트 머티리얼 그래프에 맞춘 레이어 조합, 트레일, 왜곡·디졸브 | `renderer/particles.ffx`, `trails.ffx` |

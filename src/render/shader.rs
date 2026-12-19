@@ -17,6 +17,7 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("shadow_lookup", include_str!("shaders/shadow_lookup.wgsl")),
     ("frame", include_str!("shaders/frame.wgsl")),
     ("material", include_str!("shaders/material.wgsl")),
+    ("lighting", include_str!("shaders/lighting.wgsl")),
     ("mesh", include_str!("shaders/mesh.wgsl")),
     ("shadow", include_str!("shaders/shadow.wgsl")),
     ("ground", include_str!("shaders/ground.wgsl")),
@@ -136,7 +137,7 @@ mod tests {
     #[test]
     fn a_file_included_twice_appears_once() {
         let text = compose("mesh", &[]).unwrap();
-        assert_eq!(text.matches("fn shoulder(").count(), 1);
+        assert_eq!(text.matches("fn tonemap(").count(), 1);
     }
 
     #[test]
