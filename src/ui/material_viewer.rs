@@ -79,11 +79,14 @@ pub struct Shading {
     pub normal_scale: f32,
     /// The specular colour of a dielectric, the graphs' constant.
     pub specular: f32,
+    /// For a ground graph, the world units across one repeat of its textures, laid from above by where the ground is;
+    /// zero to follow the mesh's own texture coordinates.
+    pub ground_repeat: f32,
 }
 
 impl Default for Shading {
     fn default() -> Self {
-        Self { metal_in_alpha: false, roughness: false, flip_green: false, normal_scale: 1.0, specular: 0.04 }
+        Self { metal_in_alpha: false, roughness: false, flip_green: false, normal_scale: 1.0, specular: 0.04, ground_repeat: 0.0 }
     }
 }
 
@@ -91,7 +94,12 @@ impl Default for Shading {
 pub fn shading(doc: &Value) -> Shading {
     let mut shading = Shading::default();
     for instance in doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten() {
-        let graph = instance.get("parent").and_then(|p| p.as_str()).map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase()).unwrap_or_default();
+        let parent = instance.get("parent").and_then(|p| p.as_str()).unwrap_or_default().to_ascii_lowercase();
+        let graph = parent.rsplit('/').next().unwrap_or(&parent).to_string();
+        // The ground graphs sample by where the ground lies, not by the mesh's coordinates; a repeat a tile across is a guess.
+        if parent.contains("/groundgraphs/") {
+            shading.ground_repeat = crate::parsers::arm::WORLD_UNITS_PER_TILE;
+        }
         let value = |name: &str| -> Option<&Value> {
             let parameter = instance.get("custom_parameters")?.as_array()?.iter().find(|p| p.get("name").and_then(|n| n.as_str()) == Some(name))?;
             parameter.get("parameters")?.as_array()?.first()?.get("value")
@@ -182,6 +190,12 @@ fn graph_names(doc: &Value) -> impl Iterator<Item = String> + '_ {
 /// Whether the material only casts a shadow, so the shapes it covers are never seen.
 pub fn is_shadow_only(doc: &Value) -> bool {
     graph_names(doc).any(|graph| graph.contains("shadowonly"))
+}
+
+/// Whether the preview leaves the material's shapes out: it only casts a shadow, or it is grass the game draws by casting
+/// rays through a shell over the ground (`GrassMeshWorld`), which the preview cannot, so the ground beneath shows instead.
+pub fn is_unseen(doc: &Value) -> bool {
+    is_shadow_only(doc) || graph_names(doc).any(|graph| graph == "grassmeshworld.fxgraph")
 }
 
 /// Whether the material draws without alpha, so its texture's alpha channel holds something other than coverage.
@@ -372,6 +386,10 @@ mod tests {
             { "name": "Normal Intensity", "parameters": [{ "value": 2.5 }] }
         ] }] });
         assert_eq!(shading(&dielectric), Shading { flip_green: true, normal_scale: 2.5, ..Shading::default() });
+        let ground = serde_json::json!({ "graphinstances": [{ "parent": "Metadata/Materials/GroundGraphs/PBRGroundDielectricBN.fxgraph", "custom_parameters": [] }] });
+        assert_eq!(shading(&ground).ground_repeat, crate::parsers::arm::WORLD_UNITS_PER_TILE);
+        let grass = json!({ "graphinstances": [{ "parent": "Metadata/Materials/Environment/GrassMeshWorld.fxgraph" }] });
+        assert!(is_unseen(&grass) && !is_shadow_only(&grass));
         assert_eq!(shading(&json!({})), Shading::default());
     }
 

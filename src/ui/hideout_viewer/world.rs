@@ -1,0 +1,676 @@
+//! Levels in 3D: a `.dgr` graph laid out as rooms on its grid of cells, each room's tiles drawn as copies of their `.tgm` cells.
+//!
+//! The graph's nodes sit on a grid of cells, `RoomUnitSize` tiles each, that overlap their neighbours by `RoomOverlap`
+//! tiles. Its edges are lines (cliffs, ledges, roads) drawn from cell to cell. A room says which line crosses each of its
+//! sides and how high each corner stands, so a named node takes a room of its tag and every other cell the room whose
+//! sides and corners match the lines through it. Lines that raise the ground (a ledge) raise the corners on their right.
+
+use super::{counted, edge_name, edges_meet, file_name, lay, text_of, Bent, Candidate, Decals, Doodads, DoodadSet, Files, Hideout, Kit, Lie, Meshes, Placement, Terrain, TILE};
+use crate::parsers::arm::{ArmFile, Slot};
+use crate::parsers::level::DgrGraph;
+use crate::parsers::model::pose::Mat4;
+use crate::ui::mesh_preview::MeshData;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Sides of a cell, in the order a room lists them.
+const S: usize = 0;
+const E: usize = 1;
+const N: usize = 2;
+const W: usize = 3;
+
+/// The way each side faces, as a step to the next cell.
+const STEP: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+
+/// A room the room set offers, as the grid sees it.
+struct Room {
+    path: String,
+    arm: ArmFile,
+    tag: String,
+    /// Its size in tiles and in cells, unturned.
+    tiles: [u32; 2],
+    cells: [u32; 2],
+    /// The line crossing each side (an `.et` file name, empty for none), and each corner's height: south-west, south-east, north-east, north-west.
+    edges: [String; 4],
+    corners: [i32; 4],
+    weight: u32,
+    lies: Vec<Lie>,
+}
+
+impl Lie {
+    /// A room's corners (south-west, south-east, north-east, north-west) as they lie once it lies this way.
+    fn corners<T: Copy>(self, [sw, se, ne, nw]: [T; 4]) -> [T; 4] {
+        let sides = if self.mirrored { [se, sw, nw, ne] } else { [sw, se, ne, nw] };
+        std::array::from_fn(|i| sides[(i + self.turns as usize) % 4])
+    }
+
+    /// The lie a graph or room set names: `I`, `R90`, `R180` or `R270` clockwise, after `F` when then mirrored. A lie
+    /// here mirrors first, and a turn then a mirror is the mirror then the turn the other way.
+    fn named(name: &str) -> Option<Lie> {
+        let (mirrored, rest) = match name.strip_prefix('F') {
+            Some(rest) => (true, rest),
+            None => (false, name),
+        };
+        let turns = match rest {
+            "I" | "R0" => 0,
+            "R90" => 1,
+            "R180" => 2,
+            "R270" => 3,
+            _ => return None,
+        };
+        Some(Lie { mirrored, turns: if mirrored { (4 - turns) % 4 } else { turns } })
+    }
+}
+
+/// The lines through the grid's cells and the height of each cell corner.
+struct Grid {
+    size: [i32; 2],
+    /// The line across each side of each cell, by cell and side.
+    sides: HashMap<([i32; 2], usize), String>,
+    /// Cells a line that clears the ground (`void.et`) runs through.
+    void: HashSet<[i32; 2]>,
+    /// Corner (i, j) is the south-west corner of cell (i, j).
+    heights: HashMap<[i32; 2], i32>,
+}
+
+impl Grid {
+    fn inside(&self, [x, y]: [i32; 2]) -> bool {
+        x >= 0 && y >= 0 && x < self.size[0] && y < self.size[1]
+    }
+
+    fn side(&self, cell: [i32; 2], side: usize) -> &str {
+        self.sides.get(&(cell, side)).map_or("", String::as_str)
+    }
+
+    fn height(&self, corner: [i32; 2]) -> i32 {
+        self.heights.get(&corner).copied().unwrap_or(0)
+    }
+
+    /// The lines through the cells along one side of a footprint, its south-west cell `at` and `size` cells across.
+    fn along(&self, at: [i32; 2], size: [i32; 2], side: usize) -> Vec<&str> {
+        let cells: Vec<[i32; 2]> = match side {
+            S => (0..size[0]).map(|i| [at[0] + i, at[1]]).collect(),
+            N => (0..size[0]).map(|i| [at[0] + i, at[1] + size[1] - 1]).collect(),
+            W => (0..size[1]).map(|j| [at[0], at[1] + j]).collect(),
+            _ => (0..size[1]).map(|j| [at[0] + size[0] - 1, at[1] + j]).collect(),
+        };
+        cells.into_iter().map(|c| self.side(c, side)).filter(|l| !l.is_empty()).collect()
+    }
+
+    /// The heights of a footprint's corners, south-west first and around.
+    fn corners(&self, at: [i32; 2], size: [i32; 2]) -> [i32; 4] {
+        [at, [at[0] + size[0], at[1]], [at[0] + size[0], at[1] + size[1]], [at[0], at[1] + size[1]]].map(|c| self.height(c))
+    }
+}
+
+/// The two corners at the ends of a cell's side.
+fn ends(cell: [i32; 2], side: usize) -> [[i32; 2]; 2] {
+    let [x, y] = cell;
+    match side {
+        S => [[x, y], [x + 1, y]],
+        E => [[x + 1, y], [x + 1, y + 1]],
+        N => [[x, y + 1], [x + 1, y + 1]],
+        _ => [[x, y], [x, y + 1]],
+    }
+}
+
+/// The cells a line passes from `a` to `b`, one side at a time, keeping as near the straight line as it can.
+fn walk(a: [i32; 2], b: [i32; 2]) -> Vec<([i32; 2], usize)> {
+    let mut steps = Vec::new();
+    let mut at = a;
+    let off = |p: [i32; 2]| ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])).abs();
+    while at != b {
+        let across = (at[0] != b[0]).then(|| if b[0] > at[0] { E } else { W });
+        let up = (at[1] != b[1]).then(|| if b[1] > at[1] { N } else { S });
+        let side = match (across, up) {
+            (Some(x), Some(y)) => {
+                let next = |s: usize| [at[0] + STEP[s][0], at[1] + STEP[s][1]];
+                if off(next(x)) <= off(next(y)) { x } else { y }
+            }
+            (Some(x), None) => x,
+            (None, Some(y)) => y,
+            (None, None) => break,
+        };
+        steps.push((at, side));
+        at = [at[0] + STEP[side][0], at[1] + STEP[side][1]];
+    }
+    steps
+}
+
+/// The cell a node's editor coordinate stands in.
+fn cell_of(x: f32, y: f32) -> [i32; 2] {
+    let pitch = crate::parsers::level::CELL_PITCH;
+    [((x - 12.0) / pitch).round() as i32, ((y - 12.0) / pitch).round() as i32]
+}
+
+/// The bend points an edge's line passes between its nodes: a count and then that many x, y pairs, after the two nodes.
+fn bends(raw: &str) -> Vec<[i32; 2]> {
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let count = words.get(2).and_then(|w| w.parse::<usize>().ok()).unwrap_or(0).min(64);
+    (0..count).filter_map(|i| Some(cell_of(words.get(3 + i * 2)?.parse().ok()?, words.get(4 + i * 2)?.parse().ok()?))).collect()
+}
+
+impl Grid {
+    /// Draws every line of the graph across the cells, and raises the corners right of each line that raises the ground.
+    fn draw(graph: &DgrGraph, raising: &HashSet<String>) -> Grid {
+        let mut grid = Grid { size: [graph.width as i32, graph.height as i32], sides: HashMap::new(), void: HashSet::new(), heights: HashMap::new() };
+        // Each side a raising line crosses, as the corner it raises over the other.
+        let mut rises: HashMap<([i32; 2], [i32; 2]), i32> = HashMap::new();
+        for edge in &graph.edges {
+            let (Some(from), Some(to)) = (graph.nodes.get(edge.from), graph.nodes.get(edge.to)) else { continue };
+            let line = edge_name(&edge.path);
+            let mut points = vec![cell_of(from.x, from.y)];
+            points.extend(bends(&edge.raw));
+            points.push(cell_of(to.x, to.y));
+            let mut steps: Vec<([i32; 2], usize)> = points.windows(2).flat_map(|pair| walk(pair[0], pair[1])).collect();
+            // A line that ends on the grid's edge runs on out of it, so the ground either side of it stays apart.
+            if let (Some(&(first, side)), Some(&(last, end))) = (steps.first(), steps.last()) {
+                let before = [first[0] - STEP[side][0], first[1] - STEP[side][1]];
+                if !grid.inside(before) {
+                    steps.insert(0, (before, side));
+                }
+                let after = [last[0] + STEP[end][0], last[1] + STEP[end][1]];
+                if !grid.inside([after[0] + STEP[end][0], after[1] + STEP[end][1]]) {
+                    steps.push((after, end));
+                }
+            }
+            {
+                for (cell, side) in steps {
+                    if line == "void.et" {
+                        grid.void.insert(cell);
+                        grid.void.insert([cell[0] + STEP[side][0], cell[1] + STEP[side][1]]);
+                        continue;
+                    }
+                    let next = [cell[0] + STEP[side][0], cell[1] + STEP[side][1]];
+                    grid.sides.insert((cell, side), line.clone());
+                    grid.sides.insert((next, (side + 2) % 4), line.clone());
+                    if raising.contains(&line) {
+                        // Heading along `STEP[side]`, the right hand points this way; the corner on that side stands one storey up.
+                        let right = [STEP[side][1], -STEP[side][0]];
+                        let [p, q] = ends(cell, side);
+                        let (high, low) = if (p[0] - q[0]) * right[0] + (p[1] - q[1]) * right[1] > 0 { (p, q) } else { (q, p) };
+                        rises.insert((high, low), 1);
+                        rises.insert((low, high), -1);
+                    }
+                }
+            }
+        }
+        // Corners joined by a side no raising line crosses stand level; spread the heights out from the south-west corner.
+        let (w, h) = (grid.size[0], grid.size[1]);
+        for start in (0..=h).flat_map(|j| (0..=w).map(move |i| [i, j])) {
+            if grid.heights.contains_key(&start) {
+                continue;
+            }
+            grid.heights.insert(start, 0);
+            let mut queue = VecDeque::from([start]);
+            while let Some(p) = queue.pop_front() {
+                let here = grid.heights[&p];
+                for d in STEP {
+                    let q = [p[0] + d[0], p[1] + d[1]];
+                    if q[0] < 0 || q[1] < 0 || q[0] > w || q[1] > h || grid.heights.contains_key(&q) {
+                        continue;
+                    }
+                    grid.heights.insert(q, here - rises.get(&(p, q)).copied().unwrap_or(0));
+                    queue.push_back(q);
+                }
+            }
+        }
+        let lowest = grid.heights.values().copied().min().unwrap_or(0);
+        grid.heights.values_mut().for_each(|v| *v -= lowest);
+        grid
+    }
+}
+
+/// How well a room lying one way fits a footprint: each side's line, then the corners' heights against each other.
+fn fit(room: &Room, lie: Lie, grid: &Grid, at: [i32; 2], size: [i32; 2]) -> i32 {
+    let edges = lie.edges(room.edges.each_ref());
+    let mut score = 0;
+    for (side, edge) in edges.iter().enumerate() {
+        let lines = grid.along(at, size, side);
+        score += match (edge.as_str(), lines.is_empty()) {
+            ("", true) => 2,
+            ("", false) => -3,
+            (want, _) if lines.iter().any(|l| edges_meet(l, want)) => 2,
+            _ => -3,
+        };
+    }
+    let have = lie.corners(room.corners);
+    let want = grid.corners(at, size);
+    let (h0, w0) = (*have.iter().min().unwrap_or(&0), *want.iter().min().unwrap_or(&0));
+    if have.iter().zip(&want).all(|(h, w)| h - h0 == w - w0) {
+        score += 3;
+    }
+    score
+}
+
+/// A room as the level places it: which room, how it lies, the cell its south-west corner takes and the storey it stands on.
+struct Laid {
+    room: usize,
+    lie: Lie,
+    at: [i32; 2],
+    storey: i32,
+}
+
+/// A room lying one way with its south-west cell at a place, and the cells it spans: one way to lay a named node.
+type Spot = (usize, Lie, [i32; 2], [i32; 2]);
+
+/// Picks one of several equally good fits by weight, the same every time for a cell.
+fn choose<T: Copy>(options: &[(T, u32)], cell: [i32; 2]) -> Option<T> {
+    let total: u64 = options.iter().map(|o| o.1.max(1) as u64).sum();
+    let mut roll = ((cell[0] as u64).wrapping_mul(73_856_093) ^ (cell[1] as u64).wrapping_mul(19_349_663) ^ 0x5bd1_e995) % total.max(1);
+    for &(option, weight) in options {
+        let weight = weight.max(1) as u64;
+        if roll < weight {
+            return Some(option);
+        }
+        roll -= weight;
+    }
+    options.first().map(|o| o.0)
+}
+
+/// Lays the graph's rooms on its grid: each named node a room of its tag, then every free cell the plain room that fits it best.
+fn lay_rooms(graph: &DgrGraph, rooms: &[Room], grid: &Grid, notes: &mut Vec<String>) -> Vec<Laid> {
+    let mut laid: Vec<Laid> = Vec::new();
+    let mut taken: HashSet<[i32; 2]> = HashSet::new();
+    let mut unnamed = Vec::new();
+    for node in graph.nodes.iter().filter(|n| !n.name.is_empty()) {
+        let cell = cell_of(node.x, node.y);
+        let named = Lie::named(&node.rotation);
+        let mut best: Vec<(Spot, i32, u32)> = Vec::new();
+        for (r, room) in rooms.iter().enumerate().filter(|(_, r)| r.tag.eq_ignore_ascii_case(&node.name)) {
+            for &lie in &room.lies {
+                let [u, v] = lie.size(room.cells).map(|c| c as i32);
+                for (ox, oy) in (0..v).flat_map(|oy| (0..u).map(move |ox| (ox, oy))) {
+                    let at = [cell[0] - ox, cell[1] - oy];
+                    let cells: Vec<[i32; 2]> = (0..v).flat_map(|j| (0..u).map(move |i| [at[0] + i, at[1] + j])).collect();
+                    if cells.iter().any(|c| !grid.inside(*c) || taken.contains(c)) {
+                        continue;
+                    }
+                    // The graph's own lie for the node is kept where the room may take it; where the room
+                    // fits more than one way round it, the node's cell at the room's south-west corner wins.
+                    let score = fit(room, lie, grid, at, [u, v]) * 4 + if Some(lie) == named { 1000 } else { 0 } + if (ox, oy) == (0, 0) { 1 } else { 0 };
+                    best.push(((r, lie, at, [u, v]), score, room.weight));
+                }
+            }
+        }
+        let top = best.iter().map(|b| b.1).max();
+        let options: Vec<_> = best.iter().filter(|b| Some(b.1) == top).map(|b| (b.0, b.2)).collect();
+        match choose(&options, cell) {
+            Some((room, lie, at, size)) => {
+                (0..size[1]).flat_map(|j| (0..size[0]).map(move |i| [at[0] + i, at[1] + j])).for_each(|c| {
+                    taken.insert(c);
+                });
+                laid.push(Laid { room, lie, at, storey: storey(&rooms[room], lie, grid, at, size) });
+            }
+            None => unnamed.push(node.name.clone()),
+        }
+    }
+    unnamed.sort();
+    unnamed.dedup();
+    if !unnamed.is_empty() {
+        notes.push(format!("No room of the room set fits the nodes named {}.", unnamed.join(", ")));
+    }
+    let plain: Vec<usize> = (0..rooms.len()).filter(|&r| rooms[r].tag.is_empty() && rooms[r].cells == [1, 1]).collect();
+    let mut misfits = 0;
+    for cell in (0..grid.size[1]).flat_map(|y| (0..grid.size[0]).map(move |x| [x, y])) {
+        if taken.contains(&cell) || grid.void.contains(&cell) {
+            continue;
+        }
+        let mut best: Vec<((usize, Lie), i32, u32)> = Vec::new();
+        for &r in &plain {
+            for &lie in &rooms[r].lies {
+                best.push(((r, lie), fit(&rooms[r], lie, grid, cell, [1, 1]), rooms[r].weight));
+            }
+        }
+        let top = best.iter().map(|b| b.1).max();
+        let options: Vec<_> = best.iter().filter(|b| Some(b.1) == top).map(|b| (b.0, b.2)).collect();
+        if top.is_some_and(|t| t < 11) {
+            misfits += 1;
+        }
+        if let Some((room, lie)) = choose(&options, cell) {
+            laid.push(Laid { room, lie, at: cell, storey: storey(&rooms[room], lie, grid, cell, [1, 1]) });
+        }
+    }
+    if misfits > 0 {
+        notes.push(format!("{} have no room whose sides and corners match the lines through them, so the nearest is laid.", counted(misfits, "cell")));
+    }
+    laid
+}
+
+/// The storey a room stands on, so its corners meet the grid's.
+fn storey(room: &Room, lie: Lie, grid: &Grid, at: [i32; 2], size: [i32; 2]) -> i32 {
+    let have = lie.corners(room.corners);
+    let want = grid.corners(at, size);
+    want.iter().min().unwrap_or(&0) - have.iter().min().unwrap_or(&0)
+}
+
+/// The rooms of a room set, read, with the lines and heights of their sides and corners and the lies they may take.
+fn read_rooms(kit: &Kit, files: &Files, pitch: u32, overlap: u32, notes: &mut Vec<String>) -> Vec<Room> {
+    let paths: Vec<String> = kit.rooms.rooms.iter().map(|r| r.arm_file.clone()).collect();
+    let texts = (files.many)(&paths);
+    let mut unread = 0;
+    let rooms: Vec<Room> = kit
+        .rooms
+        .rooms
+        .iter()
+        .zip(texts)
+        .filter_map(|(entry, bytes)| {
+            let arm = bytes.map(|b| crate::parsers::utils::decode_text_lossy(&b)).and_then(|t| crate::parsers::arm::parse(&t).ok());
+            let Some(arm) = arm else {
+                unread += 1;
+                return None;
+            };
+            let Slot::K(k) = &arm.root_slot else {
+                unread += 1;
+                return None;
+            };
+            let tiles = [k.width, k.height];
+            let cells = tiles.map(|t| (t.saturating_sub(overlap) / pitch.max(1)).max(1));
+            let edges = k.edges.each_ref().map(|e| e.edge.as_deref().map(edge_name).unwrap_or_default());
+            let corners = k.corners.each_ref().map(|c| c.height);
+            let mut lies: Vec<Lie> = entry.rotations.iter().filter_map(|r| Lie::named(r)).collect();
+            if lies.is_empty() {
+                lies = Lie::ALL.to_vec();
+            }
+            Some(Room { path: entry.arm_file.clone(), tag: arm.tag.clone(), arm, tiles, cells, edges, corners, weight: entry.weight.unwrap_or(1), lies })
+        })
+        .collect();
+    if unread > 0 {
+        notes.push(format!("{} of the room set cannot be read.", counted(unread, "room")));
+    }
+    rooms
+}
+
+/// The lines whose crossing raises the ground: those a room shows with its corners at two heights on either end.
+fn raising(rooms: &[Room]) -> HashSet<String> {
+    let mut lines = HashSet::new();
+    for room in rooms {
+        let c = room.corners;
+        // A side's ends: south is south-west and south-east, and so on around.
+        for (side, (a, b)) in [(0, 1), (1, 2), (2, 3), (3, 0)].into_iter().enumerate() {
+            if !room.edges[side].is_empty() && c[a] != c[b] {
+                lines.insert(room.edges[side].clone());
+            }
+        }
+    }
+    lines
+}
+
+/// A turn and shift in the ground plane, then a height, as the rows of a matrix acting on a point.
+fn matrix(m: super::Turn, o: [f32; 3]) -> Mat4 {
+    [[m[0][0], m[1][0], 0.0, 0.0], [m[0][1], m[1][1], 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [o[0], o[1], o[2], 1.0]]
+}
+
+impl Hideout {
+    /// The level the `.dgr` at `path` lays out, built by the `master.tsi` it names.
+    pub fn level(path: &str, files: &Files) -> Self {
+        let mut level = Hideout { name: file_name(path), room: Some(path.to_string()), ..Self::empty() };
+        let graph = match text_of(path, files).ok_or_else(|| "The graph is not in the index.".to_string()).and_then(|t| crate::parsers::level::parse_dgr(&t)) {
+            Ok(graph) => graph,
+            Err(why) => {
+                level.left_out.push(format!("The graph cannot be read: {why}"));
+                return level;
+            }
+        };
+        let master = crate::ui::links::normalize(&graph.master);
+        let kit = match Kit::read(&master, files) {
+            Ok(kit) => kit,
+            Err(why) => {
+                level.left_out.push(why);
+                return level;
+            }
+        };
+        level.light_level(path, &kit.folder, files);
+        let unit = kit.number("RoomUnitSize").unwrap_or(7.0).max(1.0) as u32;
+        let overlap = kit.number("RoomOverlap").unwrap_or(1.0).max(0.0) as u32;
+        let pitch = unit.saturating_sub(overlap).max(1);
+        let terrain = kit.terrain(files);
+        let mut notes = Vec::new();
+        let rooms = read_rooms(&kit, files, pitch, overlap, &mut notes);
+        let grid = Grid::draw(&graph, &raising(&rooms));
+        let laid = lay_rooms(&graph, &rooms, &grid, &mut notes);
+        level.left_out.extend(notes);
+        level.build_rooms(&rooms, &laid, &kit.candidates, files, pitch, &terrain);
+        level
+    }
+
+    /// The level's `.env`: through the world area drawn from the graph when the game's tables are at hand, else by the
+    /// folder of its tile set.
+    fn light_level(&mut self, path: &str, folder: &str, files: &Files) {
+        let one = |p: &str| (files.one)(p);
+        let found = files.schema.and_then(|schema| crate::parsers::env::level_environment_path(path, schema, &one));
+        match found {
+            Some(env) => match crate::ui::mesh_preview::lighting::Lighting::load(&crate::ui::links::normalize(&env), &one) {
+                Some(lighting) => self.lighting = Some(std::sync::Arc::new(lighting)),
+                None => self.left_out.push(format!("{} cannot be read.", file_name(&env))),
+            },
+            None => self.light(None, folder, files),
+        }
+    }
+
+    /// Builds every room laid: its tiles, the doodads and decals it places, each carried into the world where the room lies.
+    /// Rooms overlap their neighbours by a tile; a tile's place goes to the room laid there first.
+    fn build_rooms(&mut self, rooms: &[Room], laid: &[Laid], candidates: &[Candidate], files: &Files, pitch: u32, terrain: &Terrain) {
+        let storey = terrain.storey;
+        let (mut meshes, mut bent) = (Meshes::new(), Bent::new());
+        let mut copies: HashMap<String, (std::sync::Arc<MeshData>, Vec<Mat4>)> = HashMap::new();
+        let mut owner: HashMap<[i64; 2], usize> = HashMap::new();
+        let (mut doodads, mut decals) = (Doodads::default(), Decals::default());
+        let mut tiles: HashMap<String, usize> = HashMap::new();
+        let mut used: HashMap<usize, usize> = HashMap::new();
+        let mut notes: Vec<String> = Vec::new();
+        for (n, place) in laid.iter().enumerate() {
+            let room = &rooms[place.room];
+            *used.entry(place.room).or_default() += 1;
+            let (m, o) = place.lie.transform(room.tiles[0] as f32 * TILE, room.tiles[1] as f32 * TILE);
+            let shift = [place.at[0] as f32 * pitch as f32 * TILE + o[0], place.at[1] as f32 * pitch as f32 * TILE + o[1], -(place.storey as f32) * storey];
+            let to_world = matrix(m, shift);
+            let tile_of = |[x, y]: [f32; 2]| -> [i64; 2] {
+                let at = [m[0][0] * x + m[0][1] * y + shift[0], m[1][0] * x + m[1][1] * y + shift[1]];
+                [(at[0] / TILE).floor() as i64, (at[1] / TILE).floor() as i64]
+            };
+            let mut scratch = Hideout::empty();
+            let mut placements: Vec<Placement> = scratch.place(&room.arm, candidates);
+            // A tile whose every place another room already holds is that room's to draw.
+            placements.retain(|p| {
+                let [w, h] = p.lie.size(candidates[p.tile].header.size);
+                let spots: Vec<[i64; 2]> = (0..h).flat_map(|j| (0..w).map(move |i| (i, j))).map(|(i, j)| tile_of([(p.at[0] as f32 + i as f32 + 0.5) * TILE, (p.at[1] as f32 + j as f32 + 0.5) * TILE])).collect();
+                if spots.iter().all(|s| owner.get(s).is_some_and(|&o| o != n)) {
+                    return false;
+                }
+                spots.into_iter().for_each(|s| {
+                    owner.entry(s).or_insert(n);
+                });
+                true
+            });
+            let cells = scratch.read_cells(candidates, &placements, files, &mut meshes, terrain.ground.as_deref());
+            let parts = lay(candidates, &placements, &cells, &meshes, &mut bent, storey);
+            for (_, name, mesh, tm, to) in &parts {
+                let turn = [[m[0][0] * tm[0][0] + m[0][1] * tm[1][0], m[0][0] * tm[0][1] + m[0][1] * tm[1][1]], [m[1][0] * tm[0][0] + m[1][1] * tm[1][0], m[1][0] * tm[0][1] + m[1][1] * tm[1][1]]];
+                let at = [m[0][0] * to[0] + m[0][1] * to[1] + shift[0], m[1][0] * to[0] + m[1][1] * to[1] + shift[1], to[2] + shift[2]];
+                copies.entry(name.clone()).or_insert_with(|| (mesh.clone(), Vec::new())).1.push(matrix(turn, at));
+            }
+            // The room's own ground, joined, only to stand its doodads and decals on.
+            let ground: Vec<_> = parts.iter().map(|(_, _, mesh, tm, to)| (&**mesh, *tm, *to)).collect();
+            if !ground.is_empty() {
+                scratch.ground = Some(crate::ui::mesh_preview::assemble(&ground));
+            }
+            let keep = |spot: [f32; 2]| owner.get(&tile_of(spot)).is_none_or(|&o| o == n);
+            scratch.stand_doodads(&room.arm, files, &mut doodads, &to_world, &keep);
+            scratch.lay_decals(&room.arm, files, &mut decals, &to_world, &keep);
+            for (path, uses) in scratch.tiles {
+                *tiles.entry(path).or_default() += uses;
+            }
+            for note in scratch.left_out {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+        }
+        let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        let mut sets: Vec<DoodadSet> = Vec::new();
+        for (name, (mesh, placed)) in copies {
+            for at in &placed {
+                for corner in [mesh.min, mesh.max] {
+                    let p = [0, 1, 2].map(|k| corner[0] * at[0][k] + corner[1] * at[1][k] + corner[2] * at[2][k] + at[3][k]);
+                    for k in 0..3 {
+                        low[k] = low[k].min(p[k]);
+                        high[k] = high[k].max(p[k]);
+                    }
+                }
+            }
+            // A bent cell keeps its own name after the path, to tell it from the cell lying level.
+            let path = name.split('|').next().unwrap_or(&name).to_string();
+            sets.push(DoodadSet { path, mesh, placed });
+        }
+        sets.sort_by(|a, b| a.path.cmp(&b.path));
+        if !sets.is_empty() {
+            self.ground = Some(crate::ui::mesh_preview::span(low, high));
+        } else {
+            notes.push("The rooms laid hold no ground of their own.".to_string());
+        }
+        self.ground_sets = sets;
+        let mut tiles: Vec<(String, usize)> = tiles.into_iter().collect();
+        tiles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.tiles = tiles;
+        let mut used: Vec<(String, usize)> = used.into_iter().map(|(r, n)| (rooms[r].path.clone(), n)).collect();
+        used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.rooms = used;
+        self.left_out.extend(notes);
+        self.left_out.extend(doodads.notes("the rooms'"));
+        self.left_out.extend(decals.notes());
+        self.doodads = doodads.sets;
+        self.decals = decals.laid;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(nodes: &[(f32, f32, &str, &str)], edges: &[(usize, usize, &str)], size: [u32; 2]) -> DgrGraph {
+        let at = |c: f32| 12.0 + c * crate::parsers::level::CELL_PITCH;
+        DgrGraph {
+            width: size[0],
+            height: size[1],
+            nodes: nodes.iter().map(|&(x, y, name, rotation)| crate::parsers::level::DgrNode { x: at(x), y: at(y), tile_refs: Vec::new(), name: name.into(), rotation: rotation.into(), raw: String::new() }).collect(),
+            edges: edges.iter().map(|&(from, to, path)| crate::parsers::level::DgrEdge { from, to, path: path.into(), raw: format!("{from} {to} 0 100") }).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_line_walks_from_cell_to_cell_near_the_straight_way() {
+        assert_eq!(walk([0, 0], [3, 0]), vec![([0, 0], E), ([1, 0], E), ([2, 0], E)]);
+        assert_eq!(walk([2, 2], [2, 0]), vec![([2, 2], S), ([2, 1], S)]);
+        let slant = walk([0, 0], [2, 2]);
+        assert_eq!(slant.len(), 4);
+        // It turns at every step rather than running along one axis first.
+        assert_eq!(slant.iter().map(|s| s.1).collect::<Vec<_>>(), vec![E, N, E, N]);
+        assert!(walk([1, 1], [1, 1]).is_empty());
+    }
+
+    #[test]
+    fn a_lie_is_named_as_the_graph_names_it_and_turns_corners_with_sides() {
+        assert_eq!(Lie::named("I"), Some(Lie { mirrored: false, turns: 0 }));
+        assert_eq!(Lie::named("R270"), Some(Lie { mirrored: false, turns: 3 }));
+        assert_eq!(Lie::named("FR90"), Some(Lie { mirrored: true, turns: 3 }));
+        assert_eq!(Lie::named("FR180"), Some(Lie { mirrored: true, turns: 2 }));
+        assert_eq!(Lie::named("(any)"), None);
+        // A quarter turn takes the south side to the west, and the south-east corner to the south-west.
+        let turn = Lie { mirrored: false, turns: 1 };
+        assert_eq!(turn.edges(["s", "e", "n", "w"]), ["e", "n", "w", "s"]);
+        assert_eq!(turn.corners(["sw", "se", "ne", "nw"]), ["se", "ne", "nw", "sw"]);
+        let mirror = Lie { mirrored: true, turns: 0 };
+        assert_eq!(mirror.edges(["s", "e", "n", "w"]), ["s", "w", "n", "e"]);
+        assert_eq!(mirror.corners(["sw", "se", "ne", "nw"]), ["se", "sw", "nw", "ne"]);
+    }
+
+    #[test]
+    fn a_raising_line_lifts_the_corners_on_its_right() {
+        // A ledge running north up the middle of a 2 by 3 grid: the east half stands a storey up.
+        let g = graph(&[(0.0, 0.0, "", "(any)"), (0.0, 2.0, "", "(any)")], &[(0, 1, "Metadata/Terrain/Woods/Ledge/woods_ledge.et")], [2, 3]);
+        let raising = HashSet::from(["woods_ledge.et".to_string()]);
+        let grid = Grid::draw(&g, &raising);
+        assert_eq!(grid.side([0, 0], N), "woods_ledge.et");
+        assert_eq!(grid.side([0, 1], S), "woods_ledge.et");
+        assert_eq!(grid.side([0, 1], E), "");
+        for j in 0..=3 {
+            assert_eq!((grid.height([0, j]), grid.height([1, j]), grid.height([2, j])), (0, 1, 1), "row {j}");
+        }
+        // The same line not raising leaves the ground level.
+        let flat = Grid::draw(&g, &HashSet::new());
+        assert!(flat.heights.values().all(|&h| h == 0));
+    }
+
+    fn room(name: &str, tag: &str, edges: [&str; 4], corners: [i32; 4]) -> Room {
+        Room { path: name.into(), arm: ArmFile::default(), tag: tag.into(), tiles: [7, 7], cells: [1, 1], edges: edges.map(String::from), corners, weight: 1, lies: Lie::ALL.to_vec() }
+    }
+
+    #[test]
+    fn each_cell_takes_the_room_its_lines_and_heights_fit() {
+        let g = graph(&[(0.0, 0.0, "", "(any)"), (0.0, 2.0, "", "(any)")], &[(0, 1, "Metadata/x/woods_ledge.et")], [2, 3]);
+        let rooms = vec![room("fill", "", ["", "", "", ""], [0; 4]), room("ledge", "", ["", "woods_ledge.et", "", "woods_ledge.et"], [0, 0, 1, 1])];
+        let grid = Grid::draw(&g, &raising(&rooms));
+        let laid = lay_rooms(&g, &rooms, &grid, &mut Vec::new());
+        assert_eq!(laid.len(), 6);
+        let at = |cell: [i32; 2]| laid.iter().find(|l| l.at == cell).unwrap();
+        // The line's cells take the ledge, turned so its high side is east; the fill east of it stands a storey up.
+        for y in 0..3 {
+            let l = at([0, y]);
+            assert_eq!(rooms[l.room].path, "ledge", "cell 0,{y}");
+            let corners = l.lie.corners(rooms[l.room].corners);
+            assert_eq!((corners[1], corners[0]), (1, 0), "high side east at 0,{y}");
+            assert_eq!(rooms[at([1, y]).room].path, "fill");
+            assert_eq!(at([1, y]).storey, 1);
+        }
+    }
+
+    /// Prints how a real level's graph is laid out: the master's settings, each cell's room, lie and storey, and for each
+    /// named node whether the lie the fit picks is the one the graph names.
+    #[test]
+    #[ignore = "needs the game files"]
+    fn a_real_level_lays_out() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_ref(), steam.as_ref());
+        let files = Files { one: &one, many: &many, schema: None };
+        let path = std::env::var("LEVEL").unwrap_or_else(|_| "metadata/terrain/gallows/act1/1_11/graphs/huntinggroundse_n.dgr".to_string());
+        let graph = crate::parsers::level::parse_dgr(&text_of(&path, &files).unwrap()).unwrap();
+        let kit = Kit::read(&crate::ui::links::normalize(&graph.master), &files).unwrap();
+        for e in &kit.tsi.entries {
+            println!("tsi {} = {}", e.key, e.value);
+        }
+        let unit = kit.number("RoomUnitSize").unwrap_or(7.0) as u32;
+        let overlap = kit.number("RoomOverlap").unwrap_or(1.0) as u32;
+        let mut notes = Vec::new();
+        let rooms = read_rooms(&kit, &files, unit - overlap, overlap, &mut notes);
+        let raising = raising(&rooms);
+        println!("raising lines {raising:?}");
+        let grid = Grid::draw(&graph, &raising);
+        let laid = lay_rooms(&graph, &rooms, &grid, &mut notes);
+        println!("notes {notes:?}");
+        for node in graph.nodes.iter().filter(|n| !n.name.is_empty()) {
+            let cell = cell_of(node.x, node.y);
+            let covers = |l: &Laid| {
+                let [u, v] = l.lie.size(rooms[l.room].cells).map(|c| c as i32);
+                (0..u).any(|i| (0..v).any(|j| [l.at[0] + i, l.at[1] + j] == cell))
+            };
+            match laid.iter().find(|l| covers(l) && rooms[l.room].tag.eq_ignore_ascii_case(&node.name)) {
+                Some(l) => println!("node {:?} {} at {cell:?}: {} {:?} at {:?}, named {:?}{}", node.name, node.rotation, file_name(&rooms[l.room].path), l.lie, l.at, Lie::named(&node.rotation), if Lie::named(&node.rotation) == Some(l.lie) { "" } else { "  <- differs" }),
+                None => println!("node {:?} at {cell:?}: none", node.name),
+            }
+        }
+        for y in (0..grid.size[1]).rev() {
+            let row: Vec<String> = (0..grid.size[0])
+                .map(|x| match laid.iter().find(|l| l.at == [x, y]) {
+                    Some(l) => {
+                        let name = file_name(&rooms[l.room].path).trim_end_matches(".arm").to_string();
+                        format!("{:<18}{}{}{}", name.chars().take(18).collect::<String>(), if l.lie.mirrored { "F" } else { " " }, l.lie.turns, l.storey)
+                    }
+                    None => format!("{:<21}", if grid.void.contains(&[x, y]) { "(void)" } else { "" }),
+                })
+                .collect();
+            println!("row {y:>2} {}", row.join("|"));
+        }
+    }
+}

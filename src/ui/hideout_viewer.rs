@@ -8,6 +8,8 @@ use egui::{Color32, RichText};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+mod world;
+
 /// World units across one tile, and across one `.tgm` cell.
 pub const TILE: f32 = crate::parsers::arm::WORLD_UNITS_PER_TILE;
 
@@ -23,7 +25,47 @@ pub struct Files<'a> {
 }
 
 /// Each placed tile's `.tgm` cells and where they sit in it, by tile.
-type Cells = HashMap<usize, Vec<(String, [f32; 2])>>;
+type Cells = HashMap<usize, Vec<CellRef>>;
+
+/// One `.tgm` of a tile: the file, where its south-west corner sits in the tile, which cell of the tile it is (row by row
+/// from the south-west, east first), and the materials its `.tgt` gives each cell's shapes.
+#[derive(Clone)]
+struct CellRef {
+    /// The mesh as drawn: the `.tgm` path, then the `.tgt` whose materials paint it.
+    key: String,
+    tgm: String,
+    at: [f32; 2],
+    cell: usize,
+    paint: std::sync::Arc<Paint>,
+}
+
+/// For each cell of a tile, its shapes' materials in order: a material, then how many shapes in a row take it.
+type Paint = Vec<Vec<(String, u32)>>;
+
+/// The material of a cell's `shape`th shape.
+fn painted(paint: &Paint, cell: usize, shape: usize) -> Option<String> {
+    let mut left = shape as u32;
+    for (material, count) in paint.get(cell)? {
+        if left < *count {
+            return Some(material.clone());
+        }
+        left -= count;
+    }
+    None
+}
+
+/// What the ground of a tile set stands at and is drawn in.
+#[derive(Clone, Default)]
+pub(crate) struct Terrain {
+    /// World units from one storey to the next.
+    pub storey: f32,
+    /// The material of the tiles' ground: the first of the tile set's default ground in its `MaterialsList`.
+    pub ground: Option<String>,
+}
+
+/// Tile cell meshes by path, read once however many rooms lay them, and whether the mesh holds the whole tile;
+/// `None` where a path cannot be drawn.
+type Meshes = HashMap<String, Option<(std::sync::Arc<MeshData>, bool)>>;
 
 pub struct Hideout {
     pub name: String,
@@ -40,6 +82,10 @@ pub struct Hideout {
     pub decals: Vec<Decal>,
     /// The room's light, from its `.env`.
     pub lighting: Option<std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>>,
+    /// For a level, each room placed with how many cells it fills; empty for a hideout.
+    pub rooms: Vec<(String, usize)>,
+    /// For a level, too large to join into one mesh: each tile cell's mesh once, with every place it lies. `ground` then only spans it.
+    pub ground_sets: Vec<DoodadSet>,
     /// What could not be drawn, a sentence each.
     pub left_out: Vec<String>,
 }
@@ -47,8 +93,32 @@ pub struct Hideout {
 /// One doodad model, fixed in its bind pose, and the matrix (rows acting on a point) of each copy the room places.
 pub struct DoodadSet {
     pub path: String,
-    pub mesh: MeshData,
+    pub mesh: std::sync::Arc<MeshData>,
     pub placed: Vec<crate::parsers::model::pose::Mat4>,
+}
+
+/// Doodads stood so far, each model once, with the models that could not be read and how many stood on no ground.
+#[derive(Default)]
+pub(crate) struct Doodads {
+    pub sets: Vec<DoodadSet>,
+    pub unread: Vec<String>,
+    pub aloft: usize,
+}
+
+impl Doodads {
+    /// What could not be stood as it should, of `whose` doodads.
+    pub fn notes(&self, whose: &str) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.unread.is_empty() {
+            let verb = if self.unread.len() == 1 { "names" } else { "name" };
+            notes.push(format!("{} of {whose} doodads {verb} no model this view reads.", counted(self.unread.len(), "kind")));
+        }
+        if self.aloft > 0 {
+            let verb = if self.aloft == 1 { "stands" } else { "stand" };
+            notes.push(format!("{} {verb} where no ground was laid, at height 0.", counted(self.aloft, "doodad")));
+        }
+        notes
+    }
 }
 
 /// A tile the tile set offers, with its weight for a random pick.
@@ -63,6 +133,8 @@ struct Placement {
     tile: usize,
     at: [i64; 2],
     lie: Lie,
+    /// The storeys the slot's corners stand at: south-west, south-east, north-east, north-west.
+    corners: [i32; 4],
 }
 
 /// One of the eight ways a tile can lie in a slot: mirrored east to west or not, then turned clockwise a quarter at a time.
@@ -127,10 +199,10 @@ impl Hideout {
         let mut hideout = Hideout { name, ..Self::empty() };
         hideout.light(hash, folder, files);
         match Self::room_and_tiles(folder, files) {
-            Ok((room, arm, candidates)) => {
+            Ok((room, arm, candidates, terrain)) => {
                 hideout.room = Some(room);
                 let placements = hideout.place(&arm, &candidates);
-                hideout.build(&candidates, &placements, files);
+                hideout.build(&candidates, &placements, files, &terrain);
                 hideout.place_doodads(&arm, files);
                 hideout.place_decals(&arm, files);
             }
@@ -141,7 +213,7 @@ impl Hideout {
 
     /// Nothing placed yet, for a note to go in.
     pub fn empty() -> Self {
-        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), decals: Vec::new(), lighting: None, left_out: Vec::new() }
+        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), decals: Vec::new(), lighting: None, rooms: Vec::new(), ground_sets: Vec::new(), left_out: Vec::new() }
     }
 
     /// The tile at `path` alone.
@@ -150,22 +222,43 @@ impl Hideout {
         match crate::parsers::tdt::read_tile(path, files.one) {
             Ok(header) => {
                 hideout.graphics = header.tgts.clone();
-                hideout.build(&[Candidate { path: path.to_string(), header, weight: 1 }], &[Placement { tile: 0, at: [0, 0], lie: Lie::default() }], files);
+                hideout.build(&[Candidate { path: path.to_string(), header, weight: 1 }], &[Placement { tile: 0, at: [0, 0], lie: Lie::default(), corners: [0; 4] }], files, &Terrain::default());
             }
             Err(why) => hideout.left_out.push(format!("The tile cannot be read: {why}.")),
         }
         hideout
     }
 
-    fn room_and_tiles(folder: &str, files: &Files) -> Result<(String, ArmFile, Vec<Candidate>), String> {
-        let text = |p: &str| (files.one)(p).map(|b| crate::parsers::utils::decode_text_lossy(&b));
-        let master = format!("{folder}master.tsi");
-        let tsi = crate::parsers::text_formats::tsi::parse(&text(&master).ok_or("There is no master.tsi beside this file, so its room is unknown.")?).map_err(|e| format!("The master.tsi cannot be read: {e}."))?;
+    fn room_and_tiles(folder: &str, files: &Files) -> Result<(String, ArmFile, Vec<Candidate>, Terrain), String> {
+        let kit = Kit::read(&format!("{folder}master.tsi"), files)?;
+        let room = kit.rooms.rooms.first().map(|r| r.arm_file.clone()).ok_or("The room set names no room.")?;
+        let arm = crate::parsers::arm::parse(&text_of(&room, files).unwrap_or_default()).map_err(|e| format!("The room cannot be read: {e}."))?;
+        let terrain = kit.terrain(files);
+        Ok((room, arm, kit.candidates, terrain))
+    }
+}
+
+/// What a `master.tsi` builds with: its settings, its room set and the tiles its tile set offers.
+pub(crate) struct Kit {
+    pub tsi: crate::parsers::text_formats::tsi::TsiFile,
+    pub folder: String,
+    pub rooms: crate::parsers::text_formats::rs::RsFile,
+    candidates: Vec<Candidate>,
+}
+
+pub(crate) fn text_of(path: &str, files: &Files) -> Option<String> {
+    (files.one)(path).map(|b| crate::parsers::utils::decode_text_lossy(&b))
+}
+
+impl Kit {
+    pub fn read(master: &str, files: &Files) -> Result<Kit, String> {
+        let text = |p: &str| text_of(p, files);
+        let folder = master[..master.rfind('/').map_or(0, |i| i + 1)].to_string();
+        let folder = folder.as_str();
+        let tsi = crate::parsers::text_formats::tsi::parse(&text(master).ok_or("There is no master.tsi beside this file, so its room is unknown.")?).map_err(|e| format!("The master.tsi cannot be read: {e}."))?;
         let setting = |key: &str| tsi.entries.iter().find(|e| e.key.eq_ignore_ascii_case(key)).map(|e| beside(folder, &e.value));
         let room_set = setting("RoomSet").ok_or("The master.tsi names no room set.")?;
         let rooms = crate::parsers::text_formats::rs::parse(&text(&room_set).unwrap_or_default()).map_err(|e| format!("The room set cannot be read: {e}."))?;
-        let room = rooms.rooms.first().map(|r| r.arm_file.clone()).ok_or("The room set names no room.")?;
-        let arm = crate::parsers::arm::parse(&text(&room).unwrap_or_default()).map_err(|e| format!("The room cannot be read: {e}."))?;
         let tile_set = setting("TileSet").ok_or("The master.tsi names no tile set.")?;
         let mut entries = Vec::new();
         let (mut queue, mut seen) = (vec![tile_set], Vec::new());
@@ -189,8 +282,29 @@ impl Hideout {
                 Some(Candidate { path: e.tdt_file, header, weight: e.weight.unwrap_or(1).max(1) })
             })
             .collect();
-        Ok((room, arm, candidates))
+        Ok(Kit { tsi, folder: folder.to_string(), rooms, candidates })
     }
+
+    /// How high the tile set's storeys stand and what its ground is drawn in.
+    pub fn terrain(&self, files: &Files) -> Terrain {
+        let storey = self.number("StoreyHeight").unwrap_or(0.0) * STOREY_UNIT;
+        let list = self.tsi.entries.iter().find(|e| e.key.eq_ignore_ascii_case("MaterialsList")).map(|e| beside(&self.folder, &e.value));
+        let mtd = list.and_then(|l| text_of(&l, files)).and_then(|t| crate::parsers::text_formats::mtd::parse(&t).ok());
+        // The default ground is the group without a name, else the first.
+        let ground = mtd.and_then(|m| {
+            let group = m.groups.iter().find(|g| g.name.is_none()).or(m.groups.first())?;
+            Some(crate::ui::links::normalize(&group.entries.first()?.mat_file))
+        });
+        Terrain { storey, ground }
+    }
+
+    /// A setting of the `master.tsi` as a number.
+    pub fn number(&self, key: &str) -> Option<f32> {
+        self.tsi.entries.iter().find(|e| e.key.eq_ignore_ascii_case(key)).and_then(|e| e.value.split_whitespace().next()?.parse().ok())
+    }
+}
+
+impl Hideout {
 
     /// The tile for each of the room's slots and how it lies: one of its tag whose edges match the slot's once turned or mirrored, by weight where several do.
     fn place(&mut self, arm: &ArmFile, candidates: &[Candidate]) -> Vec<Placement> {
@@ -226,7 +340,7 @@ impl Hideout {
                     lies.retain(|lie| !lie.mirrored);
                 }
                 let lie = lies[(col * 31 + row * 17) % lies.len()];
-                placements.push(Placement { tile, at: corner(col, row, k), lie });
+                placements.push(Placement { tile, at: corner(col, row, k), lie, corners: k.corners.each_ref().map(|c| c.height) });
             }
         }
         if missing > 0 {
@@ -236,9 +350,11 @@ impl Hideout {
     }
 
     /// Reads every placed tile's cells, once each, and joins them into one mesh.
-    fn build(&mut self, candidates: &[Candidate], placements: &[Placement], files: &Files) {
-        let (cells, meshes) = self.read_cells(candidates, placements, files);
-        let parts: Vec<_> = lay(candidates, placements, &cells, &meshes).into_iter().map(|(_, mesh, m, o)| (mesh, m, o)).collect();
+    fn build(&mut self, candidates: &[Candidate], placements: &[Placement], files: &Files, terrain: &Terrain) {
+        let mut meshes = Meshes::new();
+        let cells = self.read_cells(candidates, placements, files, &mut meshes, terrain.ground.as_deref());
+        let laid = lay(candidates, placements, &cells, &meshes, &mut Bent::new(), terrain.storey);
+        let parts: Vec<_> = laid.iter().map(|(_, _, mesh, m, o)| (&**mesh, *m, *o)).collect();
         if parts.iter().any(|(mesh, _, _)| mesh.triangle_count() > 0) {
             self.ground = Some(crate::ui::mesh_preview::assemble(&parts));
         } else if !self.tiles.is_empty() {
@@ -248,51 +364,51 @@ impl Hideout {
 
     /// Loads each doodad the room names once and stands every copy on the ground where the room puts it.
     fn place_doodads(&mut self, arm: &ArmFile, files: &Files) {
+        let mut doodads = Doodads::default();
+        self.stand_doodads(arm, files, &mut doodads, &crate::parsers::model::pose::IDENTITY, &|_| true);
+        self.left_out.extend(doodads.notes("the room's"));
+        self.doodads = doodads.sets;
+    }
+
+    /// Stands the room's doodads on its ground, into `into`, each carried by `to_world` from the room into the world; those
+    /// at a spot `keep` refuses are left to the room that holds the spot.
+    pub(crate) fn stand_doodads(&self, arm: &ArmFile, files: &Files, into: &mut Doodads, to_world: &crate::parsers::model::pose::Mat4, keep: &dyn Fn([f32; 2]) -> bool) {
         if arm.doodads.is_empty() {
             return;
         }
         let heights = self.ground.as_ref().map(Heights::new);
-        let mut sets: Vec<DoodadSet> = Vec::new();
-        let mut unread: Vec<String> = Vec::new();
-        let mut aloft = 0;
         for doodad in &arm.doodads {
-            let path = links::normalize(&doodad.ao_file);
-            if unread.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            let [x, y] = doodad_spot(doodad);
+            if !keep([x, y]) {
                 continue;
             }
-            let at = match sets.iter().position(|s| s.path.eq_ignore_ascii_case(&path)) {
+            let path = links::normalize(&doodad.ao_file);
+            if into.unread.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                continue;
+            }
+            let at = match into.sets.iter().position(|s| s.path.eq_ignore_ascii_case(&path)) {
                 Some(at) => at,
                 None => match doodad_mesh(&path, files) {
                     Some(mesh) => {
-                        sets.push(DoodadSet { path: path.clone(), mesh, placed: Vec::new() });
-                        sets.len() - 1
+                        into.sets.push(DoodadSet { path: path.clone(), mesh: std::sync::Arc::new(mesh), placed: Vec::new() });
+                        into.sets.len() - 1
                     }
                     None => {
-                        unread.push(path);
+                        into.unread.push(path);
                         continue;
                     }
                 },
             };
-            let [x, y] = doodad_spot(doodad);
             let z = heights.as_ref().and_then(|h| h.top(x, y)).unwrap_or_else(|| {
-                aloft += 1;
+                into.aloft += 1;
                 0.0
             });
-            sets[at].placed.push(doodad_matrix(doodad, [x, y, z]));
+            into.sets[at].placed.push(crate::parsers::model::pose::mul(&doodad_matrix(doodad, [x, y, z]), to_world));
         }
-        if !unread.is_empty() {
-            let verb = if unread.len() == 1 { "names" } else { "name" };
-            self.left_out.push(format!("{} of the room's doodads {verb} no model this view reads.", counted(unread.len(), "kind")));
-        }
-        if aloft > 0 {
-            let verb = if aloft == 1 { "stands" } else { "stand" };
-            self.left_out.push(format!("{} {verb} where no ground was laid, at height 0.", counted(aloft, "doodad")));
-        }
-        self.doodads = sets;
     }
 
     /// The cells of each tile placed, and their meshes by path; notes the tiles that cannot be drawn.
-    fn read_cells(&mut self, candidates: &[Candidate], placements: &[Placement], files: &Files) -> (Cells, HashMap<String, MeshData>) {
+    fn read_cells(&mut self, candidates: &[Candidate], placements: &[Placement], files: &Files, meshes: &mut Meshes, ground: Option<&str>) -> Cells {
         let mut uses = vec![0usize; candidates.len()];
         placements.iter().for_each(|p| uses[p.tile] += 1);
         let mut cells = HashMap::new();
@@ -307,7 +423,10 @@ impl Hideout {
             }
         }
         self.tiles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let mut paths: Vec<String> = cells.values().flatten().map(|(p, _)| p.clone()).collect();
+        let mut wanted: Vec<&CellRef> = cells.values().flatten().filter(|c| !meshes.contains_key(&c.key)).collect();
+        wanted.sort_by(|a, b| a.key.cmp(&b.key));
+        wanted.dedup_by(|a, b| a.key == b.key);
+        let mut paths: Vec<String> = wanted.iter().map(|c| c.tgm.clone()).collect();
         paths.sort();
         paths.dedup();
         let mut bytes = (files.many)(&paths);
@@ -321,21 +440,27 @@ impl Hideout {
             }
             bytes[i] = b;
         }
-        for (path, at) in cells.values_mut().flatten() {
-            if whole.contains(path.as_str()) {
-                *at = [0.0, 0.0];
-            }
-        }
-        let meshes: HashMap<String, MeshData> = paths
+        let models: HashMap<&str, crate::parsers::model::ModelFile> = paths.iter().zip(bytes).collect::<Vec<_>>().into_par_iter().filter_map(|(path, bytes)| Some((path.as_str(), crate::parsers::model::parse_model(path, &bytes?).ok()?))).collect();
+        let read: Vec<(String, Option<std::sync::Arc<MeshData>>, bool)> = wanted
             .into_par_iter()
-            .zip(bytes)
-            .filter_map(|(path, bytes)| {
-                let model = crate::parsers::model::parse_model(&path, &bytes?).ok()?;
-                let mesh = crate::ui::mesh_preview::extract(&model)?;
-                Some((path, mesh))
+            .map(|c| {
+                let whole = whole.contains(c.tgm.as_str());
+                let mesh = models.get(c.tgm.as_str()).and_then(|model| match model {
+                    crate::parsers::model::ModelFile::Tgm(tile) => crate::ui::mesh_preview::extract_tile(tile, c.cell, &|cell, shape| painted(&c.paint, cell, shape), ground),
+                    other => crate::ui::mesh_preview::extract(other),
+                });
+                (c.key.clone(), mesh.map(std::sync::Arc::new), whole)
             })
             .collect();
-        (cells, meshes)
+        for (key, mesh, whole) in read {
+            meshes.insert(key, mesh.map(|mesh| (mesh, whole)));
+        }
+        for c in cells.values_mut().flatten() {
+            if let Some(Some((_, true))) = meshes.get(&c.key) {
+                c.at = [0.0, 0.0];
+            }
+        }
+        cells
     }
 }
 
@@ -393,38 +518,65 @@ impl Hideout {
 
     /// Lays each of the room's decals on the ground, a piece of its atlas picked by its tag.
     fn place_decals(&mut self, arm: &ArmFile, files: &Files) {
+        let mut decals = Decals::default();
+        self.lay_decals(arm, files, &mut decals, &crate::parsers::model::pose::IDENTITY, &|_| true);
+        self.left_out.extend(decals.notes());
+        self.decals = decals.laid;
+    }
+
+    /// Lays the room's decals on its ground, into `into`, carried by `to_world` into the world; those at a spot `keep`
+    /// refuses are left to the room that holds it.
+    pub(crate) fn lay_decals(&self, arm: &ArmFile, files: &Files, into: &mut Decals, to_world: &crate::parsers::model::pose::Mat4, keep: &dyn Fn([f32; 2]) -> bool) {
         if arm.decals.is_empty() {
             return;
         }
         let heights = self.ground.as_ref().map(Heights::new);
-        let mut atlases: HashMap<String, Option<(Atlas, bool, bool)>> = HashMap::new();
-        let (mut unread, mut untagged) = (0, 0);
         for (i, decal) in arm.decals.iter().enumerate() {
+            if !keep([decal.x, decal.y]) {
+                continue;
+            }
             let path = links::normalize(&decal.atlas_file);
-            let atlas = atlases.entry(path.to_ascii_lowercase()).or_insert_with(|| {
+            let atlas = into.atlases.entry(path.to_ascii_lowercase()).or_insert_with(|| {
                 let atlas = parse_atlas(&crate::parsers::utils::decode_text_lossy(&(files.one)(&path)?))?;
                 let (multiply, lit) = decal_blend(&atlas.material, files);
                 Some((atlas, multiply, lit))
             });
             let Some((atlas, multiply, lit)) = atlas.as_ref() else {
-                unread += 1;
+                into.unread += 1;
                 continue;
             };
             let pieces: Vec<&[f32; 3]> = atlas.pieces.iter().filter(|(name, _)| name.eq_ignore_ascii_case(&decal.tag)).map(|(_, p)| p).collect();
             let Some(&&[px, py, side]) = pieces.get(i.wrapping_mul(2654435761) % pieces.len().max(1)) else {
-                untagged += 1;
+                into.untagged += 1;
                 continue;
             };
             let uv = [px / atlas.size[0], py / atlas.size[1], (px + side) / atlas.size[0], (py + side) / atlas.size[1]];
             let z = heights.as_ref().and_then(|h| h.top(decal.x, decal.y)).unwrap_or(0.0);
-            self.decals.push(Decal { material: atlas.material.clone(), to_world: decal_matrix(decal, z), uv, multiply: *multiply, lit: *lit });
+            let to_world = crate::parsers::model::pose::mul(&decal_matrix(decal, z), to_world);
+            into.laid.push(Decal { material: atlas.material.clone(), to_world, uv, multiply: *multiply, lit: *lit });
         }
-        if unread > 0 {
-            self.left_out.push(format!("{} name an atlas this view cannot read.", counted(unread, "decal")));
+    }
+}
+
+/// Decals laid so far, with each atlas read once and what could not be laid.
+#[derive(Default)]
+pub(crate) struct Decals {
+    pub laid: Vec<Decal>,
+    atlases: HashMap<String, Option<(Atlas, bool, bool)>>,
+    unread: usize,
+    untagged: usize,
+}
+
+impl Decals {
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.unread > 0 {
+            notes.push(format!("{} name an atlas this view cannot read.", counted(self.unread, "decal")));
         }
-        if untagged > 0 {
-            self.left_out.push(format!("{} name a piece their atlas does not have.", counted(untagged, "decal")));
+        if self.untagged > 0 {
+            notes.push(format!("{} name a piece their atlas does not have.", counted(self.untagged, "decal")));
         }
+        notes
     }
 }
 
@@ -523,17 +675,49 @@ impl<'a> Heights<'a> {
     }
 }
 
-/// Each cell of each placement with the turn and offset that put it in the room, by placement.
-fn lay<'a>(candidates: &[Candidate], placements: &[Placement], cells: &Cells, meshes: &'a HashMap<String, MeshData>) -> Vec<(usize, &'a MeshData, Turn, [f32; 3])> {
+/// World units per unit of a `master.tsi`'s `StoreyHeight`: a guess, the grid's subtile (a tile is 23 of them).
+const STOREY_UNIT: f32 = TILE / crate::parsers::arm::SUBTILES_PER_TILE;
+
+/// One cell laid: its placement, the name its copies are drawn under, its mesh, and the turn and shift into the room.
+type Part = (usize, String, std::sync::Arc<MeshData>, Turn, [f32; 3]);
+
+/// Tile cells lifted onto the slope their slot's corners stand at, by the cell and the slope.
+type Bent = HashMap<String, std::sync::Arc<MeshData>>;
+
+/// Each cell of each placement with the turn and offset that put it in the room, by placement, and the name its copies
+/// are drawn under. The ground stands at its slot's storeys, `storey` world units each, up being -z: a slot whose corners
+/// stand alike is lifted whole, and the cells of one between storeys are bent onto the slope between its corners.
+fn lay(candidates: &[Candidate], placements: &[Placement], cells: &Cells, meshes: &Meshes, bent: &mut Bent, storey: f32) -> Vec<Part> {
     let mut parts = Vec::new();
     for (n, placement) in placements.iter().enumerate() {
-        let [w, h] = candidates[placement.tile].header.size;
+        let size = candidates[placement.tile].header.size;
+        let [w, h] = size;
         let (m, o) = placement.lie.transform(w as f32 * TILE, h as f32 * TILE);
-        for (path, [x, y]) in cells.get(&placement.tile).into_iter().flatten() {
-            if let Some(mesh) = meshes.get(path) {
-                let at = [m[0][0] * x + m[0][1] * y + o[0], m[1][0] * x + m[1][1] * y + o[1]];
-                parts.push((n, mesh, m, [placement.at[0] as f32 * TILE + at[0], placement.at[1] as f32 * TILE + at[1], 0.0]));
-            }
+        let [fw, fh] = placement.lie.size(size).map(|v| v as f32 * TILE);
+        let c = placement.corners;
+        let low = *c.iter().min().unwrap_or(&0);
+        let level = storey == 0.0 || c.iter().all(|&v| v == low);
+        for CellRef { key: path, at: [x, y], .. } in cells.get(&placement.tile).into_iter().flatten() {
+            let Some(Some((mesh, _))) = meshes.get(path) else { continue };
+            let at = [m[0][0] * x + m[0][1] * y + o[0], m[1][0] * x + m[1][1] * y + o[1]];
+            let (name, mesh) = if level {
+                (path.clone(), mesh.clone())
+            } else {
+                let name = format!("{path}|{m:?}|{at:?}|{fw}x{fh}|{:?}", c.map(|v| v - low));
+                let mesh = bent
+                    .entry(name.clone())
+                    .or_insert_with(|| {
+                        std::sync::Arc::new(crate::ui::mesh_preview::lifted(mesh, |p| {
+                            let u = ((m[0][0] * p[0] + m[0][1] * p[1] + at[0]) / fw).clamp(0.0, 1.0);
+                            let v = ((m[1][0] * p[0] + m[1][1] * p[1] + at[1]) / fh).clamp(0.0, 1.0);
+                            let height = c[0] as f32 * (1.0 - u) * (1.0 - v) + c[1] as f32 * u * (1.0 - v) + c[2] as f32 * u * v + c[3] as f32 * (1.0 - u) * v;
+                            -(height - low as f32) * storey
+                        }))
+                    })
+                    .clone();
+                (name, mesh)
+            };
+            parts.push((n, name, mesh, m, [placement.at[0] as f32 * TILE + at[0], placement.at[1] as f32 * TILE + at[1], -(low as f32) * storey]));
         }
     }
     parts
@@ -554,17 +738,30 @@ enum Unbuilt {
 }
 
 /// The `.tgm` cells of a tile drawn from one `.tgt`; the cell in column c and row r (both from 1) sits c - 1 tiles east and r tiles south of its north-west corner.
-fn cells_of(header: &TdtHeader, files: &Files) -> Result<Vec<(String, [f32; 2])>, Unbuilt> {
+fn cells_of(header: &TdtHeader, files: &Files) -> Result<Vec<CellRef>, Unbuilt> {
     use crate::parsers::text_formats::tgt::{parse, Section};
     let [tgt] = header.tgts.as_slice() else {
         return Err(if header.tgts.is_empty() { Unbuilt::Unreadable("it names no graphics".into()) } else { Unbuilt::Pieces(header.tgts.len()) });
     };
     let text = (files.one)(tgt).map(|b| crate::parsers::utils::decode_text_lossy(&b)).ok_or_else(|| Unbuilt::Unreadable(format!("{tgt} is not in the index")))?;
+    let cell = |tgm: String, at: [f32; 2], cell: usize, paint: &std::sync::Arc<Paint>| CellRef { key: format!("{tgm}|{tgt}"), tgm, at, cell, paint: paint.clone() };
     match parse(&text).map_err(|e| Unbuilt::Unreadable(format!("{tgt} cannot be read: {e}")))?.section {
-        Section::V1(v1) => Ok(vec![(v1.tile_mesh, [0.0, 0.0])]),
+        Section::V1(v1) => {
+            let paint = std::sync::Arc::new(vec![v1.normal_materials.iter().map(|m| (links::normalize(&m.mat_file), m.uint.max(1))).collect()]);
+            Ok(vec![cell(v1.tile_mesh, [0.0, 0.0], 0, &paint)])
+        }
         Section::V3(v3) => {
             let [w, h] = v3.size;
-            Ok((1..=h).flat_map(|r| (1..=w).map(move |c| (c, r))).map(|(c, r)| (format!("{}_c{c}r{r}.tgm", v3.tile_mesh_root), [(c - 1) as f32 * TILE, (h - r) as f32 * TILE])).collect())
+            // Each cell's runs index the tile's materials; the rows run from the south-west, as a whole tile's cells do.
+            let paint: Paint = v3
+                .subtile_material_indices
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|runs| runs.iter().filter_map(|r| Some((links::normalize(v3.normal_materials.get(r.uint1 as usize)?), r.uint2))).collect())
+                .collect();
+            let paint = std::sync::Arc::new(paint);
+            Ok((1..=h).flat_map(|r| (1..=w).map(move |c| (c, r))).map(|(c, r)| cell(format!("{}_c{c}r{r}.tgm", v3.tile_mesh_root), [(c - 1) as f32 * TILE, (h - r) as f32 * TILE], ((h - r) * w + c - 1) as usize, &paint)).collect())
         }
     }
 }
@@ -618,7 +815,7 @@ impl HideoutViewer {
         });
         match &hideout.ground {
             Some(ground) => {
-                let placed: Vec<Placed> = hideout.doodads.iter().map(|d| Placed { mesh: &d.mesh, at: &d.placed }).collect();
+                let placed: Vec<Placed> = hideout.ground_sets.iter().chain(&hideout.doodads).map(|d| Placed { mesh: &d.mesh, at: &d.placed }).collect();
                 MeshPreview::show_placed(ui, id, ground, &placed, &crate::ui::mesh_preview::Room { decals: &hideout.decals, lighting: hideout.lighting.as_ref() }, preview, materials, wanted)
             }
             None => {
@@ -644,6 +841,17 @@ impl HideoutViewer {
             });
         }
         ui.add_space(6.0);
+        if !hideout.rooms.is_empty() {
+            let cells: usize = hideout.rooms.iter().map(|(_, n)| n).sum();
+            egui::CollapsingHeader::new(format!("{} in {}", counted(hideout.rooms.len(), "room"), counted(cells, "place"))).id_salt(("level_rooms", id)).default_open(false).show(ui, |ui| {
+                for (path, uses) in &hideout.rooms {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([32.0, 16.0], egui::Label::new(RichText::new(format!("{uses}×")).weak().small()));
+                        links::labelled_link(ui, &file_name(path), path, opened);
+                    });
+                }
+            });
+        }
         if hideout.room.is_some() {
             let placed: usize = hideout.tiles.iter().map(|(_, n)| n).sum();
             egui::CollapsingHeader::new(format!("{} in {}", counted(hideout.tiles.len(), "tile"), counted(placed, "slot"))).id_salt(("hideout_tiles", id)).default_open(hideout.tiles.len() <= 8).show(ui, |ui| {

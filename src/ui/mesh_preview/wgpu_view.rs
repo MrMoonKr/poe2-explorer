@@ -239,7 +239,7 @@ struct DrawUniform {
 /// `Draw::surface` and `Draw::metal` in `material.wgsl`, from how the material's base graph reads its maps.
 fn shading_uniform(shading: &Shading) -> ([f32; 4], [f32; 4]) {
     let surface = [shading.specular, shading.normal_scale, if shading.flip_green { -1.0 } else { 1.0 }, shading.roughness as u8 as f32];
-    (surface, [shading.metal_in_alpha as u8 as f32, 0.0, 0.0, 0.0])
+    (surface, [shading.metal_in_alpha as u8 as f32, shading.ground_repeat, 0.0, 0.0])
 }
 
 fn with(v: [f32; 3], w: f32) -> [f32; 4] {
@@ -1278,9 +1278,12 @@ impl Preview {
             let group = material_group(device, &pipelines.material_layout, &pipelines.material_sampler, views);
             let gpu = GpuMaterial { group, flags: [colour.is_some() as u32, cut_out as u32, kind, glow_kind], glow_colour: material.glow.as_ref().map_or([0.0; 3], |g| g.colour), shading: material.shading };
             self.materials.push((material.clone(), gpu));
-            if self.materials.len() > KEEP_MATERIALS {
-                self.materials.remove(0);
-            }
+        }
+        // Past the cap the oldest materials go, but never one this picture draws with: a level draws with more than the cap.
+        let used = |m: &Arc<Material>| scene.batches.iter().flat_map(|b| &b.draws).filter_map(|d| d.material.as_ref()).chain(scene.decals.iter().map(|d| &d.material)).any(|u| Arc::ptr_eq(u, m));
+        while self.materials.len() > KEEP_MATERIALS {
+            let Some(oldest) = self.materials.iter().position(|(m, _)| !used(m)) else { break };
+            self.materials.remove(oldest);
         }
         let find = |d: &gpu::Draw| d.material.as_ref().and_then(|m| self.materials.iter().position(|(known, _)| Arc::ptr_eq(known, m)));
         scene.batches.iter().map(|b| b.draws.iter().map(find).collect()).collect()
@@ -2272,6 +2275,27 @@ mod tests {
     #[test]
     #[ignore = "needs a graphics card and the game files"]
     fn a_real_hideout_draws() {
+        let path = std::env::var("HIDEOUT").unwrap_or_else(|_| "metadata/terrain/hideouts/beaconofsalvation/decoration.hideout".to_string());
+        draw_real("hideout", &|files| crate::ui::hideout_viewer::Hideout::load(&path, files));
+    }
+
+    /// A real level, laid out room by room from its graph, draws the same way, into `%TEMP%\ggpk_wgpu_level_area.png`.
+    /// `LEVEL` picks another `.dgr`.
+    #[test]
+    #[ignore = "needs a graphics card and the game files"]
+    fn a_real_level_draws() {
+        let path = std::env::var("LEVEL").unwrap_or_else(|_| "metadata/terrain/gallows/act1/1_11/graphs/huntinggroundse_n.dgr".to_string());
+        draw_real("level", &|files| {
+            let started = std::time::Instant::now();
+            let level = crate::ui::hideout_viewer::Hideout::level(&path, files);
+            let copies: usize = level.ground_sets.iter().map(|s| s.placed.len()).sum();
+            println!("built in {:.1}s: {} rooms in {} places, {} cell meshes in {copies} copies, {} doodads, {} decals", started.elapsed().as_secs_f32(), level.rooms.len(), level.rooms.iter().map(|r| r.1).sum::<usize>(), level.ground_sets.len(), level.doodads.iter().map(|d| d.placed.len()).sum::<usize>(), level.decals.len());
+            level
+        });
+    }
+
+    /// Builds a real hideout or level with `build` and draws it lit by its area and by the studio, into `%TEMP%\ggpk_wgpu_{name}_*.png`.
+    fn draw_real(name: &str, build: &dyn Fn(&crate::ui::hideout_viewer::Files) -> crate::ui::hideout_viewer::Hideout) {
         let Some(state) = render_state() else {
             eprintln!("no graphics card; skipped");
             return;
@@ -2281,30 +2305,26 @@ mod tests {
         let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_ref(), steam.as_ref());
         let schema: Option<crate::dat::schema::Schema> = std::fs::read_to_string(crate::settings::AppSettings::get_app_data_dir().join("schema.min.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
         let files = crate::ui::hideout_viewer::Files { one: &one, many: &many, schema: schema.as_ref() };
-        let path = std::env::var("HIDEOUT").unwrap_or_else(|_| "metadata/terrain/hideouts/beaconofsalvation/decoration.hideout".to_string());
-        let hideout = crate::ui::hideout_viewer::Hideout::load(&path, &files);
+        let hideout = build(&files);
         println!("{}: {}", hideout.name, hideout.left_out.join(" "));
         let ground = hideout.ground.as_ref().expect("the hideout has ground");
         let mut wanted: Vec<String> = ground.materials.iter().flatten().cloned().collect();
-        wanted.extend(hideout.doodads.iter().flat_map(|d| d.mesh.materials.iter().flatten().cloned()));
+        wanted.extend(hideout.ground_sets.iter().chain(&hideout.doodads).flat_map(|d| d.mesh.materials.iter().flatten().cloned()));
         wanted.extend(hideout.decals.iter().map(|d| d.material.clone()));
         wanted.sort();
         wanted.dedup();
         let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
         println!("{} materials, {} read", materials.len(), materials.values().filter(|m| m.is_some()).count());
 
-        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
-        for p in &ground.positions {
-            for k in 0..3 {
-                low[k] = low[k].min(p[k]);
-                high[k] = high[k].max(p[k]);
-            }
-        }
-        let centre = [0, 1, 2].map(|k| (low[k] + high[k]) * 0.5);
+        let (low, high) = (ground.min, ground.max);
+        // AT gives the point looked at as fractions of the box across and along, "0.5,0.5" its middle.
+        let at: Vec<f32> = std::env::var("AT").ok().map(|a| a.split(',').filter_map(|v| v.parse().ok()).collect()).unwrap_or_default();
+        let centre = [0, 1, 2].map(|k| low[k] + (high[k] - low[k]) * at.get(k).copied().unwrap_or(0.5));
         let radius = (0..3).map(|k| (high[k] - low[k]).powi(2)).sum::<f32>().sqrt() * 0.5;
         let size = [1280u32, 720];
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
-        let pose = navigate::Pose { yaw: 0.785, pitch: 0.95, zoom: 1.0, focus: centre };
+        let angle = |name: &str, or: f32| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+        let pose = navigate::Pose { yaw: angle("YAW", 0.785), pitch: angle("PITCH", 0.95), zoom: 1.0, focus: centre };
         let zoom: f32 = std::env::var("ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(1.0);
         let cam = Camera::orbit(&pose, true, centre, radius * 1.9 / zoom, rect);
         let mut asked = Vec::new();
@@ -2327,7 +2347,7 @@ mod tests {
             }
             None => l,
         });
-        for (name, lighting) in [("hideout_area", area), ("hideout_studio", None)] {
+        for (name, lighting) in [(format!("{name}_area"), area), (format!("{name}_studio"), None)] {
             let key = lighting.as_ref().map_or_else(|| super::super::norm([0.3, 0.4, -0.85]), |l| l.env.toward_light());
             let view = gpu::View {
                 mesh: ground,
@@ -2357,15 +2377,16 @@ mod tests {
                 effects: None,
                 skinning: None,
                 extras: hideout
-                    .doodads
+                    .ground_sets
                     .iter()
+                    .chain(&hideout.doodads)
                     .map(|d| gpu::Extra { mesh: &d.mesh, draws: super::super::extra_draws(&d.mesh, true, true, true, &materials, &mut asked), placed: &d.placed })
                     .collect(),
                 decals: super::super::decal_draws(&hideout.decals, true, &materials, &mut asked),
                 lighting,
             };
             let scene = gpu::scene(view, |_| None);
-            let pixels = capture(&state, &scene, size, name);
+            let pixels = capture(&state, &scene, size, &name);
             let lit = pixels.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();
             assert!(lit * 4 > pixels.len() / 4, "{name}: only {lit} pixels show anything");
         }

@@ -11,14 +11,14 @@
 
 | 파일 | 화면 | 코드 |
 |---|---|---|
-| `.dgr` | 2D 던전 그래프(노드·엣지) | [parsers/level.rs](src/parsers/level.rs), [ui/level_viewer.rs](src/ui/level_viewer.rs) |
+| `.dgr` | 2D 던전 그래프(노드·엣지). "Graph \| 3D" 전환으로 레벨 전체를 3D로 | [parsers/level.rs](src/parsers/level.rs), [ui/level_viewer.rs](src/ui/level_viewer.rs), [ui/hideout_viewer/world.rs](src/ui/hideout_viewer/world.rs) |
 | `.arm` | 2D 방 평면도(슬롯, 지면, 두대드, 데칼, 구역, POI) | [parsers/arm.rs](src/parsers/arm.rs), [ui/room_viewer.rs](src/ui/room_viewer.rs) |
 | `.hideout` | 3D: 은신처 방 하나를 타일로 채운 지면 | [ui/hideout_viewer.rs](src/ui/hideout_viewer.rs) |
 | `.tdt` | 3D: 타일 하나 | [parsers/tdt.rs](src/parsers/tdt.rs), [ui/hideout_viewer.rs](src/ui/hideout_viewer.rs) |
 
 아직 없는 것:
 
-- `.dgr` → `.et` 룸셋 → 여러 `.arm`으로 이어지는 레벨 전체의 3D 조립
+- 레벨 3D의 땅 종류별 블렌딩, 스트리밍, 레이캐스트 풀(`GrassMeshWorld`는 숨김). 아래 "레벨 3D 빌드"의 남은 것을 보세요.
 - `.arm` 구역의 3D 배치. 2D 평면도에만 나옵니다. 데칼은 은신처 미리보기에서 지면에 투영합니다(아래 "5. 데칼"). 두대드는 은신처 미리보기에서 지면 위에 정지 모델로 놓습니다(`Hideout::place_doodads`, 자세한 것은 [AGENTS_SHADER.md](AGENTS_SHADER.md)의 3단계).
 - `.tgt`를 여러 개 쓰는 조각 타일. `Unbuilt::Pieces`로 건너뛰고 "Left out"에 적습니다. 예: `Prison_Hideout_MetaTile.tdt`(v15, 17×21, `.tgt` 34개)는 헤더 뒤의 하위 타일 기록에 조각 배치를 담는데, 이 인코딩을 아직 모릅니다.
 - 지면 머티리얼 블렌딩. `ground.ffx`는 엔진이 실행 중에 만드는 블렌드 아틀라스를 읽으므로 파일만으로는 바로 재현되지 않습니다.
@@ -162,8 +162,12 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
 2. 모든 셀 경로를 정렬·중복 제거해 `many`로 읽습니다.
 3. 없는 `_c1r1.tgm`은 `{root}.tgm`으로 다시 찾습니다. 찾으면 그 타일의 셀 오프셋을 모두 `[0,0]`으로 둡니다(한 파일이 타일 전체를 남서 모서리부터 담음).
 4. 각 파일을 `parse_model` → `mesh_preview::extract`로 `MeshData`로 만듭니다(rayon 병렬).
-5. `lay`가 배치의 회전·미러 행렬과 오프셋(타일 단위 × `WORLD_UNITS_PER_TILE`)을 셀마다 계산합니다.
-6. [assemble](src/ui/mesh_preview.rs)이 모두를 메시 하나로 합칩니다. shape는 (이름, 머티리얼)별로 묶입니다.
+   - `.tgm`은 `mesh_preview::extract_tile`로 풉니다(V8, V9, V15. V15 shape의 `first_index`는 상대값일 때도 절대값일 때도 있습니다).
+   - 셀의 주 메시 shape 머티리얼: `.tgt`의 `SubTileMaterialIndices`(셀마다, 남서부터 행 우선)는 (NormalMaterials 번호, 개수) 쌍 목록이고, 셀의 주 메시 shape에 차례로 붙입니다(shape 수 7, 29, 51, 1인 셀로 확인). V1 `.tgt`는 `normal_materials`(머티리얼, 개수)입니다.
+   - 지면 shape는 타일셋 `MaterialsList`(`.mtd`)의 기본 그룹(이름 없는 것, 없으면 첫 그룹)의 첫 머티리얼을 받습니다.
+   - 같은 메시는 `CellRef`의 키(`tgm|tgt`)로 한 번만 읽습니다. 같은 `.tgm`이라도 `.tgt`가 다르면 머티리얼이 다르기 때문입니다.
+5. `lay`가 배치의 회전·미러 행렬과 오프셋(타일 단위 × `WORLD_UNITS_PER_TILE`)을 셀마다 계산합니다. 슬롯 모서리 높이(`Placement::corners`)가 모두 같으면 층 높이만큼 올리고, 다르면 셀 메시를 쌍선형으로 휘어 사본을 만듭니다(`mesh_preview::lifted`, `Bent`에 캐시).
+6. 은신처: [assemble](src/ui/mesh_preview.rs)이 모두를 메시 하나로 합칩니다. shape는 (이름, 머티리얼)별로 묶입니다. 레벨은 합치지 않고 인스턴싱합니다(아래 "레벨 3D 빌드").
 
 ### 4. 머티리얼과 텍스처(지연 로드)
 
@@ -190,7 +194,41 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
 2. `.env`와 그것이 가리키는 확산·스페큘러 큐브를 읽어 `Hideout::lighting`에 둡니다(`mesh_preview::lighting::Lighting`). 그리는 쪽은 [AGENTS_SHADER.md](AGENTS_SHADER.md)의 7단계에 있습니다.
 3. 찾지 못하거나 큐브를 못 읽으면 "Left out"에 적고 미리보기 빛으로 그립니다.
 
+### 레벨 3D 빌드(`.dgr`): `Hideout::level`
+
+[world.rs](src/ui/hideout_viewer/world.rs)가 던전 그래프 하나를 방 여러 개로 조립합니다. 레벨을 여는 데 약 40초 걸립니다(1_11 기준).
+
+1. 키트: `.dgr`의 마스터 파일로 `.tsi`를 읽고(`Kit::read`), 타일셋 폴더, 방 목록(`.rs`), 타일 후보, 층 높이(`StoreyHeight`)와 지면 머티리얼(`Kit::terrain`)을 얻습니다.
+2. 빛: `Topologies.DGRFile` → `WorldAreas`(`Topologies`/`TopologiesKeys`) → `Environment` → `Base_ENVFile`(`parsers::env::level_environment_path`). 못 찾으면 폴더 이름으로 찾습니다.
+3. 격자: 노드 칸 = `round((x−12)/23)`, y는 북쪽입니다. 엣지는 칸에서 칸으로, 꺾이는 점을 거쳐 그리는 선입니다(원문 "from to 개수 x y …"). 선은 직선 가까이 머무는 4방향 계단으로 칸을 지납니다(`walk`). 테두리 칸에서 끝나는 선은 테두리 밖으로 늘립니다. 칸 간격은 RoomUnitSize − RoomOverlap(7 − 1 = 6) 타일이고, n칸짜리 방은 n·6+1 타일입니다.
+4. 높이: 높이를 올리는 선은 데이터에서 찾습니다. 어떤 방의 한 변이 그 선이고 그 변의 두 모서리 높이가 다르면 올리는 선입니다(1_11에서는 `woods_ledge`, `woodscliff_height`). 선의 진행 방향 오른쪽 모서리가 한 층 위이고, 모서리 격자를 따라 BFS로 높이를 퍼뜨립니다.
+5. 방 고르기: 방의 루트 슬롯 K가 네 변(S, E, N, W)을 지나는 선과 모서리 높이(SW, SE, NE, NW)를 줍니다.
+   - 이름 있는 노드는 그 태그의 방을, 빈 칸은 태그 없는 1×1 방을 맞는 정도로 고릅니다. 변이 맞으면 +2, 틀리면 −3, 상대 모서리 높이가 맞으면 +3, 그래프가 적은 자세면 +1000입니다. 같은 점수 중에서는 가중치와 칸 해시로 고릅니다(`choose`).
+   - 그래프의 자세 이름: `R90`은 시계 방향, `F`+`Rk`는 돌린 뒤 거울상 = `Lie{mirrored:true, turns:(4−k)%4}`. 1_11의 이름 있는 노드 8개가 모두 그래프가 적은 자세를 고릅니다.
+   - 맞는 방이 없는 칸 수는 "Left out"에 적습니다.
+6. 겹침: 이웃 방은 한 타일씩 겹칩니다. 타일 자리는 먼저 놓인 방의 것이고, 다른 방이 가진 자리의 타일·두대드·데칼은 건너뜁니다.
+7. 방마다(`build_rooms`): 임시 `Hideout`에서 은신처와 같은 `place` → `read_cells` → `lay`를 하고, 높이를 위해 임시 지면을 합친 뒤 두대드(`stand_doodads`)와 데칼(`lay_decals`)을 월드 행렬로 옮겨 놓습니다.
+8. 그리기: 셀 메시는 이름별로 모아 `ground_sets`(`DoodadSet`: `Arc` 메시와 사본 행렬)로 인스턴싱합니다. `ground`는 범위만 잡는 빈 메시(`mesh_preview::span`)입니다. 화면 밖 사본은 CPU에서 거릅니다([AGENTS_SHADER.md](AGENTS_SHADER.md)의 8단계).
+9. 땅 그래프(`/GroundGraphs/` 부모) 머티리얼은 위에서 월드 xy / 250으로 텍스처를 깝니다(`Shading::ground_repeat`).
+
+추측과 남은 것:
+
+- 층 높이 = `StoreyHeight` × (250/23) 월드 단위는 추측입니다(`STOREY_UNIT`).
+- 땅 종류별 블렌딩이 없어 지면은 기본 머티리얼 하나입니다. 레이캐스트 풀(`grassmeshworld.fxgraph`)은 숨깁니다(`is_unseen`).
+- 일부 타일 경계에 가는 어두운 틈이 보입니다(층 높이나 겹침이 어긋나는 곳으로 보임). void 칸과 끝 방 자리에 구멍이 있습니다.
+
 ### 실데이터 확인
+
+레벨 하나:
+
+```
+cargo test --release a_real_level_lays_out -- --ignored --nocapture
+cargo test --release a_real_level_draws -- --ignored --nocapture
+```
+
+`a_real_level_lays_out`은 `.tsi` 항목, 올리는 선, 이름 있는 노드의 고른 자세와 그래프 자세, 칸 지도("row" 줄)를 출력합니다. `a_real_level_draws`는 레벨을 그려 `%TEMP%\ggpk_wgpu_level_area.png`로 남깁니다. 환경 변수: `LEVEL`(기본 `metadata/terrain/gallows/act1/1_11/graphs/huntinggroundse_n.dgr`), `AT`(범위 안 비율 "x,y"), `YAW`, `PITCH`, `ZOOM`, `OCCLUSION`.
+
+은신처 전체:
 
 ```
 cargo test --release hideouts_real_data -- --ignored --nocapture

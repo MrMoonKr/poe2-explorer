@@ -55,7 +55,9 @@ fn place(v: VertexIn) -> VertexOut {
 #endif
     position = turn(v, position) + v.row3.xyz;
     normal = turn(v, normal);
-    tangent = vec4<f32>(turn(v, tangent.xyz), tangent.w);
+    // A copy that is mirrored flips which way normal x tangent runs.
+    let mirror = select(1.0, -1.0, dot(cross(v.row0.xyz, v.row1.xyz), v.row2.xyz) < 0.0);
+    tangent = vec4<f32>(turn(v, tangent.xyz), tangent.w * mirror);
     out.world = position;
     out.normal = normal;
     out.tangent = tangent;
@@ -88,12 +90,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Derivatives and samples first, while every pixel of the quad still runs.
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
-    let uvx = dpdx(in.uv);
-    let uvy = dpdy(in.uv);
-    let sampled = textureSample(colour_map, material_sampler, in.uv);
-    let m = textureSample(surface_map, material_sampler, in.uv);
-    let glow_texel = textureSample(glow_map, material_sampler, in.uv).rgb;
-    let mask = textureSample(glow_mask, material_sampler, in.uv).r;
+    // A ground graph lays its textures from above by where the ground lies, north up the texture.
+    let uv = select(in.uv, vec2<f32>(in.world.x, -in.world.y) / max(draw.metal.y, 1.0), draw.metal.y > 0.0);
+    let uvx = dpdx(uv);
+    let uvy = dpdy(uv);
+    let sampled = textureSample(colour_map, material_sampler, uv);
+    let m = textureSample(surface_map, material_sampler, uv);
+    let glow_texel = textureSample(glow_map, material_sampler, uv).rgb;
+    let mask = textureSample(glow_mask, material_sampler, uv).r;
 
     let texel = select(vec4<f32>(1.0), sampled, draw.flags.x == 1u);
     if (draw.flags.y == 1u && texel.a < 0.5) {

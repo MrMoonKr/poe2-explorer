@@ -139,6 +139,24 @@ pub fn environment_path(hash: Option<u16>, folder: &str, schema: Option<&crate::
         .find(|p| one(p).is_some())
 }
 
+/// The `.env` a level is drawn with: the first world area whose `Topologies` hold a topology drawn from the `.dgr` at `graph`.
+pub fn level_environment_path(graph: &str, schema: &crate::dat::schema::Schema, one: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+    let source = |p: &str| one(p);
+    let reader = crate::dat::relational::RelationalReader::new(&source, schema, true);
+    let topologies = reader.table("Topologies")?;
+    let drawn: Vec<usize> = topologies.rows().enumerate().filter(|(_, row)| row.str("DGRFile").trim().eq_ignore_ascii_case(graph.trim())).map(|(i, _)| i).collect();
+    if drawn.is_empty() {
+        return None;
+    }
+    let areas = reader.table("WorldAreas")?;
+    let col = areas.pick(&["Topologies", "TopologiesKeys"])?;
+    let found = areas.rows().filter(|row| row.list_keys(col).iter().any(|k| drawn.contains(k))).find_map(|row| {
+        let file = reader.deref(row, "Environment")?.row().string("Base_ENVFile");
+        Some(file.trim().to_string()).filter(|f| !f.is_empty())
+    });
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -191,6 +191,13 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - 블룸([bloom.wgsl](src/render/shaders/bloom.wgsl)): `BloomCutoff`(채널 평균이 컷오프를 넘는 만큼 × 세기로 색을 늘림)를 절반 크기에, 그 뒤 밉마다 4×4 평균(`BrightPassPS`처럼), `present`에서 `BloomGather`처럼 밉 1~5를 `pow(weight_mult, 밉)` 가중으로 모아 `색 × original_intensity + 블룸`으로 더합니다. `hdr_bloom_radius`를 `weight_mult`로 봤습니다. 이 값들을 적은 `.env`는 몇 개뿐이라 기본값(컷오프 1, 세기 1, 반경 1)은 추측입니다.
   - 장치는 어댑터가 허락하는 만큼 큰 버퍼를 요청합니다(`render::device_limits`, 앱과 테스트 모두). 기본 256 MiB로는 Bloodreaver Manor 지면(830만 삼각형, 정점 버퍼 352 MB)이 검증 오류를 내고 소프트웨어 그림으로 떨어졌습니다. 그래도 넘는 메시는 그리지 않고 건너뜁니다.
   - 실제 방 확인: `cargo test --release a_real_hideout_draws -- --ignored --nocapture`가 은신처 하나(기본 Beacon of Salvation, `HIDEOUT=경로`로 바꿈)를 텍스처·두대드·데칼과 함께 위에서 그려 `%TEMP%\ggpk_wgpu_hideout_area.png`(지역 빛)와 `_studio.png`(미리보기 빛)로 저장합니다. `ZOOM=4`로 가까이, `OCCLUSION=0`으로 AO를 끄고 비교할 수 있습니다.
+- 월드(8단계, 2026-12-19)는 `.dgr` 레벨 전체를 그립니다. 조립은 [AGENTS_LEVEL.md](AGENTS_LEVEL.md)의 "레벨 3D 빌드"에 있습니다.
+  - 타일 셀 메시는 합치지 않고 두대드처럼 사본 행렬로 인스턴싱합니다(`Hideout::ground_sets`). 1_11에서 셀 메시 100개, 사본 528개입니다.
+  - CPU 컬링(`gpu::seen`): 사본마다 경계 구를 `CULL_MARGIN`(1.5)배로 키워 클립 행렬의 왼쪽·오른쪽·아래·위·가까운 평면과 비교하고, 밖이면 사본 행렬을 보내지 않습니다. 그림자 패스도 같은 목록을 쓰므로 화면 밖 그림자가 빠질 수 있습니다.
+  - 거울상 사본: 사본 행렬의 행렬식이 음수면 `mesh.wgsl`이 `tangent.w`를 뒤집어 노멀 맵이 뒤집히지 않게 합니다.
+  - 땅 그래프 머티리얼(`metal.y` > 0)은 메시 uv 대신 `(world.x, -world.y) / metal.y`를 씁니다. 모든 샘플과 미분이 같은 좌표를 씁니다.
+  - 머티리얼 캐시(`KEEP_MATERIALS` 128)는 이번 그림이 쓰는 머티리얼을 버리지 않습니다. 전에는 한 장면이 128개를 넘으면(1_11은 155개) 같은 프레임 안에서 버려 흰 지면이 됐습니다.
+  - 아직 없는 것: GI 캐스케이드(`globalillumination*`), 볼류메트릭(`volumetricfx`), 방 단위 스트리밍, GPU 컬링.
 - wgpu는 잡히지 않은 오류가 나면 프로그램을 끝냅니다. 그래서 파이프라인은 오류 스코프 안에서 만들고, 장치에 오류 처리기를 달아 오류가 나면 미리보기를 소프트웨어로 돌립니다.
 - 행렬은 열 우선, 클립 깊이 -1~1로 만들고 `depth_zero_to_one`으로 바꿉니다. 화면 공간 y와 텍스처 v는 wgpu에서 아래쪽이 양수라서, 그림자 맵 좌표는 `0.5 - y * 0.5`로 읽습니다.
 - egui 0.38은 패널을 `Ui` 안에서만 엽니다(`App::ui`). 테스트에서 패스를 돌릴 때는 `crate::ui::run_ui`를 씁니다. 출력의 텍스처 변경분을 비워야 egui의 디버그 단언에 걸리지 않습니다.
@@ -214,7 +221,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 | 5. 파티클 | GPU 파티클 | 탄생·수명 곡선은 CPU, 비행(1/60초 재적분, 컬 노이즈 난류, 지면 튕김)·비토닉 정렬·카드 만들기는 컴퓨트와 정점 셰이더(2026-12-19), 없는 장치는 CPU | 남음: 모델 파티클·트레일도 카드에서, 장면 충돌, 전역 바람장, 게임의 반발 계수 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |
 | 6. 레벨 | `.tdt`, `.tgt`, `.tgm`, `.gt`, `.arm` | 은신처 방 하나의 타일 지면과 두대드, `.arm` 데칼의 깊이 투영(2026-12-19) | 남음: 지면 머티리얼 블렌딩(엔진이 만드는 블렌드 아틀라스), 조각 타일(하위 타일 기록 해독), 물, 실제 방으로 화면 확인 | `renderer/ground.ffx`, `grass.ffx`, `water.ffx` |
 | 7. 씬 | 방 하나를 게임처럼 | 지역 `.env`의 방향광·환경 큐브·노출, 깊이로 구한 앰비언트 오클루전, HDR 블룸(2026-12-19) | 남음: 색 보정 표(`post_transform`), 화면 공간 안개, 타일 라이트(점광원), 화면 공간 그림자, DoF·SMAA, 큐브의 `vert_angle`, 노멀 버퍼 | `tiledlightassign`, `screenspace*`, `postprocessuber` |
-| 8. 월드 | `.dgr` 던전 그래프 → 여러 `.arm` 방 | 2D 그래프·평면도 | 레벨 전체 조립, 스트리밍과 컬링, GI 캐스케이드, 볼류메트릭 | `globalillumination*`, `volumetricfx`, `voxelgrid` |
+| 8. 월드 | `.dgr` 던전 그래프 → 여러 `.arm` 방 | 그래프의 선·높이로 방을 골라 레벨 전체 조립, 셀 메시 인스턴싱, CPU 컬링, 땅 그래프 월드 UV(2026-12-19) | 남음: GI 캐스케이드, 볼류메트릭, 땅 종류별 블렌딩, 레이캐스트 풀, 스트리밍 | `globalillumination*`, `volumetricfx`, `voxelgrid` |
 
 - 1~4단계는 대부분 프래그먼트·정점 셰이더 작업이고, 5단계부터 컴퓨트와 스토리지 버퍼가 필요합니다. wgpu의 GL 백엔드(오래된 장치)에는 컴퓨트가 없으므로, 그런 장치에서는 5단계 이후 기능을 끄고 앞 단계까지만 그립니다.
 - 7단계의 G-buffer와 직접광 패스가 있어야 8단계의 GI를 시작할 수 있습니다.

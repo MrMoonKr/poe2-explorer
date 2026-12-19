@@ -233,10 +233,11 @@ fn batch(mesh: &MeshData, positions: &[[f32; 3]], normals: &[[f32; 3]], tangents
 
 /// The picture to draw, owned. `known` gives the pose the card holds for a mesh by its serial, as `batch` takes it.
 pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> Scene {
+    let clip = clip_matrix(view.cam, view.rect, view.target, view.radius);
     let mut batches = vec![batch(view.mesh, view.positions, view.normals, view.tangents, view.pose, view.draws, vec![IDENTITY], known(view.mesh.serial))];
     for extra in view.extras {
         let mesh = extra.mesh;
-        batches.push(batch(mesh, &mesh.positions, &mesh.normals, &mesh.tangents, 0, extra.draws, extra.placed.to_vec(), known(mesh.serial)));
+        batches.push(batch(mesh, &mesh.positions, &mesh.normals, &mesh.tangents, 0, extra.draws, seen(&clip, mesh, extra.placed), known(mesh.serial)));
     }
     let cam = view.cam;
     let (half_w, half_h) = (view.rect.width() * 0.5, view.rect.height() * 0.5);
@@ -253,7 +254,7 @@ pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> S
     };
     Scene {
         batches,
-        clip: clip_matrix(cam, view.rect, view.target, view.radius),
+        clip,
         depth_range: depth_range(cam, view.target, view.radius),
         light_clip: light_matrix(view.key, view.centre, view.reach),
         eye: cam.eye,
@@ -272,6 +273,31 @@ pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> S
         decals: view.decals,
         lighting: view.lighting,
     }
+}
+
+/// How much further than its own size a copy may stand outside the picture and still be drawn, for the shadow it may
+/// cast into it.
+const CULL_MARGIN: f32 = 1.5;
+
+/// The copies of `mesh` at `placed` whose bounding sphere the picture's `clip` takes in, at least in part: the rest would
+/// only be clipped away by the card, and in a level they are most of its tiles.
+pub(super) fn seen(clip: &[f32; 16], mesh: &MeshData, placed: &[Mat4]) -> Vec<Mat4> {
+    let centre = [0, 1, 2].map(|k| (mesh.min[k] + mesh.max[k]) * 0.5);
+    let radius = (0..3).map(|k| (mesh.max[k] - mesh.min[k]).powi(2)).sum::<f32>().sqrt() * 0.5;
+    // The planes the picture lies within, from the clip matrix's rows (depth running -w to w): left, right, bottom, top, near.
+    let r = |i: usize| [clip[i], clip[4 + i], clip[8 + i], clip[12 + i]];
+    let (x, y, z, w) = (r(0), r(1), r(2), r(3));
+    let planes = [(x, 1.0), (x, -1.0), (y, 1.0), (y, -1.0), (z, 1.0)].map(|(a, sign)| std::array::from_fn::<f32, 4, _>(|i| w[i] + a[i] * sign));
+    placed
+        .iter()
+        .filter(|m| {
+            let at = [0, 1, 2].map(|k| centre[0] * m[0][k] + centre[1] * m[1][k] + centre[2] * m[2][k] + m[3][k]);
+            let scale = (0..3).map(|i| dot([m[i][0], m[i][1], m[i][2]], [m[i][0], m[i][1], m[i][2]]).sqrt()).fold(0.0, f32::max);
+            let reach = radius * scale * CULL_MARGIN;
+            planes.iter().all(|p| dot([p[0], p[1], p[2]], at) + p[3] >= -reach * dot([p[0], p[1], p[2]], [p[0], p[1], p[2]]).sqrt())
+        })
+        .copied()
+        .collect()
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -326,6 +352,26 @@ mod tests {
 
     fn apply(m: &[f32; 16], p: [f32; 3]) -> [f32; 4] {
         std::array::from_fn(|r| m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r])
+    }
+
+    #[test]
+    fn only_the_copies_the_picture_takes_in_are_drawn() {
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let cam = Camera::orbit(&super::super::navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        let clip = clip_matrix(&cam, rect, [0.0; 3], 1.0);
+        let unit = super::super::span([-0.5; 3], [0.5; 3]);
+        let at = |p: [f32; 3]| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [p[0], p[1], p[2], 1.0]];
+        let side = [0, 1, 2].map(|i| cam.right[i] * 1000.0);
+        let behind = [0, 1, 2].map(|i| cam.eye[i] - cam.fwd[i] * 50.0);
+        let edge = [0, 1, 2].map(|i| cam.right[i] * 1.0);
+        let placed = [at([0.0; 3]), at(side), at(behind), at(edge)];
+        let kept = seen(&clip, &unit, &placed);
+        assert_eq!(kept.len(), 2, "the middle and beside it stay, the far side and behind go");
+        assert_eq!(kept[0][3][..3], [0.0; 3]);
+        // A copy scaled up reaches further into the picture.
+        let mut big = at([0, 1, 2].map(|i| cam.right[i] * 40.0));
+        (0..3).for_each(|i| big[i][i] = 60.0);
+        assert_eq!(seen(&clip, &unit, &[big]).len(), 1);
     }
 
     #[test]

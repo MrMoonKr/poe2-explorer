@@ -734,6 +734,34 @@ pub(crate) fn empty() -> MeshData {
     MeshData { positions: Vec::new(), uvs: Vec::new(), normals: Vec::new(), tangents: Vec::new(), indices: Vec::new(), lines: Vec::new(), shapes: Vec::new(), materials: Vec::new(), skin: Vec::new(), min: [0.0; 3], max: [0.0; 3], serial: 0 }
 }
 
+/// A mesh that draws nothing and only spans the box from `min` to `max`, for the preview to frame what is drawn beside it.
+pub fn span(min: [f32; 3], max: [f32; 3]) -> MeshData {
+    let mut out = empty();
+    out.positions = vec![min, max];
+    // Two triangles shrunk to a point each, so the preview has triangles to draw and draws none.
+    out.indices = vec![0, 0, 0, 1, 1, 1];
+    out.finish()
+}
+
+/// A copy of `mesh` with each point moved along z by `lift` of where it is.
+pub fn lifted(mesh: &MeshData, lift: impl Fn([f32; 3]) -> f32) -> MeshData {
+    MeshData {
+        positions: mesh.positions.iter().map(|&p| [p[0], p[1], p[2] + lift(p)]).collect(),
+        uvs: mesh.uvs.clone(),
+        normals: mesh.normals.clone(),
+        tangents: mesh.tangents.clone(),
+        indices: mesh.indices.clone(),
+        lines: mesh.lines.clone(),
+        shapes: mesh.shapes.clone(),
+        materials: mesh.materials.clone(),
+        skin: mesh.skin.clone(),
+        min: mesh.min,
+        max: mesh.max,
+        serial: 0,
+    }
+    .finish()
+}
+
 /// A turn in the ground plane, rows first, which may mirror.
 pub type Turn = [[f32; 2]; 2];
 
@@ -879,6 +907,87 @@ fn ranges_from_starts(starts: impl Iterator<Item = usize>, total: usize) -> Vec<
         .map(|(i, &start)| (start, starts.get(i + 1).copied().unwrap_or(total).clamp(start, total) - start))
         .collect()
 }
+
+/// A tile's geometry with each shape of its main mesh in the material `main` names for it, by the cell it lies in (row by
+/// row from the south-west, east first; `cell` for a file that holds one cell) and its place among that cell's shapes,
+/// and its ground in `ground`.
+pub fn extract_tile(tile: &tgm::TgmFile, cell: usize, main: &dyn Fn(usize, usize) -> Option<String>, ground: Option<&str>) -> Option<MeshData> {
+    let mut out = empty();
+    let key = |m: Option<String>| m.as_deref().and_then(material_key);
+    let mut grounds = Vec::new();
+    match &tile.section {
+        tgm::Section::V8(s) => {
+            for (mi, m) in s.meshes.iter().enumerate() {
+                let base = out.positions.len() as u32;
+                let first = out.indices.len() / 3;
+                push_vertices(&mut out, &m.vertices, AxisBytes::Unsigned);
+                out.indices.extend(indices_of(&m.indices).into_iter().map(|i| i + base));
+                let total = out.indices.len() / 3 - first;
+                if mi == 0 {
+                    for (k, e) in m.shape_extents.iter().enumerate() {
+                        let start = (e.index_base as usize / 3).min(total);
+                        out.shapes.push(("main".into(), first + start, (e.index_count as usize / 3).min(total - start)));
+                        out.materials.push(key(main(cell, k)));
+                    }
+                } else {
+                    grounds.push((first, total));
+                }
+            }
+        }
+        tgm::Section::V9(s) => {
+            for (gi, g) in s.geometries.iter().enumerate() {
+                let first = out.indices.len() / 3;
+                let shapes = append_dolm(&mut out, &g.dolm);
+                if gi == 0 {
+                    for (k, (start, count)) in shapes.into_iter().enumerate() {
+                        out.shapes.push(("main".into(), start, count));
+                        out.materials.push(key(main(cell, k)));
+                    }
+                } else {
+                    grounds.push((first, out.indices.len() / 3 - first));
+                }
+            }
+        }
+        tgm::Section::V15(s) => {
+            let indices: Vec<Vec<u32>> = s.meshes.iter().map(|(_, m)| m.lods.first().map(|l| indices_of(&l.indices)).unwrap_or_default()).collect();
+            let width = s.size[0].max(1) as usize;
+            for (i, c) in s.cells.iter().enumerate() {
+                let Some(c) = c else { continue };
+                let at = [(i % width) as f32 * TILE_UNITS, (i / width) as f32 * TILE_UNITS];
+                for (part, is_ground) in [(&c.main, false), (&c.ground, true)] {
+                    let Some(part) = part else { continue };
+                    let Some(lod) = s.meshes.get(part.mesh as usize).and_then(|(_, m)| m.lods.first()) else { continue };
+                    let first = out.indices.len() / 3;
+                    append_cell_part(&mut out, lod, &indices[part.mesh as usize], part, at);
+                    let total = out.indices.len() / 3 - first;
+                    if is_ground {
+                        grounds.push((first, total));
+                        continue;
+                    }
+                    // A shape's first index counts from the part's own, or from the mesh's when the first shape starts there.
+                    let from = if part.shapes.first().is_some_and(|sh| sh.first_index >= part.first_index && part.first_index > 0) { part.first_index } else { 0 };
+                    for (k, sh) in part.shapes.iter().enumerate() {
+                        let start = ((sh.first_index.saturating_sub(from)) as usize / 3).min(total);
+                        out.shapes.push(("main".into(), first + start, (sh.indices as usize / 3).min(total - start)));
+                        out.materials.push(key(main(i, k)));
+                    }
+                }
+            }
+        }
+    }
+    // The ground runs as one shape, after the main mesh, which may have left triangles to no shape: those stay unshaded by any material.
+    if !grounds.is_empty() {
+        let ground_key = ground.and_then(material_key);
+        for (first, count) in grounds {
+            out.shapes.push(("ground".into(), first, count));
+            out.materials.push(ground_key.clone());
+        }
+    }
+    (!out.positions.is_empty()).then(|| out.finish())
+}
+
+/// World units across one tile.
+const TILE_UNITS: f32 = crate::parsers::arm::WORLD_UNITS_PER_TILE;
 
 /// Geometry the preview can draw, or `None` when the file has no vertices.
 pub fn extract(model: &ModelFile) -> Option<MeshData> {

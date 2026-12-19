@@ -56,6 +56,8 @@ pub struct ContentView {
     curve_viewer_state: HashMap<u64, crate::ui::curve_viewer::CurveViewerState>,
     level_cache: HashMap<u64, Result<std::sync::Arc<crate::parsers::level::DgrGraph>, String>>,
     level_viewer_state: HashMap<u64, crate::ui::level_viewer::LevelViewerState>,
+    /// Graphs shown as their level in 3D rather than as nodes and edges.
+    level_3d: std::collections::HashSet<u64>,
     room_cache: HashMap<u64, Result<std::sync::Arc<crate::parsers::arm::ArmFile>, String>>,
     room_viewer_state: HashMap<u64, crate::ui::room_viewer::RoomViewerState>,
     /// JSON body (after any `version` header) of `.mat/.env/.atl/.pet` files; `None` when not JSON.
@@ -191,6 +193,7 @@ impl Default for ContentView {
             curve_viewer_state: HashMap::new(),
             level_cache: HashMap::new(),
             level_viewer_state: HashMap::new(),
+            level_3d: std::collections::HashSet::new(),
             room_cache: HashMap::new(),
             room_viewer_state: HashMap::new(),
             structured_json: HashMap::new(),
@@ -708,6 +711,16 @@ impl ContentView {
                                  }
                             } else if file_info.path.to_ascii_lowercase().ends_with(".tdt") {
                                  self.show_hideout(ui, hash, &file_info.path, reader.clone(), index);
+                            } else if file_info.path.to_ascii_lowercase().ends_with(".dgr") && self.level_3d.contains(&hash) {
+                                 let mut graph = false;
+                                 ui.horizontal(|ui| {
+                                     graph = ui.selectable_label(false, "Graph").on_hover_text("The graph's nodes and edges").clicked();
+                                     ui.selectable_label(true, "3D").on_hover_text("The level laid out room by room");
+                                 });
+                                 if graph {
+                                     self.level_3d.remove(&hash);
+                                 }
+                                 self.show_hideout(ui, hash, &file_info.path, reader.clone(), index);
                             } else if file_info.path.to_ascii_lowercase().ends_with(".hideout") && !self.hideout_json_view.contains(&hash) {
                                  let mut json = false;
                                  ui.horizontal(|ui| {
@@ -947,6 +960,12 @@ impl ContentView {
                                                     } else {
                                                         match ext.as_str() {
                                                             "dgr" => {
+                                                                ui.horizontal(|ui| {
+                                                                    ui.selectable_label(true, "Graph").on_hover_text("The graph's nodes and edges");
+                                                                    if ui.selectable_label(false, "3D").on_hover_text("The level laid out room by room").clicked() {
+                                                                        self.level_3d.insert(hash);
+                                                                    }
+                                                                });
                                                                 let parsed = self.level_cache.entry(hash).or_insert_with(|| crate::parsers::level::parse_dgr(&text).map(std::sync::Arc::new)).clone();
                                                                 match parsed {
                                                                     Ok(graph) => {
@@ -2393,6 +2412,8 @@ impl ContentView {
             let files = crate::ui::hideout_viewer::Files { one: &one, many: &many, schema: schema.as_ref() };
             let built = if path.to_ascii_lowercase().ends_with(".tdt") {
                 crate::ui::hideout_viewer::Hideout::tile(&path, &files)
+            } else if path.to_ascii_lowercase().ends_with(".dgr") {
+                crate::ui::hideout_viewer::Hideout::level(&path, &files)
             } else {
                 crate::ui::hideout_viewer::Hideout::load(&path, &files)
             };
@@ -3064,7 +3085,7 @@ pub(crate) fn fetch_mesh_textures(
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,
     materials: Vec<String>,
 ) -> Batch<crate::ui::mesh_preview::Material> {
-    use crate::ui::material_viewer::{colour_texture, glow, is_opaque, is_shadow_only, shading, surface_texture};
+    use crate::ui::material_viewer::{colour_texture, glow, is_opaque, is_unseen, shading, surface_texture};
     use crate::ui::mesh_preview::{GlowMap, Material, MeshTexture};
     // PoE 2 keeps some textures only as a `.dds.header` stub of their smallest mips.
     let decode = |texture: &str| {
@@ -3100,7 +3121,7 @@ pub(crate) fn fetch_mesh_textures(
                     let mask = g.mask.as_deref().and_then(decode).map(|image| MeshTexture::new(&image));
                     Some(GlowMap { texture: MeshTexture::new(&decode(&g.texture)?), mask, colour: g.colour })
                 });
-                Material { colour, surface, glow, shading, hidden: is_shadow_only(&doc) }
+                Material { colour, surface, glow, shading, hidden: is_unseen(&doc) }
             });
             (material, read)
         })

@@ -10,7 +10,8 @@ struct Draw {
     // How the game's base material graph reads the maps: x the dielectric specular colour, y the normal's intensity,
     // z -1 when the normal's green runs the other way, w 1 when the surface map's alpha is roughness rather than gloss.
     surface: vec4<f32>,
-    // x: 1 when the colour texture's alpha is metalness.
+    // x: 1 when the colour texture's alpha is metalness. y: for a ground graph, the world units across one repeat of its
+    // textures, laid from above by where the ground is; 0 to follow the mesh's coordinates.
     metal: vec4<f32>,
 }
 
