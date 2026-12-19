@@ -190,14 +190,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (dot(normal, key) > 0.0) {
         reach = light_reaching(in.world + face * frame.eye.w * 0.008);
     }
-    let key_lit = light_surface(key, KEY_LIGHT * reach, normal, view_dir, gloss, specular);
-    let fill_lit = light_surface(frame.fill.xyz, FILL_LIGHT, normal, view_dir, gloss, specular);
-    // The environment: diffuse sky light by the normal and specular sky light by the reflection, both held back by occlusion,
+    let key_lit = light_surface(key, frame.key_light.rgb * reach, normal, view_dir, gloss, specular);
+    let fill_lit = light_surface(frame.fill.xyz, frame.fill_light.rgb, normal, view_dir, gloss, specular);
+    // The environment: diffuse light by the normal and specular light by the reflection, both held back by occlusion,
     // as AddDiffuseEnvironmentLight and AddSpecularEnvironmentLight do with the area's cubes.
+    let direct = key_lit.diffuse + fill_lit.diffuse;
     let reflected = reflect(view_dir, normal);
-    let blurred = mix(sky_light(reflected), sky_light(normal), gloss_to_roughness(gloss));
-    let environment_specular = blurred * environment_brdf(abs(dot(normal, -view_dir)), gloss, specular) * occlusion;
-    let environment_diffuse = sky_light(normal) * occlusion;
+    let mirrored = reflected_light(reflected, normal, gloss_to_roughness(gloss), direct);
+    let environment_specular = mirrored * environment_brdf(abs(dot(normal, -view_dir)), gloss, specular) * occlusion;
+    let environment_diffuse = ambient_light(normal, direct) * occlusion;
 
     var c = (key_lit.diffuse + fill_lit.diffuse + environment_diffuse) * albedo + key_lit.specular + fill_lit.specular + environment_specular;
     if (glowing) {

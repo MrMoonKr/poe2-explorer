@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 mod gpu;
+pub mod lighting;
 mod wgpu_view;
 mod navigate;
 
@@ -434,6 +435,13 @@ pub struct Posed {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub tangents: Vec<[f32; 4]>,
+}
+
+/// What a room adds around the meshes it places: its decals and its light.
+#[derive(Default)]
+pub struct Room<'a> {
+    pub decals: &'a [Decal],
+    pub lighting: Option<&'a Arc<lighting::Lighting>>,
 }
 
 /// A picture laid on whatever lies inside a box: the box as rows acting on a point of the unit cube (its third axis the one
@@ -1161,18 +1169,18 @@ impl MeshPreview {
 
     /// The mesh as `motion` moves it, with its bones drawn over it when asked; the camera still frames the bind pose.
     pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_all(ui, id, mesh, motion, &[], &[], state, materials, wanted);
+        Self::show_all(ui, id, mesh, motion, &[], &Room::default(), state, materials, wanted);
     }
 
     /// The mesh with other still models standing around it, each at its places. Only the graphics card draws those;
     /// the software picture and picking see the mesh alone.
     #[allow(clippy::too_many_arguments)]
-    pub fn show_placed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, placed: &[Placed], decals: &[Decal], state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_all(ui, id, mesh, None, placed, decals, state, materials, wanted);
+    pub fn show_placed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, placed: &[Placed], room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+        Self::show_all(ui, id, mesh, None, placed, room, state, materials, wanted);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn show_all(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, placed: &[Placed], decals: &[Decal], state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+    fn show_all(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, placed: &[Placed], room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
         let pose = motion.and_then(|m| m.pose).filter(|_| mesh.is_skinned());
@@ -1315,7 +1323,12 @@ impl MeshPreview {
             .collect();
         let hidden = |tri: usize| shape_materials.get(shape_of(tri)).copied().flatten().is_some_and(|m| m.hidden);
         if state.gpu {
-            let key = look(state.light[0], state.light[1], state.z_up).map(|axis| -axis);
+            // A room with an environment is lit from where its `.env` puts the light; the preview's own light turns otherwise.
+            let lighting = room.lighting.filter(|_| state.z_up);
+            let key = match lighting {
+                Some(lighting) => lighting.env.toward_light(),
+                None => look(state.light[0], state.light[1], state.z_up).map(|axis| -axis),
+            };
             let fill = norm([0, 1, 2].map(|i| -fwd[i] + right[i] * 0.6 + up[i] * 0.15));
             let reach = (0..3).map(|k| (high[k] - low[k]).powi(2)).sum::<f32>().sqrt().max(1.0) * 0.55;
             let shown = match state.shape.filter(|s| *s < mesh.shapes.len()) {
@@ -1370,7 +1383,8 @@ impl MeshPreview {
                     .filter(|p| !p.at.is_empty() && !p.mesh.indices.is_empty())
                     .map(|p| gpu::Extra { mesh: p.mesh, draws: extra_draws(p.mesh, state.textured, lit, dark, materials, wanted), placed: p.at })
                     .collect(),
-                decals: decal_draws(decals, state.textured, materials, wanted),
+                decals: decal_draws(room.decals, state.textured, materials, wanted),
+                lighting: lighting.cloned(),
             };
             if gpu::draw(&painter, view) {
                 if state.bones {

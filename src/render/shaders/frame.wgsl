@@ -1,4 +1,4 @@
-// What every pass of one picture reads: the camera, the lights, the floor and the shadow map. Group 0.
+// What every pass of one picture reads: the camera, the lights, the floor, the shadow map and the area's cubes. Group 0.
 
 struct Frame {
     // World to clip space, depth 0 to 1.
@@ -26,6 +26,16 @@ struct Frame {
     wire: vec4<f32>,
     // Screen (x, y from -1 to 1, depth from 0 to 1) back to the world: the inverse of `clip`.
     unclip: mat4x4<f32>,
+    // The key light's and the fill light's intensity: the area's directional light and none, or the preview's own two.
+    key_light: vec4<f32>,
+    fill_light: vec4<f32>,
+    // The area's environment: its cubes' brightness, how much of the direct light comes back through them, the specular
+    // cube's last mip, and 1 when there are cubes to read (the preview's sky and ground stand in otherwise).
+    environment: vec4<f32>,
+    // The cosine and sine of the cubes' turn about the up axis.
+    cube_turn: vec4<f32>,
+    // x: the power the ambient occlusion is raised to.
+    occlusion: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

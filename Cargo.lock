@@ -1968,6 +1968,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "env_logger",
+ "half",
  "hound",
  "iced-x86",
  "image",

@@ -18,6 +18,7 @@ pub(super) const BIND_POSE: u64 = u64::MAX;
 pub(super) const IDENTITY: Mat4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
 /// One run of triangles drawn with one material.
+#[derive(Clone)]
 pub(super) struct Draw {
     pub first: usize,
     pub count: usize,
@@ -87,6 +88,8 @@ pub(super) struct View<'a> {
     /// Other still models drawn with this one, each as many times as it has places.
     pub extras: Vec<Extra<'a>>,
     pub decals: Vec<DecalDraw>,
+    /// The area's light and environment cubes, in place of the preview's own lights.
+    pub lighting: Option<Arc<super::lighting::Lighting>>,
 }
 
 /// Floats per decal on the card: the box's axes and centre, the rows that take a world point into the box, then its piece
@@ -160,6 +163,7 @@ pub(super) struct Scene {
     /// The bone matrices of this pose, when the card skins the first batch's mesh.
     pub bones: Option<Vec<Mat4>>,
     pub decals: Vec<DecalDraw>,
+    pub lighting: Option<Arc<super::lighting::Lighting>>,
 }
 
 pub(super) struct Geometry {
@@ -266,6 +270,7 @@ pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> S
         effects: view.effects,
         bones: view.skinning.map(|m| m.to_vec()),
         decals: view.decals,
+        lighting: view.lighting,
     }
 }
 

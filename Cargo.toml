@@ -19,6 +19,7 @@ egui = "0.38"
 egui_extras = { version = "0.38", features = ["all_loaders"] }
 image = { version = "0.25", features = ["dds", "webp", "png", "jpeg", "bmp"] }
 image_dds = "0.7"
+half = "2"
 ddsfile = "0.5"
 memmap2 = "0.9"
 byteorder = "1.5"

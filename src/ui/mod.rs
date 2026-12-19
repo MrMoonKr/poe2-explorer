@@ -125,6 +125,17 @@ pub fn run() -> eframe::Result<()> {
             .with_decorations(false)
             .with_resizable(true)
             .with_icon(load_icon()),
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(eframe::egui_wgpu::WgpuSetupCreateNew {
+                device_descriptor: std::sync::Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
+                    label: Some("egui wgpu device"),
+                    required_limits: crate::render::device_limits(adapter),
+                    ..Default::default()
+                }),
+                ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+            }),
+            ..Default::default()
+        },
         ..Default::default()
     };
     

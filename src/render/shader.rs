@@ -28,13 +28,15 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("effect", include_str!("shaders/effect.wgsl")),
     ("particle", include_str!("shaders/particle.wgsl")),
     ("decal", include_str!("shaders/decal.wgsl")),
+    ("occlusion", include_str!("shaders/occlusion.wgsl")),
+    ("bloom", include_str!("shaders/bloom.wgsl")),
     ("particle_sim", include_str!("shaders/particle_sim.wgsl")),
     ("particle_sort", include_str!("shaders/particle_sort.wgsl")),
 ];
 
 /// Shaders the renderer compiles on their own, as opposed to files only ever pulled into others.
 #[cfg(test)]
-pub const ENTRY_POINTS: &[&str] = &["mesh", "shadow", "ground", "backdrop", "present", "effect", "particle_sim", "particle_sort", "decal"];
+pub const ENTRY_POINTS: &[&str] = &["mesh", "shadow", "ground", "backdrop", "present", "effect", "particle_sim", "particle_sort", "decal", "occlusion", "bloom"];
 
 fn source(name: &str) -> Option<&'static str> {
     LIBRARY.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)
@@ -144,6 +146,7 @@ mod tests {
         for defines in [&["MULTISAMPLED"][..], &["MULTIPLY"], &["MULTIPLY", "MULTISAMPLED"]] {
             check("decal", defines).unwrap_or_else(|e| panic!("decal {:?}:\n{}", defines, e));
         }
+        check("occlusion", &["MULTISAMPLED"]).unwrap_or_else(|e| panic!("occlusion (multisampled):\n{}", e));
     }
 
     #[test]

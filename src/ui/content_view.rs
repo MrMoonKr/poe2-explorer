@@ -2383,13 +2383,14 @@ impl ContentView {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let (index, steam, path) = (index.clone(), self.steam_loader.clone(), path.to_string());
+        let schema = self.dat_viewer.schema.clone();
         std::thread::spawn(move || {
             let one = |p: &str| -> Option<Vec<u8>> {
                 let fi = find_file_info_by_path(&index, p)?;
                 extract_bundle_file_sync(fi, &index, reader.as_deref(), steam.as_ref())
             };
             let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_deref(), steam.as_ref());
-            let files = crate::ui::hideout_viewer::Files { one: &one, many: &many };
+            let files = crate::ui::hideout_viewer::Files { one: &one, many: &many, schema: schema.as_ref() };
             let built = if path.to_ascii_lowercase().ends_with(".tdt") {
                 crate::ui::hideout_viewer::Hideout::tile(&path, &files)
             } else {
@@ -3057,7 +3058,7 @@ impl<D, T> Background<D, T> {
 }
 
 /// What each material gives the 3D preview: its colour texture and its surface map, decoded.
-fn fetch_mesh_textures(
+pub(crate) fn fetch_mesh_textures(
     reader: Option<&GgpkReader>,
     index: &crate::bundles::index::Index,
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,

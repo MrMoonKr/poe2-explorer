@@ -42,6 +42,19 @@ pub fn samples(adapter: &wgpu::Adapter, formats: &[wgpu::TextureFormat], wanted:
 }
 
 /// Column-major matrix from OpenGL's clip space (depth -1 to 1) to wgpu's (depth 0 to 1).
+/// What the device is asked for: egui's own limits, with buffers as large as the adapter allows. A hideout's ground runs
+/// to millions of vertices, past the 256 MiB a buffer may otherwise hold.
+pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let base = if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
+    let offered = adapter.limits();
+    wgpu::Limits {
+        max_texture_dimension_2d: 8192.min(offered.max_texture_dimension_2d),
+        max_buffer_size: offered.max_buffer_size.max(base.max_buffer_size),
+        max_storage_buffer_binding_size: offered.max_storage_buffer_binding_size.max(base.max_storage_buffer_binding_size),
+        ..base
+    }
+}
+
 /// The inverse of a 4×4 matrix, or `None` where it has none.
 pub fn invert(m: [f32; 16]) -> Option<[f32; 16]> {
     let a: [f64; 16] = m.map(f64::from);

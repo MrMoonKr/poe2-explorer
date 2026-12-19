@@ -18,6 +18,8 @@ pub type Bytes = Option<Vec<u8>>;
 pub struct Files<'a> {
     pub one: &'a dyn Fn(&str) -> Bytes,
     pub many: &'a dyn Fn(&[String]) -> Vec<Bytes>,
+    /// The game tables' layout, to find the room's `.env` the way the game does; without it the folder's name is matched.
+    pub schema: Option<&'a crate::dat::schema::Schema>,
 }
 
 /// Each placed tile's `.tgm` cells and where they sit in it, by tile.
@@ -36,6 +38,8 @@ pub struct Hideout {
     pub doodads: Vec<DoodadSet>,
     /// The room's decals, each a piece of its atlas laid on the ground below it.
     pub decals: Vec<Decal>,
+    /// The room's light, from its `.env`.
+    pub lighting: Option<std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>>,
     /// What could not be drawn, a sentence each.
     pub left_out: Vec<String>,
 }
@@ -114,13 +118,14 @@ impl Lie {
 impl Hideout {
     /// The hideout whose `.hideout` decoration file is at `path`, built by its folder's `master.tsi`.
     pub fn load(path: &str, files: &Files) -> Self {
-        let name = (files.one)(path)
+        let json = (files.one)(path)
             .map(|b| crate::parsers::utils::decode_text_lossy(&b))
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok())
-            .and_then(|json| json["hideout_name"].as_str().map(str::to_string))
-            .unwrap_or_else(|| file_name(path));
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')).ok());
+        let name = json.as_ref().and_then(|json| json["hideout_name"].as_str().map(str::to_string)).unwrap_or_else(|| file_name(path));
+        let hash = json.as_ref().and_then(|json| json["hideout_hash"].as_u64()).and_then(|h| u16::try_from(h).ok());
         let folder = &path[..path.rfind('/').map_or(0, |i| i + 1)];
         let mut hideout = Hideout { name, ..Self::empty() };
+        hideout.light(hash, folder, files);
         match Self::room_and_tiles(folder, files) {
             Ok((room, arm, candidates)) => {
                 hideout.room = Some(room);
@@ -136,7 +141,7 @@ impl Hideout {
 
     /// Nothing placed yet, for a note to go in.
     pub fn empty() -> Self {
-        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), decals: Vec::new(), left_out: Vec::new() }
+        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), decals: Vec::new(), lighting: None, left_out: Vec::new() }
     }
 
     /// The tile at `path` alone.
@@ -367,6 +372,25 @@ fn decal_blend(material: &str, files: &Files) -> (bool, bool) {
 }
 
 impl Hideout {
+    /// The room's `.env` and its cubes, found through the game's tables or by the folder's name.
+    fn light(&mut self, hash: Option<u16>, folder: &str, files: &Files) {
+        let one = |p: &str| (files.one)(p);
+        let name = folder.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        let Some(path) = crate::parsers::env::environment_path(hash, name, files.schema, &one) else {
+            self.left_out.push("No environment (.env) was found for this room, so the preview's own lights stand in.".to_string());
+            return;
+        };
+        match crate::ui::mesh_preview::lighting::Lighting::load(&crate::ui::links::normalize(&path), &one) {
+            Some(lighting) => {
+                if lighting.diffuse.is_none() || lighting.specular.is_none() {
+                    self.left_out.push(format!("{} names cubes this view cannot read.", file_name(&lighting.path)));
+                }
+                self.lighting = Some(std::sync::Arc::new(lighting));
+            }
+            None => self.left_out.push(format!("{} cannot be read.", file_name(&path))),
+        }
+    }
+
     /// Lays each of the room's decals on the ground, a piece of its atlas picked by its tag.
     fn place_decals(&mut self, arm: &ArmFile, files: &Files) {
         if arm.decals.is_empty() {
@@ -595,7 +619,7 @@ impl HideoutViewer {
         match &hideout.ground {
             Some(ground) => {
                 let placed: Vec<Placed> = hideout.doodads.iter().map(|d| Placed { mesh: &d.mesh, at: &d.placed }).collect();
-                MeshPreview::show_placed(ui, id, ground, &placed, &hideout.decals, preview, materials, wanted)
+                MeshPreview::show_placed(ui, id, ground, &placed, &crate::ui::mesh_preview::Room { decals: &hideout.decals, lighting: hideout.lighting.as_ref() }, preview, materials, wanted)
             }
             None => {
                 ui.add_space(8.0);
@@ -757,11 +781,13 @@ mod tests {
         let (reader, steam, index) = crate::parsers::real_install();
         let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
         let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_ref(), steam.as_ref());
-        let files = Files { one: &one, many: &many };
+        let schema: Option<crate::dat::schema::Schema> = std::fs::read_to_string(crate::settings::AppSettings::get_app_data_dir().join("schema.min.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let files = Files { one: &one, many: &many, schema: schema.as_ref() };
         let mut paths: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.ends_with(".hideout")).collect();
         paths.sort();
         let (mut drawn, mut triangles, mut doodads, mut decals) = (0, 0, 0, 0);
         let (mut widths, mut turns, mut multiplying, mut lit) = (Vec::new(), Vec::new(), 0, 0);
+        let (mut lit_rooms, mut cubes) = (0, 0);
         for path in &paths {
             let started = std::time::Instant::now();
             let hideout = Hideout::load(path, &files);
@@ -779,6 +805,12 @@ mod tests {
             }
             doodads += copies;
             decals += hideout.decals.len();
+            if let Some(lighting) = &hideout.lighting {
+                lit_rooms += 1;
+                cubes += (lighting.diffuse.is_some() && lighting.specular.is_some()) as usize;
+                let env = &lighting.env;
+                println!("    {} light {:?} phi {:.2} theta {:.2} env {:.2} exposure {:.2}", lighting.path, env.light, env.phi, env.theta, env.env_brightness, env.exposure);
+            }
             for decal in &hideout.decals {
                 assert!(decal.to_world.iter().flatten().all(|v| v.is_finite()), "{}", decal.material);
                 let [x, y, ..] = decal.to_world[0];
@@ -808,6 +840,7 @@ mod tests {
         println!("decal widths: {}", spread(&mut widths));
         println!("decal turns: {}", spread(&mut turns));
         println!("{} decals multiply, {} take the light", multiplying, lit);
+        println!("{} of {} hideouts have an environment, {} with both cubes", lit_rooms, paths.len(), cubes);
         assert!(drawn * 10 >= paths.len() * 9, "{drawn} of {}", paths.len());
     }
 }

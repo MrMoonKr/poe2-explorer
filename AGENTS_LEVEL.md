@@ -184,10 +184,16 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
 
 가정: `scale`은 데칼의 한 변 길이(월드 단위), `rotation`은 라디안입니다. 실제 데이터(데칼이 있는 은신처 7곳, 174개)에서 너비 75~250(중앙값 153, 타일 하나가 250), 회전 -3.05~3.14라서 맞아 보이지만 게임 화면과는 아직 비교하지 않았습니다. 107개가 곱하기, 67개가 빛을 받습니다.
 
+### 6. 빛: `light`
+
+1. `.hideout`의 `hideout_hash`로 `WorldAreas`(`HASH16`) → `Environments` → `Base_ENVFile`을 따라 `.env`를 찾습니다(`parsers::env::environment_path`). 스키마(`Files::schema`)가 없으면 `metadata/environmentsettings/hideout{폴더}.env`, `{폴더}hideout.env`, `{폴더}.env` 순으로 찾습니다.
+2. `.env`와 그것이 가리키는 확산·스페큘러 큐브를 읽어 `Hideout::lighting`에 둡니다(`mesh_preview::lighting::Lighting`). 그리는 쪽은 [AGENTS_SHADER.md](AGENTS_SHADER.md)의 7단계에 있습니다.
+3. 찾지 못하거나 큐브를 못 읽으면 "Left out"에 적고 미리보기 빛으로 그립니다.
+
 ### 실데이터 확인
 
 ```
 cargo test --release hideouts_real_data -- --ignored --nocapture
 ```
 
-설정된 설치본의 `.hideout`을 모두 빌드해 은신처마다 슬롯 수, 삼각형 수, 두대드·데칼 수, 시간, "Left out"을 출력하고, 끝에 데칼 너비·회전 분포를 출력합니다. 90% 이상이 지면을 그려야 통과합니다.
+설정된 설치본의 `.hideout`을 모두 빌드해 은신처마다 슬롯 수, 삼각형 수, 두대드·데칼 수, 시간, "Left out"을 출력하고, 끝에 데칼 너비·회전 분포와 `.env`를 찾은 은신처 수를 출력합니다(2026-12-19: 93개 모두, 큐브 둘까지). 90% 이상이 지면을 그려야 통과합니다.

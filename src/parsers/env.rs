@@ -1,0 +1,201 @@
+//! `.env` environment settings: the light, the environment cubes and the camera's exposure an area is drawn with.
+//!
+//! The file is JSON (sometimes behind a header line). Only what the renderer uses is read; every value has the
+//! default the game's own blank environment would give when its key is left out.
+
+use serde_json::Value;
+
+/// What an area's `.env` says about how it is lit and shown.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Environment {
+    /// The directional light's colour times its multiplier, in linear light.
+    pub light: [f32; 3],
+    /// The directional light's angles: `theta` around the up axis, `phi` from straight down (+z), so a light above the
+    /// ground has `phi` past a quarter turn. Real files keep `phi` near 2 (25 to 48 degrees above the horizon) and turn
+    /// `theta` all the way round, which is what tells the two apart.
+    pub phi: f32,
+    pub theta: f32,
+    pub shadows: bool,
+    /// The environment cubes the ambient and reflected light come from, and how bright they are.
+    pub diffuse_cube: Option<String>,
+    pub specular_cube: Option<String>,
+    pub env_brightness: f32,
+    /// How much of the directional light also comes back from the environment.
+    pub direct_light_env_ratio: f32,
+    /// The turn of the cubes around the up axis.
+    pub cube_turn: f32,
+    /// What the picture is multiplied by before it is shown.
+    pub exposure: f32,
+    /// The colour-grading table the area's picture is put through.
+    pub grading: Option<String>,
+    /// The power the ambient occlusion is raised to (`global_illumination.ambient_occlusion_power`; the game's shader
+    /// raises it to 3 and so does every file that names it near that).
+    pub occlusion_power: f32,
+    /// The bloom (`post_processing.hdr_bloom_*`): what is over the cutoff blooms by the intensity, and the radius weighs
+    /// each wider mip over the one before. Few files name these; the defaults are a guess, the engine's own unknown.
+    pub bloom_cutoff: f32,
+    pub bloom_intensity: f32,
+    pub bloom_radius: f32,
+    /// What the picture is multiplied by before the bloom is added.
+    pub original_intensity: f32,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            light: [0.0; 3],
+            phi: 0.0,
+            theta: 0.0,
+            shadows: false,
+            diffuse_cube: None,
+            specular_cube: None,
+            env_brightness: 1.0,
+            direct_light_env_ratio: 0.0,
+            cube_turn: 0.0,
+            exposure: 1.0,
+            grading: None,
+            occlusion_power: 3.0,
+            bloom_cutoff: 1.0,
+            bloom_intensity: 1.0,
+            bloom_radius: 1.0,
+            original_intensity: 1.0,
+        }
+    }
+}
+
+fn float(v: Option<&Value>, default: f32) -> f32 {
+    v.and_then(Value::as_f64).map_or(default, |f| f as f32)
+}
+
+fn colour(v: Option<&Value>) -> Option<[f32; 3]> {
+    let a = v?.as_array()?;
+    let c = |i: usize| a.get(i).and_then(Value::as_f64).map(|f| f as f32);
+    Some([c(0)?, c(1)?, c(2)?])
+}
+
+fn path(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string())
+}
+
+impl Environment {
+    pub fn parse(text: &str) -> Option<Self> {
+        let body = crate::parsers::utils::split_json_body(text).map_or(text, |(_, body)| body);
+        let doc: Value = serde_json::from_str(body).ok()?;
+        let mut env = Environment::default();
+        if let Some(light) = doc.get("directional_light") {
+            let multiplier = float(light.get("multiplier"), 1.0);
+            env.light = colour(light.get("colour")).unwrap_or([1.0; 3]).map(|c| c * multiplier);
+            env.phi = float(light.get("phi"), 0.0);
+            env.theta = float(light.get("theta"), 0.0);
+            env.shadows = light.get("shadows_enabled").and_then(Value::as_bool).unwrap_or(false);
+        }
+        if let Some(mapping) = doc.get("environment_mapping") {
+            env.diffuse_cube = path(mapping.get("diffuse_cube"));
+            env.specular_cube = path(mapping.get("specular_cube"));
+            env.env_brightness = float(mapping.get("env_brightness"), 1.0);
+            env.direct_light_env_ratio = float(mapping.get("direct_light_env_ratio"), 0.0);
+            env.cube_turn = float(mapping.get("hor_angle"), 0.0);
+        }
+        env.exposure = float(doc.pointer("/camera/exposure"), 1.0);
+        env.grading = path(doc.pointer("/post_transform/texture"));
+        env.occlusion_power = float(doc.pointer("/global_illumination/ambient_occlusion_power"), env.occlusion_power);
+        if let Some(post) = doc.get("post_processing") {
+            env.bloom_cutoff = float(post.get("hdr_bloom_cutoff"), env.bloom_cutoff);
+            env.bloom_intensity = float(post.get("hdr_bloom_intensity"), env.bloom_intensity);
+            env.bloom_radius = float(post.get("hdr_bloom_radius"), env.bloom_radius);
+            env.original_intensity = float(post.get("original_intensity"), env.original_intensity);
+        }
+        Some(env)
+    }
+
+    /// The direction toward the light, with up being -z as in every room.
+    pub fn toward_light(&self) -> [f32; 3] {
+        let (sp, cp) = self.phi.sin_cos();
+        let (st, ct) = self.theta.sin_cos();
+        [sp * ct, sp * st, cp]
+    }
+}
+
+/// The `.env` an area is drawn with: through the game's tables when the schema is at hand (the hideout's hash is a
+/// world area's `HASH16`, whose `Environment` names the file), else by the hideout folder's name.
+pub fn environment_path(hash: Option<u16>, folder: &str, schema: Option<&crate::dat::schema::Schema>, one: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<String> {
+    if let (Some(hash), Some(schema)) = (hash, schema) {
+        let source = |p: &str| one(p);
+        let reader = crate::dat::relational::RelationalReader::new(&source, schema, true);
+        if let Some(areas) = reader.table("WorldAreas") {
+            let found = areas.rows().find(|row| row.opt_int("HASH16") == Some(hash as i64)).and_then(|row| reader.deref(row, "Environment"));
+            if let Some(env) = found {
+                let file = env.row().string("Base_ENVFile");
+                if !file.trim().is_empty() {
+                    return Some(file.trim().to_string());
+                }
+            }
+        }
+    }
+    let folder = folder.to_ascii_lowercase();
+    [format!("hideout{folder}.env"), format!("{folder}hideout.env"), format!("{folder}.env")]
+        .into_iter()
+        .map(|name| format!("metadata/environmentsettings/{name}"))
+        .find(|p| one(p).is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_environment_reads_its_light_cubes_and_exposure() {
+        let text = r#"{
+          "directional_light": { "shadows_enabled": true, "colour": [0.5, 0.25, 0.125], "multiplier": 4.0, "phi": 2.0, "theta": 0.5 },
+          "environment_mapping": { "diffuse_cube": "Art/a_diffuse.dds", "specular_cube": "", "env_brightness": 0.3, "hor_angle": 1.57 },
+          "camera": { "exposure": 1.25 },
+          "post_transform": { "texture": "Metadata/x.env.post.dds" },
+          "post_processing": { "hdr_bloom_cutoff": 0.2, "hdr_bloom_radius": 1.5 }
+        }"#;
+        let env = Environment::parse(text).unwrap();
+        assert_eq!(env.light, [2.0, 1.0, 0.5]);
+        assert!(env.shadows);
+        assert_eq!(env.diffuse_cube.as_deref(), Some("Art/a_diffuse.dds"));
+        assert_eq!(env.specular_cube, None);
+        assert_eq!((env.env_brightness, env.exposure, env.cube_turn), (0.3, 1.25, 1.57));
+        assert_eq!(env.grading.as_deref(), Some("Metadata/x.env.post.dds"));
+        assert_eq!((env.bloom_cutoff, env.bloom_intensity, env.bloom_radius, env.occlusion_power), (0.2, 1.0, 1.5, 3.0));
+        let up = env.toward_light();
+        assert!(up[2] < 0.0 && (up.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
+        assert_eq!(Environment::parse("{}").unwrap(), Environment::default());
+    }
+
+    /// Every `.env` of the install reads, and its values are told in sums, so the angle and brightness ranges show.
+    #[test]
+    #[ignore = "needs the game files"]
+    fn environments_real_data() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let mut paths: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.starts_with("metadata/environmentsettings/") && p.ends_with(".env")).collect();
+        paths.sort();
+        let files = crate::bundles::extract::extract_many(&paths, &index, reader.as_ref(), steam.as_ref());
+        let mut envs = Vec::new();
+        for (path, bytes) in paths.iter().zip(files) {
+            let Some(bytes) = bytes else { continue };
+            match Environment::parse(&crate::parsers::utils::decode_text_lossy(&bytes)) {
+                Some(env) => envs.push((path.clone(), env)),
+                None => println!("unread: {path}"),
+            }
+        }
+        let spread = |mut values: Vec<f32>| {
+            values.sort_by(f32::total_cmp);
+            let at = |q: f32| values.get(((values.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(f32::NAN);
+            format!("least {:.3}, quartiles {:.3} {:.3} {:.3}, most {:.3}", at(0.0), at(0.25), at(0.5), at(0.75), at(1.0))
+        };
+        println!("{} of {} read", envs.len(), paths.len());
+        println!("theta: {}", spread(envs.iter().map(|(_, e)| e.theta).collect()));
+        println!("phi: {}", spread(envs.iter().map(|(_, e)| e.phi).collect()));
+        println!("light brightness: {}", spread(envs.iter().map(|(_, e)| e.light.iter().sum::<f32>() / 3.0).collect()));
+        println!("env brightness: {}", spread(envs.iter().map(|(_, e)| e.env_brightness).collect()));
+        println!("exposure: {}", spread(envs.iter().map(|(_, e)| e.exposure).collect()));
+        println!("with a diffuse cube {}, a specular cube {}, grading {}", envs.iter().filter(|(_, e)| e.diffuse_cube.is_some()).count(), envs.iter().filter(|(_, e)| e.specular_cube.is_some()).count(), envs.iter().filter(|(_, e)| e.grading.is_some()).count());
+        for (path, env) in envs.iter().filter(|(p, _)| p.contains("hideout")).take(12) {
+            println!("{path}: theta {:.2} phi {:.2} light {:?} env {:.2} exposure {:.2} {:?}", env.theta, env.phi, env.light, env.env_brightness, env.exposure, env.diffuse_cube);
+        }
+        assert!(envs.len() * 10 >= paths.len() * 9);
+    }
+}

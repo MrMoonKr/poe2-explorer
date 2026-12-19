@@ -1,15 +1,56 @@
-// The preview's lights stand in for an area's: a warm key that casts the shadow, a cool fill, and the sky above and the ground below.
+// The light of a scene: the key light (with its shadow) and the fill as `frame` gives them, and the area's environment cubes,
+// as the game's AddDiffuseEnvironmentLight and AddSpecularEnvironmentLight read them (shaders/renderer/lighting.ffx).
+// With no area around the picture, the preview's sky above and ground below stand in for the cubes.
 #include "frame"
 #include "shadow_lookup"
 
-const KEY_LIGHT = vec3<f32>(1.7, 1.65, 1.56);
-const FILL_LIGHT = vec3<f32>(0.37, 0.4, 0.45);
+@group(0) @binding(3) var diffuse_cube: texture_cube<f32>;
+@group(0) @binding(4) var specular_cube: texture_cube<f32>;
+@group(0) @binding(5) var cube_sampler: sampler;
+
 const SKY = vec3<f32>(0.44, 0.47, 0.52);
 const EARTH = vec3<f32>(0.17, 0.16, 0.15);
+const PI = 3.14159265;
 
 // The light reaching a surface from the sky in direction `dir`, the stand-in for the area's diffuse cube.
 fn sky_light(dir: vec3<f32>) -> vec3<f32> {
     return mix(EARTH, SKY, dot(dir, frame.up.xyz) * 0.5 + 0.5);
+}
+
+fn has_environment() -> bool {
+    return frame.environment.w > 0.5;
+}
+
+// A room's direction as its cubes are laid out: the room's up is -z and a cube's is +y (the game's cubes are brightest
+// on +y), turned by the environment's angle about up. Which way round the turn goes is not yet checked against the game.
+fn cube_dir(d: vec3<f32>) -> vec3<f32> {
+    let c = frame.cube_turn.x;
+    let s = frame.cube_turn.y;
+    return vec3<f32>(d.x * c - d.y * s, -d.z, d.x * s + d.y * c);
+}
+
+// How bright the cubes are, with `direct` (the direct light the surface takes) coming back through them by the ratio.
+fn environment_brightness(direct: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(frame.environment.x) + direct * frame.environment.y;
+}
+
+// The ambient light on a surface facing `normal`.
+fn ambient_light(normal: vec3<f32>, direct: vec3<f32>) -> vec3<f32> {
+    if (has_environment()) {
+        return textureSampleLevel(diffuse_cube, cube_sampler, cube_dir(normal), 0.0).rgb * environment_brightness(direct);
+    }
+    return sky_light(normal);
+}
+
+// The environment reflected along `reflected` by a surface of `roughness`: the specular cube's mip by GetRoughnessMipGGX.
+fn reflected_light(reflected: vec3<f32>, normal: vec3<f32>, roughness: f32, direct: vec3<f32>) -> vec3<f32> {
+    if (has_environment()) {
+        let size = f32(textureDimensions(specular_cube).x);
+        let alpha = max(roughness * roughness, 1e-4);
+        let mip = clamp(log2(size * alpha / (PI * 0.5)), 0.0, frame.environment.z);
+        return textureSampleLevel(specular_cube, cube_sampler, cube_dir(reflected), mip).rgb * environment_brightness(direct);
+    }
+    return mix(sky_light(reflected), sky_light(normal), roughness);
 }
 
 // The diffuse light on a surface with no specular of its own (a particle, a decal): Lambert from the key light where its
@@ -20,10 +61,10 @@ fn diffuse_light(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
         normal = n * sign(dot(n, normal) + 1e-20);
     }
     normal = normalize(normal);
-    var direct = FILL_LIGHT * max(dot(normal, frame.fill.xyz), 0.0);
+    var direct = frame.fill_light.rgb * max(dot(normal, frame.fill.xyz), 0.0);
     let key = dot(normal, frame.key.xyz);
     if (key > 0.0) {
-        direct += KEY_LIGHT * key * light_reaching(world);
+        direct += frame.key_light.rgb * key * light_reaching(world);
     }
-    return direct + sky_light(normal);
+    return direct + ambient_light(normal, direct);
 }

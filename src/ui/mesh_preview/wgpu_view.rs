@@ -7,7 +7,17 @@
 use super::gpu::{self, Batch, EffectScene, Scene, MOVING};
 use crate::parsers::model::pose::Mat4;
 use std::collections::HashMap;
+use super::lighting::{Cube, Lighting};
 use super::{Material, MeshTexture};
+
+/// Whether two optional lightings are the same one.
+fn same(a: &Option<Arc<Lighting>>, b: &Option<Arc<Lighting>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
 use crate::render::{self, targets::SceneTargets, wgpu, PipelineParts, DEPTH_FORMAT, SCENE_FORMAT};
 use crate::ui::effects::look::{Bend, Blend, MAX_LAYERS, MAX_TEXTURES};
 use crate::ui::effects::sim::{INSTANCE, PARTICLE, PHYSICS, VERTEX};
@@ -178,6 +188,41 @@ struct FrameUniform {
     backdrop_bottom: [f32; 4],
     wire: [f32; 4],
     unclip: [f32; 16],
+    key_light: [f32; 4],
+    fill_light: [f32; 4],
+    environment: [f32; 4],
+    cube_turn: [f32; 4],
+    occlusion: [f32; 4],
+}
+
+/// The preview's own lights, for a picture with no area around it: a warm key that casts the shadow and a cool fill.
+const KEY_LIGHT: [f32; 3] = [1.7, 1.65, 1.56];
+const FILL_LIGHT: [f32; 3] = [0.37, 0.4, 0.45];
+
+/// What `present.wgsl` reads: what the picture is multiplied by before its tone curve.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PresentUniform {
+    exposure: [f32; 4],
+    bloom: [f32; 4],
+}
+
+/// What `bloom.wgsl` reads: the cutoff and the intensity.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BloomUniform {
+    cut: [f32; 4],
+}
+
+impl PresentUniform {
+    /// `mips`: how many the bloom's chain has.
+    fn new(scene: &Scene, mips: usize) -> Self {
+        // As ApplyToneMapping in postprocessuber.hlsl does for PoE 2: an exposure below 1 leaves the picture as it is.
+        let env = scene.lighting.as_ref().map(|l| &l.env);
+        let exposure = env.map_or(1.0, |e| e.exposure.max(1.0));
+        let bloom = env.map_or([0.0; 4], |e| [0.0, e.bloom_radius.max(0.0), e.original_intensity, mips as f32]);
+        Self { exposure: [exposure, 0.0, 0.0, 0.0], bloom }
+    }
 }
 
 /// One draw's settings, as `material.wgsl` reads them.
@@ -206,7 +251,18 @@ impl FrameUniform {
         let ground = &scene.ground;
         let (top, bottom) = if scene.dark { ([0.125, 0.13, 0.165], [0.06, 0.06, 0.075]) } else { ([0.975, 0.975, 0.99], [0.87, 0.87, 0.9]) };
         let clip = render::depth_zero_to_one(scene.clip);
+        let lighting = scene.lighting.as_ref();
+        let cubes = lighting.and_then(|l| Some((l.diffuse.as_ref()?, l.specular.as_ref()?)));
+        let (sin, cos) = lighting.map_or(0.0, |l| l.env.cube_turn).sin_cos();
         Self {
+            key_light: with(lighting.map_or(KEY_LIGHT, |l| l.env.light), 0.0),
+            fill_light: with(if lighting.is_some() { [0.0; 3] } else { FILL_LIGHT }, 0.0),
+            environment: match (lighting, cubes) {
+                (Some(l), Some((_, specular))) => [l.env.env_brightness, l.env.direct_light_env_ratio, (specular.levels.len() as f32 - 1.0).max(0.0), 1.0],
+                _ => [1.0, 0.0, 0.0, 0.0],
+            },
+            cube_turn: [cos, sin, 0.0, 0.0],
+            occlusion: [lighting.map_or(3.0, |l| l.env.occlusion_power), 0.0, 0.0, 0.0],
             clip,
             unclip: render::invert(clip).unwrap_or([0.0; 16]),
             light_clip: render::depth_zero_to_one(scene.light_clip),
@@ -505,6 +561,12 @@ struct Slot {
     draws_group: wgpu::BindGroup,
     capacity: usize,
     present: Option<wgpu::BindGroup>,
+    present_settings: wgpu::Buffer,
+    bloom_settings: wgpu::Buffer,
+    /// Each step of the bloom's chain: what it reads, rebuilt with the targets.
+    bloom_groups: Option<Vec<wgpu::BindGroup>>,
+    /// The lighting whose cubes `frame_group` binds; none for the preview's own.
+    frame_lighting: Option<Arc<Lighting>>,
     /// The picture behind the effects and its depth, rebuilt with the targets.
     inputs: Option<wgpu::BindGroup>,
     cards: Stream,
@@ -542,6 +604,11 @@ struct Pipelines {
     effects: [[wgpu::RenderPipeline; 3]; 2],
     /// Decals, by alpha over what is below, or multiplying it.
     decals: [wgpu::RenderPipeline; 2],
+    /// Ambient occlusion from the depth, multiplied into the picture.
+    occlusion: wgpu::RenderPipeline,
+    /// The bloom's cutoff and its steps down the chain.
+    bloom: [wgpu::RenderPipeline; 2],
+    bloom_layout: wgpu::BindGroupLayout,
     /// Particles flown on the card, where it has compute shaders and reads storage buffers while placing vertices.
     flight: Option<FlightPipelines>,
     ground: wgpu::RenderPipeline,
@@ -551,6 +618,9 @@ struct Pipelines {
     shadow_sampler: wgpu::Sampler,
     material_sampler: wgpu::Sampler,
     picture_sampler: wgpu::Sampler,
+    /// Cubes are read linearly and clamped at their edges; an area with none binds `no_cube`.
+    cube_sampler: wgpu::Sampler,
+    no_cube: wgpu::TextureView,
     white: wgpu::TextureView,
     /// The material of a draw that has none: every texture white.
     plain: wgpu::BindGroup,
@@ -652,6 +722,8 @@ struct Preview {
     drawn: u64,
     materials: Vec<(Arc<Material>, GpuMaterial)>,
     effect_textures: Vec<(Arc<Material>, wgpu::TextureView)>,
+    /// The diffuse and specular cubes of the last areas drawn.
+    cubes: Vec<(Arc<Lighting>, [wgpu::TextureView; 2])>,
     slots: Vec<Slot>,
     pass: u64,
     used: usize,
@@ -715,14 +787,33 @@ impl Pipelines {
         let fragment = wgpu::ShaderStages::FRAGMENT;
         let float = wgpu::TextureSampleType::Float { filterable: true };
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
-        let frame_layout = layout("preview frame", &[uniform_entry(0, vertex | fragment, false), texture_entry(1, wgpu::TextureSampleType::Depth), sampler_entry(2, wgpu::SamplerBindingType::Comparison)]);
+        let cube_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: fragment,
+            ty: wgpu::BindingType::Texture { sample_type: float, view_dimension: wgpu::TextureViewDimension::Cube, multisampled: false },
+            count: None,
+        };
+        let frame_layout = layout(
+            "preview frame",
+            &[
+                uniform_entry(0, vertex | fragment, false),
+                texture_entry(1, wgpu::TextureSampleType::Depth),
+                sampler_entry(2, wgpu::SamplerBindingType::Comparison),
+                cube_entry(3),
+                cube_entry(4),
+                sampler_entry(5, wgpu::SamplerBindingType::Filtering),
+            ],
+        );
         let material_layout = layout(
             "preview material",
             &[sampler_entry(0, wgpu::SamplerBindingType::Filtering), texture_entry(1, float), texture_entry(2, float), texture_entry(3, float), texture_entry(4, float)],
         );
         let draw_layout = layout("preview draw", &[uniform_entry(0, fragment, true)]);
         let light_layout = layout("preview light", &[uniform_entry(0, vertex, false)]);
-        let present_layout = layout("preview present", &[texture_entry(0, float), sampler_entry(1, wgpu::SamplerBindingType::Filtering)]);
+        let present_layout = layout(
+            "preview present",
+            &[texture_entry(0, float), sampler_entry(1, wgpu::SamplerBindingType::Filtering), uniform_entry(2, fragment, false), texture_entry(3, float), sampler_entry(4, wgpu::SamplerBindingType::Filtering)],
+        );
         let effect_layout = layout("preview effect", &[uniform_entry(0, fragment, true)]);
         let depth_input = wgpu::BindGroupLayoutEntry {
             binding: 2,
@@ -873,6 +964,45 @@ impl Pipelines {
             )
         };
         let decals = [decal(false)?, decal(true)?];
+        let occlusion_module = render::module(device, "occlusion", if samples > 1 { &["MULTISAMPLED"] } else { &[] })?;
+        let occlusion = render::pipeline(
+            device,
+            PipelineParts {
+                label: "preview occlusion",
+                layout: &pipeline_layout("preview occlusion", &[&frame_layout, &inputs_layout]),
+                module: &occlusion_module,
+                vertex_entry: "vs_screen",
+                fragment_entry: "fs_main",
+                topology: triangles,
+                buffers: &[],
+                target: Some((SCENE_FORMAT, Some(multiply))),
+                depth: None,
+                cull: None,
+                samples,
+            },
+        )?;
+        let bloom_layout = layout("preview bloom", &[texture_entry(0, float), sampler_entry(1, wgpu::SamplerBindingType::Filtering), uniform_entry(2, fragment, false)]);
+        let bloom_pipeline_layout = pipeline_layout("preview bloom", &[&bloom_layout]);
+        let bloom_module = render::module(device, "bloom", &[])?;
+        let bloom_step = |entry: &str| {
+            render::pipeline(
+                device,
+                PipelineParts {
+                    label: "preview bloom",
+                    layout: &bloom_pipeline_layout,
+                    module: &bloom_module,
+                    vertex_entry: "vs_screen",
+                    fragment_entry: entry,
+                    topology: triangles,
+                    buffers: &[],
+                    target: Some((SCENE_FORMAT, None)),
+                    depth: None,
+                    cull: None,
+                    samples: 1,
+                },
+            )
+        };
+        let bloom = [bloom_step("fs_cutoff")?, bloom_step("fs_down")?];
         let flies = skins && state.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) && device.limits().max_storage_buffers_per_shader_stage >= 3;
         let flight = if flies { Some(FlightPipelines::new(device, [&frame_layout, &material_layout, &inputs_layout], &blends, samples)?) } else { None };
 
@@ -903,6 +1033,8 @@ impl Pipelines {
             ..Default::default()
         });
         let picture_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("preview picture"), ..Default::default() });
+        let cube_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("preview cubes"), mag_filter: linear, min_filter: linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
+        let no_cube = cube_view(device, &state.queue, &Cube { size: 1, levels: vec![vec![0u16; 4 * 6]] });
         let white = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("preview white"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -923,6 +1055,9 @@ impl Pipelines {
         let plain = material_group(device, &material_layout, &material_sampler, [&white, &white, &white, &white]);
         Ok(Self {
             decals,
+            occlusion,
+            bloom,
+            bloom_layout,
             flight,
             still,
             skinned,
@@ -942,6 +1077,8 @@ impl Pipelines {
             shadow_sampler,
             material_sampler,
             picture_sampler,
+            cube_sampler,
+            no_cube,
             white,
             plain,
         })
@@ -952,6 +1089,46 @@ fn material_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler
     let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(sampler) }];
     entries.extend(views.iter().enumerate().map(|(i, view)| wgpu::BindGroupEntry { binding: i as u32 + 1, resource: wgpu::BindingResource::TextureView(view) }));
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview material"), layout, entries: &entries })
+}
+
+/// Every pass's group 0: the frame's settings, the shadow map, and the area's diffuse and specular cubes.
+fn frame_group(device: &wgpu::Device, pipelines: &Pipelines, frame: &wgpu::Buffer, cubes: [&wgpu::TextureView; 2]) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("preview frame"),
+        layout: &pipelines.frame_layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pipelines.shadow_map) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipelines.shadow_sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(cubes[0]) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(cubes[1]) },
+            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&pipelines.cube_sampler) },
+        ],
+    })
+}
+
+/// A cube's faces and mips on the card, as half floats.
+fn cube_view(device: &wgpu::Device, queue: &wgpu::Queue, cube: &Cube) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("preview cube"),
+        size: wgpu::Extent3d { width: cube.size, height: cube.size, depth_or_array_layers: 6 },
+        mip_level_count: cube.levels.len().max(1) as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (mip, level) in cube.levels.iter().enumerate() {
+        let side = (cube.size >> mip).max(1);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: mip as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(level),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * 8), rows_per_image: Some(side) },
+            wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 6 },
+        );
+    }
+    texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() })
 }
 
 fn draws_group(device: &wgpu::Device, pipelines: &Pipelines, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
@@ -968,15 +1145,7 @@ fn draws_group(device: &wgpu::Device, pipelines: &Pipelines, buffer: &wgpu::Buff
 impl Slot {
     fn new(device: &wgpu::Device, pipelines: &Pipelines) -> Self {
         let frame = uniform_buffer(device, "preview frame", std::mem::size_of::<FrameUniform>() as u64);
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("preview frame"),
-            layout: &pipelines.frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pipelines.shadow_map) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipelines.shadow_sampler) },
-            ],
-        });
+        let frame_group = frame_group(device, pipelines, &frame, [&pipelines.no_cube, &pipelines.no_cube]);
         let light = uniform_buffer(device, "preview light", 64);
         let light_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("preview light"),
@@ -996,6 +1165,10 @@ impl Slot {
             draws_group,
             capacity,
             present: None,
+            present_settings: uniform_buffer(device, "preview present", std::mem::size_of::<PresentUniform>() as u64),
+            bloom_settings: uniform_buffer(device, "preview bloom", std::mem::size_of::<BloomUniform>() as u64),
+            bloom_groups: None,
+            frame_lighting: None,
             inputs: None,
             cards: Stream::new("preview effect cards", wgpu::BufferUsages::VERTEX),
             instances: Stream::new("preview effect instances", wgpu::BufferUsages::VERTEX),
@@ -1017,7 +1190,7 @@ impl Slot {
 impl Preview {
     fn new(state: &egui_wgpu::RenderState, status: Status) -> Self {
         let samples = render::samples(&state.adapter, &[SCENE_FORMAT, DEPTH_FORMAT], SAMPLES);
-        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0 }
+        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0 }
     }
 
     /// The slot for the next picture of egui's pass `pass`; slots no picture of the last pass used are let go.
@@ -1037,6 +1210,11 @@ impl Preview {
             let Some(geometry) = batch.geometry.as_ref().filter(|g| g.vertices > 0 && !g.indices.is_empty() && g.uvs.len() == g.vertices * 2) else {
                 return;
             };
+            // A mesh larger than the device lets a buffer be is left out rather than failing the picture.
+            let largest = ((geometry.vertices * MOVING * 4) as u64).max((geometry.indices.len() * 8) as u64);
+            if largest > device.limits().max_buffer_size {
+                return;
+            }
             let vertex = wgpu::BufferUsages::VERTEX;
             self.meshes.insert(
                 batch.mesh,
@@ -1161,8 +1339,28 @@ impl Preview {
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets.colour) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&pipelines.picture_sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: picture.present_settings.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.bloom) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&pipelines.cube_sampler) },
                 ],
             }));
+            // The cutoff reads the finished picture, and each step down the mip before it.
+            let sources = std::iter::once(&targets.colour).chain(targets.bloom_mips.iter());
+            let groups = sources
+                .zip(&targets.bloom_mips)
+                .map(|(source, _)| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("preview bloom"),
+                        layout: &pipelines.bloom_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(source) },
+                            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&pipelines.cube_sampler) },
+                            wgpu::BindGroupEntry { binding: 2, resource: picture.bloom_settings.as_entire_binding() },
+                        ],
+                    })
+                })
+                .collect();
+            picture.bloom_groups = Some(groups);
             picture.inputs = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("preview effect inputs"),
                 layout: &pipelines.inputs_layout,
@@ -1181,7 +1379,32 @@ impl Preview {
             picture.draws_group = draws_group(device, pipelines, &picture.draws);
         }
 
+        // The area's cubes, sent the first time it is drawn, and bound in the frame's group when it changes.
+        let lighting = scene.lighting.as_ref().filter(|l| l.diffuse.is_some() && l.specular.is_some());
+        if !same(&picture.frame_lighting, &lighting.cloned()) {
+            let views = match lighting {
+                Some(l) => {
+                    if !self.cubes.iter().any(|(known, _)| Arc::ptr_eq(known, l)) {
+                        let (diffuse, specular) = (l.diffuse.as_ref().expect("filtered"), l.specular.as_ref().expect("filtered"));
+                        self.cubes.push((l.clone(), [cube_view(device, queue, diffuse), cube_view(device, queue, specular)]));
+                        if self.cubes.len() > 2 {
+                            self.cubes.remove(0);
+                        }
+                    }
+                    let (_, views) = self.cubes.iter().find(|(known, _)| Arc::ptr_eq(known, l)).expect("just sent");
+                    [&views[0], &views[1]]
+                }
+                None => [&pipelines.no_cube, &pipelines.no_cube],
+            };
+            picture.frame_group = frame_group(device, pipelines, &picture.frame, views);
+            picture.frame_lighting = lighting.cloned();
+        }
         queue.write_buffer(&picture.frame, 0, bytemuck::bytes_of(&FrameUniform::new(scene)));
+        let mips = picture.targets.as_ref().map_or(0, |t| t.bloom_mips.len());
+        queue.write_buffer(&picture.present_settings, 0, bytemuck::bytes_of(&PresentUniform::new(scene, mips)));
+        if let Some(env) = scene.lighting.as_ref().map(|l| &l.env) {
+            queue.write_buffer(&picture.bloom_settings, 0, bytemuck::bytes_of(&BloomUniform { cut: [env.bloom_cutoff, env.bloom_intensity, 0.0, 0.0] }));
+        }
         queue.write_buffer(&picture.light, 0, bytemuck::cast_slice(&render::depth_zero_to_one(scene.light_clip)));
         // Each batch's draws follow the one before's in the draws buffer, and its copies the one before's in the copies buffer.
         let mut settings = vec![0u8; DRAW_STRIDE as usize * total];
@@ -1349,171 +1572,202 @@ impl Preview {
             }
         }
 
-        let Some(effects) = scene.effects.as_ref().filter(|e| !e.draws.is_empty()) else {
-            return Ok(());
-        };
-        let cards = picture.cards.write(device, queue, bytemuck::cast_slice(&effects.vertices)).cloned();
-        let instances = picture.instances.write(device, queue, bytemuck::cast_slice(&effects.instances)).cloned();
-        if !effects.instances.is_empty() && picture.models.as_ref().is_none_or(|m| !Arc::ptr_eq(&m.source, &effects.models)) {
-            let mut data: Vec<f32> = Vec::new();
-            let mut ranges = Vec::with_capacity(effects.models.len());
-            for model in effects.models.iter() {
-                let start = (data.len() / CORNER) as u32;
-                for (k, (p, uv)) in model.corners.iter().enumerate() {
-                    data.extend_from_slice(p);
-                    data.extend_from_slice(uv);
-                    data.extend_from_slice(&model.normals.get(k).copied().unwrap_or([0.0; 3]));
-                }
-                ranges.push(start..(data.len() / CORNER) as u32);
-            }
-            let corners = (!data.is_empty()).then(|| data_buffer(device, "preview effect models", bytemuck::cast_slice(&data), wgpu::BufferUsages::VERTEX));
-            picture.models = Some(Models { source: effects.models.clone(), corners, ranges });
+        // Ambient occlusion from the depth, over what the picture and its decals drew, before the effects (which write no depth).
+        if scene.lit && scene.lighting.is_some() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview occlusion"),
+                color_attachments: &[Some(targets.colour_attachment(None))],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.occlusion);
+            pass.set_bind_group(0, &picture.frame_group, &[]);
+            pass.set_bind_group(1, picture.inputs.as_ref().expect("made with the targets"), &[]);
+            pass.draw(0..3, 0..1);
         }
 
-        // Each draw that has what it draws from, with its settings at its own offset and its textures.
-        // The particles the card flies: each flown to now, then all put in drawing order, before any is drawn.
-        let particle_count = effects.particles.len() / PARTICLE;
-        let flown = match pipelines.flight.as_ref() {
-            Some(flight) if particle_count > 0 && effects.physics.len() >= PHYSICS && effects.draws.iter().any(|d| d.flown) => {
-                let padded = particle_count.next_power_of_two();
-                let (n, padded_bytes) = (particle_count as u64, padded as u64 * 4);
-                let particles = picture.flown.write(device, queue, bytemuck::cast_slice(&effects.particles)).cloned().expect("there are particles");
-                let physics = picture.physics.write(device, queue, bytemuck::cast_slice(&effects.physics)).cloned().expect("there is physics");
-                let flights = picture.flights.reserve(device, n * FLIGHT_STRIDE).clone();
-                let order = picture.order.reserve(device, padded_bytes).clone();
-                // The bitonic network's steps: for each block size, each partner distance down to one.
-                let mut steps: Vec<[u32; 4]> = Vec::new();
-                let mut k = 2;
-                while k <= padded {
-                    let mut j = k / 2;
-                    while j > 0 {
-                        steps.push([j as u32, k as u32, particle_count as u32, 0]);
-                        j /= 2;
+        'effects: {
+            let Some(effects) = scene.effects.as_ref().filter(|e| !e.draws.is_empty()) else {
+                break 'effects;
+            };
+            let cards = picture.cards.write(device, queue, bytemuck::cast_slice(&effects.vertices)).cloned();
+            let instances = picture.instances.write(device, queue, bytemuck::cast_slice(&effects.instances)).cloned();
+            if !effects.instances.is_empty() && picture.models.as_ref().is_none_or(|m| !Arc::ptr_eq(&m.source, &effects.models)) {
+                let mut data: Vec<f32> = Vec::new();
+                let mut ranges = Vec::with_capacity(effects.models.len());
+                for model in effects.models.iter() {
+                    let start = (data.len() / CORNER) as u32;
+                    for (k, (p, uv)) in model.corners.iter().enumerate() {
+                        data.extend_from_slice(p);
+                        data.extend_from_slice(uv);
+                        data.extend_from_slice(&model.normals.get(k).copied().unwrap_or([0.0; 3]));
                     }
-                    k *= 2;
+                    ranges.push(start..(data.len() / CORNER) as u32);
                 }
-                let mut step_bytes = vec![0u8; SORT_STRIDE as usize * steps.len().max(1)];
-                for (i, step) in steps.iter().enumerate() {
-                    step_bytes[i * SORT_STRIDE as usize..i * SORT_STRIDE as usize + 16].copy_from_slice(bytemuck::bytes_of(step));
-                }
-                let step_buffer = picture.sort_steps.write(device, queue, &step_bytes).cloned().expect("at least one step");
-                let settings = FlightSettings { eye: with(scene.eye, effects.time), count: [particle_count as u32, 0, 0, 0] };
-                queue.write_buffer(&picture.flight_settings, 0, bytemuck::bytes_of(&settings));
-                let group = |layout: &wgpu::BindGroupLayout, first: wgpu::BindingResource, second: wgpu::BindingResource, third: wgpu::BindingResource, fourth: wgpu::BindingResource| {
-                    let entries = [first, second, third, fourth].into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect::<Vec<_>>();
-                    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview particles"), layout, entries: &entries })
-                };
-                let flight_group = group(&flight.flight_layout, picture.flight_settings.as_entire_binding(), bound(&physics, (effects.physics.len() * 4) as u64), bound(&particles, n * PARTICLE as u64 * 4), bound(&flights, n * FLIGHT_STRIDE));
-                let order_group = group(&flight.order_layout, bound(&step_buffer, 16), bound(&particles, n * PARTICLE as u64 * 4), bound(&flights, n * FLIGHT_STRIDE), bound(&order, padded_bytes));
-                let workgroups = |count: usize| count.div_ceil(64) as u32;
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("preview particles"), timestamp_writes: None });
-                    pass.set_pipeline(&flight.simulate);
-                    pass.set_bind_group(0, &flight_group, &[]);
-                    pass.dispatch_workgroups(workgroups(particle_count), 1, 1);
-                    pass.set_pipeline(&flight.begin);
-                    pass.set_bind_group(0, &order_group, &[0]);
-                    pass.dispatch_workgroups(workgroups(padded), 1, 1);
-                    pass.set_pipeline(&flight.sort);
-                    for i in 0..steps.len() {
-                        pass.set_bind_group(0, &order_group, &[(i as u64 * SORT_STRIDE) as u32]);
-                        pass.dispatch_workgroups(workgroups(padded), 1, 1);
-                    }
-                }
-                Some((flight, particles, flights, order, n, padded_bytes))
+                let corners = (!data.is_empty()).then(|| data_buffer(device, "preview effect models", bytemuck::cast_slice(&data), wgpu::BufferUsages::VERTEX));
+                picture.models = Some(Models { source: effects.models.clone(), corners, ranges });
             }
-            _ => None,
-        };
-        let card_count = effects.vertices.len() / VERTEX;
-        let instance_count = effects.instances.len() / INSTANCE;
-        let mut settings = Vec::new();
-        let mut planned = Vec::new();
-        for (draw, units) in effects.draws.iter().zip(&effect_units) {
-            let what = match draw.model {
-                _ if draw.flown => flown.as_ref().filter(|_| draw.count > 0 && draw.first + draw.count <= particle_count).map(|_| None),
-                None if cards.is_some() && draw.count > 0 && draw.first + draw.count <= card_count => Some(None),
-                Some(model) if instances.is_some() && draw.count > 0 && draw.first + draw.count <= instance_count => {
-                    let models = picture.models.as_ref();
-                    models.filter(|m| m.corners.is_some()).and_then(|m| m.ranges.get(model)).filter(|r| !r.is_empty()).map(|r| Some(r.clone()))
+
+            // Each draw that has what it draws from, with its settings at its own offset and its textures.
+            // The particles the card flies: each flown to now, then all put in drawing order, before any is drawn.
+            let particle_count = effects.particles.len() / PARTICLE;
+            let flown = match pipelines.flight.as_ref() {
+                Some(flight) if particle_count > 0 && effects.physics.len() >= PHYSICS && effects.draws.iter().any(|d| d.flown) => {
+                    let padded = particle_count.next_power_of_two();
+                    let (n, padded_bytes) = (particle_count as u64, padded as u64 * 4);
+                    let particles = picture.flown.write(device, queue, bytemuck::cast_slice(&effects.particles)).cloned().expect("there are particles");
+                    let physics = picture.physics.write(device, queue, bytemuck::cast_slice(&effects.physics)).cloned().expect("there is physics");
+                    let flights = picture.flights.reserve(device, n * FLIGHT_STRIDE).clone();
+                    let order = picture.order.reserve(device, padded_bytes).clone();
+                    // The bitonic network's steps: for each block size, each partner distance down to one.
+                    let mut steps: Vec<[u32; 4]> = Vec::new();
+                    let mut k = 2;
+                    while k <= padded {
+                        let mut j = k / 2;
+                        while j > 0 {
+                            steps.push([j as u32, k as u32, particle_count as u32, 0]);
+                            j /= 2;
+                        }
+                        k *= 2;
+                    }
+                    let mut step_bytes = vec![0u8; SORT_STRIDE as usize * steps.len().max(1)];
+                    for (i, step) in steps.iter().enumerate() {
+                        step_bytes[i * SORT_STRIDE as usize..i * SORT_STRIDE as usize + 16].copy_from_slice(bytemuck::bytes_of(step));
+                    }
+                    let step_buffer = picture.sort_steps.write(device, queue, &step_bytes).cloned().expect("at least one step");
+                    let settings = FlightSettings { eye: with(scene.eye, effects.time), count: [particle_count as u32, 0, 0, 0] };
+                    queue.write_buffer(&picture.flight_settings, 0, bytemuck::bytes_of(&settings));
+                    let group = |layout: &wgpu::BindGroupLayout, first: wgpu::BindingResource, second: wgpu::BindingResource, third: wgpu::BindingResource, fourth: wgpu::BindingResource| {
+                        let entries = [first, second, third, fourth].into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect::<Vec<_>>();
+                        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview particles"), layout, entries: &entries })
+                    };
+                    let flight_group = group(&flight.flight_layout, picture.flight_settings.as_entire_binding(), bound(&physics, (effects.physics.len() * 4) as u64), bound(&particles, n * PARTICLE as u64 * 4), bound(&flights, n * FLIGHT_STRIDE));
+                    let order_group = group(&flight.order_layout, bound(&step_buffer, 16), bound(&particles, n * PARTICLE as u64 * 4), bound(&flights, n * FLIGHT_STRIDE), bound(&order, padded_bytes));
+                    let workgroups = |count: usize| count.div_ceil(64) as u32;
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("preview particles"), timestamp_writes: None });
+                        pass.set_pipeline(&flight.simulate);
+                        pass.set_bind_group(0, &flight_group, &[]);
+                        pass.dispatch_workgroups(workgroups(particle_count), 1, 1);
+                        pass.set_pipeline(&flight.begin);
+                        pass.set_bind_group(0, &order_group, &[0]);
+                        pass.dispatch_workgroups(workgroups(padded), 1, 1);
+                        pass.set_pipeline(&flight.sort);
+                        for i in 0..steps.len() {
+                            pass.set_bind_group(0, &order_group, &[(i as u64 * SORT_STRIDE) as u32]);
+                            pass.dispatch_workgroups(workgroups(padded), 1, 1);
+                        }
+                    }
+                    Some((flight, particles, flights, order, n, padded_bytes))
                 }
                 _ => None,
             };
-            let Some(corners) = what else { continue };
-            let loaded: [bool; MAX_LAYERS] = std::array::from_fn(|i| units[i].is_some());
-            let mut views: Vec<&wgpu::TextureView> = (0..MAX_LAYERS).filter_map(|i| units[i].as_ref()).take(MAX_TEXTURES).collect();
-            views.resize(4, &pipelines.white);
-            let group = material_group(device, &pipelines.material_layout, &pipelines.material_sampler, [views[0], views[1], views[2], views[3]]);
-            let uniform = EffectUniform::new(draw, &loaded, effects, scene, size);
-            let at = settings.len();
-            settings.resize(at + EFFECT_STRIDE as usize, 0u8);
-            settings[at..at + std::mem::size_of::<EffectUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
-            planned.push((draw, corners, group, at as u32));
-        }
-        let Some(settings_buffer) = picture.effect_settings.write(device, queue, &settings).cloned() else {
-            return Ok(());
-        };
-        let settings_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("preview effect settings"),
-            layout: &pipelines.effect_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &settings_buffer, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<EffectUniform>() as u64) }),
-            }],
-        });
-        let flown_group = flown.as_ref().map(|(flight, particles, flights, order, n, padded_bytes)| {
-            let entries = [
-                wgpu::BindGroupEntry { binding: 0, resource: bound(&settings_buffer, std::mem::size_of::<EffectUniform>() as u64) },
-                wgpu::BindGroupEntry { binding: 1, resource: bound(particles, n * PARTICLE as u64 * 4) },
-                wgpu::BindGroupEntry { binding: 2, resource: bound(flights, n * FLIGHT_STRIDE) },
-                wgpu::BindGroupEntry { binding: 3, resource: bound(order, *padded_bytes) },
-            ];
-            (*flight, device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview flown cards"), layout: &flight.cards_layout, entries: &entries }))
-        });
-        let inputs = picture.inputs.as_ref().expect("made with the targets");
-        let corners = picture.models.as_ref().and_then(|m| m.corners.as_ref());
-
-        // Haze comes last, over a copy of everything drawn before it.
-        for bending in [false, true] {
-            let these: Vec<_> = planned.iter().filter(|(d, ..)| d.look.bend.is_some() == bending).collect();
-            if these.is_empty() {
-                continue;
+            let card_count = effects.vertices.len() / VERTEX;
+            let instance_count = effects.instances.len() / INSTANCE;
+            let mut settings = Vec::new();
+            let mut planned = Vec::new();
+            for (draw, units) in effects.draws.iter().zip(&effect_units) {
+                let what = match draw.model {
+                    _ if draw.flown => flown.as_ref().filter(|_| draw.count > 0 && draw.first + draw.count <= particle_count).map(|_| None),
+                    None if cards.is_some() && draw.count > 0 && draw.first + draw.count <= card_count => Some(None),
+                    Some(model) if instances.is_some() && draw.count > 0 && draw.first + draw.count <= instance_count => {
+                        let models = picture.models.as_ref();
+                        models.filter(|m| m.corners.is_some()).and_then(|m| m.ranges.get(model)).filter(|r| !r.is_empty()).map(|r| Some(r.clone()))
+                    }
+                    _ => None,
+                };
+                let Some(corners) = what else { continue };
+                let loaded: [bool; MAX_LAYERS] = std::array::from_fn(|i| units[i].is_some());
+                let mut views: Vec<&wgpu::TextureView> = (0..MAX_LAYERS).filter_map(|i| units[i].as_ref()).take(MAX_TEXTURES).collect();
+                views.resize(4, &pipelines.white);
+                let group = material_group(device, &pipelines.material_layout, &pipelines.material_sampler, [views[0], views[1], views[2], views[3]]);
+                let uniform = EffectUniform::new(draw, &loaded, effects, scene, size);
+                let at = settings.len();
+                settings.resize(at + EFFECT_STRIDE as usize, 0u8);
+                settings[at..at + std::mem::size_of::<EffectUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+                planned.push((draw, corners, group, at as u32));
             }
-            if bending {
-                targets.copy_behind(encoder);
-            }
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(if bending { "preview haze" } else { "preview effects" }),
-                color_attachments: &[Some(targets.colour_attachment(None))],
-                depth_stencil_attachment: Some(targets.depth_read_only()),
-                ..Default::default()
+            let Some(settings_buffer) = picture.effect_settings.write(device, queue, &settings).cloned() else {
+                break 'effects;
+            };
+            let settings_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("preview effect settings"),
+                layout: &pipelines.effect_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &settings_buffer, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<EffectUniform>() as u64) }),
+                }],
             });
-            pass.set_bind_group(0, &picture.frame_group, &[]);
-            pass.set_bind_group(3, inputs, &[]);
-            for (draw, range, group, at) in these {
-                if draw.flown {
-                    let Some((flight, cards_group)) = &flown_group else { continue };
-                    pass.set_pipeline(&flight.cards[blend_mode(draw)]);
-                    pass.set_bind_group(1, group, &[]);
-                    pass.set_bind_group(2, cards_group, &[*at]);
-                    let (first, count) = (draw.first as u32 * 6, draw.count as u32 * 6);
-                    pass.draw(first..first + count, 0..1);
+            let flown_group = flown.as_ref().map(|(flight, particles, flights, order, n, padded_bytes)| {
+                let entries = [
+                    wgpu::BindGroupEntry { binding: 0, resource: bound(&settings_buffer, std::mem::size_of::<EffectUniform>() as u64) },
+                    wgpu::BindGroupEntry { binding: 1, resource: bound(particles, n * PARTICLE as u64 * 4) },
+                    wgpu::BindGroupEntry { binding: 2, resource: bound(flights, n * FLIGHT_STRIDE) },
+                    wgpu::BindGroupEntry { binding: 3, resource: bound(order, *padded_bytes) },
+                ];
+                (*flight, device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview flown cards"), layout: &flight.cards_layout, entries: &entries }))
+            });
+            let inputs = picture.inputs.as_ref().expect("made with the targets");
+            let corners = picture.models.as_ref().and_then(|m| m.corners.as_ref());
+
+            // Haze comes last, over a copy of everything drawn before it.
+            for bending in [false, true] {
+                let these: Vec<_> = planned.iter().filter(|(d, ..)| d.look.bend.is_some() == bending).collect();
+                if these.is_empty() {
                     continue;
                 }
-                pass.set_pipeline(&pipelines.effects[range.is_some() as usize][blend_mode(draw)]);
-                pass.set_bind_group(1, group, &[]);
-                pass.set_bind_group(2, &settings_group, &[*at]);
-                let (first, count) = (draw.first as u32, draw.count as u32);
-                match (range, &cards, &instances, corners) {
-                    (None, Some(cards), _, _) => {
-                        pass.set_vertex_buffer(0, cards.slice(..));
+                if bending {
+                    targets.copy_behind(encoder);
+                }
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(if bending { "preview haze" } else { "preview effects" }),
+                    color_attachments: &[Some(targets.colour_attachment(None))],
+                    depth_stencil_attachment: Some(targets.depth_read_only()),
+                    ..Default::default()
+                });
+                pass.set_bind_group(0, &picture.frame_group, &[]);
+                pass.set_bind_group(3, inputs, &[]);
+                for (draw, range, group, at) in these {
+                    if draw.flown {
+                        let Some((flight, cards_group)) = &flown_group else { continue };
+                        pass.set_pipeline(&flight.cards[blend_mode(draw)]);
+                        pass.set_bind_group(1, group, &[]);
+                        pass.set_bind_group(2, cards_group, &[*at]);
+                        let (first, count) = (draw.first as u32 * 6, draw.count as u32 * 6);
                         pass.draw(first..first + count, 0..1);
+                        continue;
                     }
-                    (Some(range), _, Some(instances), Some(corners)) => {
-                        pass.set_vertex_buffer(0, corners.slice(..));
-                        pass.set_vertex_buffer(1, instances.slice((draw.first * INSTANCE * 4) as u64..));
-                        pass.draw(range.clone(), 0..count);
+                    pass.set_pipeline(&pipelines.effects[range.is_some() as usize][blend_mode(draw)]);
+                    pass.set_bind_group(1, group, &[]);
+                    pass.set_bind_group(2, &settings_group, &[*at]);
+                    let (first, count) = (draw.first as u32, draw.count as u32);
+                    match (range, &cards, &instances, corners) {
+                        (None, Some(cards), _, _) => {
+                            pass.set_vertex_buffer(0, cards.slice(..));
+                            pass.draw(first..first + count, 0..1);
+                        }
+                        (Some(range), _, Some(instances), Some(corners)) => {
+                            pass.set_vertex_buffer(0, corners.slice(..));
+                            pass.set_vertex_buffer(1, instances.slice((draw.first * INSTANCE * 4) as u64..));
+                            pass.draw(range.clone(), 0..count);
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+            }
+        }
+
+        // The bloom's chain from the finished picture, for `present` to gather.
+        if scene.lighting.is_some() {
+            if let Some(groups) = picture.bloom_groups.as_ref() {
+                for (mip, (view, group)) in targets.bloom_mips.iter().zip(groups).enumerate() {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("preview bloom"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(if mip == 0 { &pipelines.bloom[0] } else { &pipelines.bloom[1] });
+                    pass.set_bind_group(0, group, &[]);
+                    pass.draw(0..3, 0..1);
                 }
             }
         }
@@ -1531,7 +1785,8 @@ mod tests {
     fn render_state() -> Option<egui_wgpu::RenderState> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let descriptor = wgpu::DeviceDescriptor { required_limits: render::device_limits(&adapter), ..Default::default() };
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).ok()?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let renderer = egui_wgpu::Renderer::new(&device, format, Default::default());
         Some(egui_wgpu::RenderState { adapter, available_adapters: Vec::new(), instance, device, queue, target_format: format, renderer: Arc::new(egui::mutex::RwLock::new(renderer)) })
@@ -1573,7 +1828,7 @@ mod tests {
     /// Draws a red square facing the camera, with its wireframe and effects if asked for, and reads back what egui's frame would get.
     /// The floor is left out (its level NaN, which no ray meets) so the backdrop shows around the square.
     fn shoot(state: &egui_wgpu::RenderState, wireframe: bool, effects: impl FnOnce(&Camera) -> Option<EffectScene>, name: &str) -> Shot {
-        shoot_with(state, wireframe, effects, None, None, &|_| Vec::new(), &|_| Vec::new(), name)
+        shoot_with(state, wireframe, effects, None, None, &|_| Vec::new(), &|_| Vec::new(), None, name)
     }
 
     /// `shoot`, with the square drawn in `material`, and bound to bone 1 of `skinning` when given: moved by the card
@@ -1586,6 +1841,7 @@ mod tests {
         skinning: Option<(&dyn Fn(&Camera) -> Vec<crate::parsers::model::pose::Mat4>, bool)>,
         copies: &dyn Fn(&Camera) -> Vec<Mat4>,
         decals: &dyn Fn(&Camera) -> Vec<gpu::DecalDraw>,
+        lighting: Option<Arc<Lighting>>,
         name: &str,
     ) -> Shot {
         let (width, height) = (WIDTH, HEIGHT);
@@ -1649,9 +1905,15 @@ mod tests {
             skinning: bones.as_deref().filter(|_| on_card),
             extras,
             decals: decals(&cam),
+            lighting,
         };
         let scene = gpu::scene(view, |_| None);
+        Shot(capture(state, &scene, [width, height], name))
+    }
 
+    /// Draws `scene` off screen as the paint callback would, copies it into a frame of egui's format, and reads it back
+    /// (RGBA by row), saving it as `%TEMP%\ggpk_wgpu_<name>.png`.
+    fn capture(state: &egui_wgpu::RenderState, scene: &Scene, [width, height]: [u32; 2], name: &str) -> Vec<u8> {
         let status = Status::default();
         let mut preview = Preview::new(state, status.clone());
         if let Err(problem) = &preview.pipelines {
@@ -1672,7 +1934,7 @@ mod tests {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut encoder = device.create_command_encoder(&Default::default());
         let slot = preview.slot_for(1);
-        preview.render(device, &state.queue, &mut encoder, slot, [width, height], &scene).unwrap();
+        preview.render(device, &state.queue, &mut encoder, slot, [width, height], scene).unwrap();
         {
             let view = output.create_view(&Default::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1700,7 +1962,7 @@ mod tests {
         image::RgbaImage::from_raw(width, height, pixels.clone()).unwrap().save(&file).unwrap();
         eprintln!("picture: {}", file.display());
         assert!(lock(&status).failed.is_none());
-        Shot(pixels)
+        pixels
     }
 
     #[test]
@@ -1885,8 +2147,8 @@ mod tests {
             let surface = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 200])));
             Some(Arc::new(Material { colour: Some(colour), surface: Some((surface, SurfaceMap::NormalGlossAo)), glow: None, shading, hidden: false }))
         };
-        let plastic = shoot_with(&state, false, |_| None, material(false), None, &|_| Vec::new(), &|_| Vec::new(), "plastic");
-        let metal = shoot_with(&state, false, |_| None, material(true), None, &|_| Vec::new(), &|_| Vec::new(), "metal");
+        let plastic = shoot_with(&state, false, |_| None, material(false), None, &|_| Vec::new(), &|_| Vec::new(), None, "plastic");
+        let metal = shoot_with(&state, false, |_| None, material(true), None, &|_| Vec::new(), &|_| Vec::new(), None, "metal");
         let (p, m) = (plastic.at(WIDTH / 2, HEIGHT / 2), metal.at(WIDTH / 2, HEIGHT / 2));
         assert!(p[0] > 200 && p[0] > p[1] + 80, "the plastic square's middle is {:?}", p);
         assert!(m[0] < p[0] - 40, "the metal square's middle is {:?}, the plastic one's {:?}", m, p);
@@ -1938,7 +2200,7 @@ mod tests {
         let shot_plain = shoot(&state, false, |_| None, "decal_none").at(mx, my);
         let mut middles = Vec::new();
         for (name, decals) in &shots {
-            let shot = shoot_with(&state, false, |_| None, None, None, &|_| Vec::new(), decals, name);
+            let shot = shoot_with(&state, false, |_| None, None, None, &|_| Vec::new(), decals, None, name);
             let outside = shot.at(ox, oy);
             assert!(outside[0] > 150 && outside[0] > outside[1] + 60, "{name}: beside the box the square is {:?}", outside);
             middles.push(shot.at(mx, my));
@@ -1951,6 +2213,162 @@ mod tests {
         assert_eq!(mirrored, laid, "a mirrored box lays the same");
         assert_eq!(around, laid, "a box around the camera lays the same");
         assert_eq!(missing, shot_plain, "a box beside the square lays {:?}", missing);
+    }
+
+    /// An area's diffuse cube lights the square by the face its normal looks toward, where the cube's up is the room's -z,
+    /// and the area's exposure brightens the picture.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn an_area_lights_by_its_cube_and_exposure() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        // The square faces the camera; the cube face that direction falls on, as `cube_dir` lays a room out.
+        let n = cam.fwd.map(|v| -v);
+        let d = [n[0], -n[2], n[1]];
+        let axis = (0..3).max_by(|&a, &b| d[a].abs().total_cmp(&d[b].abs())).unwrap();
+        let facing = axis * 2 + (d[axis] < 0.0) as usize;
+        let cube = |lit_face: usize| {
+            let mut level = Vec::new();
+            for face in 0..6 {
+                let colour = if face == lit_face { [0.0, 3.0, 0.0, 1.0] } else { [3.0, 0.0, 0.0, 1.0] };
+                for _ in 0..16 * 16 {
+                    level.extend(colour.map(|v: f32| half::f16::from_f32(v).to_bits()));
+                }
+            }
+            Cube { size: 16, levels: vec![level] }
+        };
+        let lighting = |lit_face: usize, exposure: f32| {
+            let env = crate::parsers::env::Environment { light: [0.0; 3], env_brightness: 1.0, exposure, ..Default::default() };
+            Some(Arc::new(Lighting { path: String::new(), env, diffuse: Some(cube(lit_face)), specular: Some(cube(lit_face)) }))
+        };
+        let white = || {
+            let colour = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255])));
+            Some(Arc::new(Material { colour: Some(colour), surface: None, glow: None, shading: Default::default(), hidden: false }))
+        };
+        let (mx, my) = (WIDTH / 2, HEIGHT / 2);
+        let shot = |face: usize, exposure: f32, name: &str| shoot_with(&state, false, |_| None, white(), None, &|_| Vec::new(), &|_| Vec::new(), lighting(face, exposure), name).at(mx, my);
+        let facing_lit = shot(facing, 1.0, "cube_facing");
+        let other_lit = shot((facing + 2) % 6, 1.0, "cube_other");
+        assert!(facing_lit[1] as i32 > facing_lit[0] as i32 + 60, "lit by the face it looks at, the square is {:?}", facing_lit);
+        assert!(other_lit[0] as i32 > other_lit[1] as i32 + 60, "with another face green, the square is {:?}", other_lit);
+        let dim = |face: usize, exposure: f32, name: &str| {
+            let env = crate::parsers::env::Environment { light: [0.0; 3], env_brightness: 0.05, exposure, ..Default::default() };
+            let lighting = Some(Arc::new(Lighting { path: String::new(), env, diffuse: Some(cube(face)), specular: Some(cube(face)) }));
+            shoot_with(&state, false, |_| None, white(), None, &|_| Vec::new(), &|_| Vec::new(), lighting, name).at(mx, my)
+        };
+        let (plain, exposed) = (dim(facing, 1.0, "cube_dim"), dim(facing, 3.0, "cube_exposed"));
+        assert!(exposed[1] as i32 > plain[1] as i32 + 20, "an exposure of 3 shows {:?} where 1 shows {:?}", exposed, plain);
+        // Below 1, as in the game, exposure leaves the picture as it is.
+        assert_eq!(dim(facing, 0.5, "cube_underexposed"), plain);
+    }
+
+    /// A real hideout drawn whole from above as the hideout view draws it, with its doodads, decals and textures, lit by
+    /// its `.env` and again by the preview's own lights, for the eye: `%TEMP%\ggpk_wgpu_hideout_*.png`.
+    /// `HIDEOUT` picks another `.hideout`.
+    #[test]
+    #[ignore = "needs a graphics card and the game files"]
+    fn a_real_hideout_draws() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let (reader, steam, index) = crate::parsers::real_install();
+        let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_ref(), steam.as_ref());
+        let schema: Option<crate::dat::schema::Schema> = std::fs::read_to_string(crate::settings::AppSettings::get_app_data_dir().join("schema.min.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let files = crate::ui::hideout_viewer::Files { one: &one, many: &many, schema: schema.as_ref() };
+        let path = std::env::var("HIDEOUT").unwrap_or_else(|_| "metadata/terrain/hideouts/beaconofsalvation/decoration.hideout".to_string());
+        let hideout = crate::ui::hideout_viewer::Hideout::load(&path, &files);
+        println!("{}: {}", hideout.name, hideout.left_out.join(" "));
+        let ground = hideout.ground.as_ref().expect("the hideout has ground");
+        let mut wanted: Vec<String> = ground.materials.iter().flatten().cloned().collect();
+        wanted.extend(hideout.doodads.iter().flat_map(|d| d.mesh.materials.iter().flatten().cloned()));
+        wanted.extend(hideout.decals.iter().map(|d| d.material.clone()));
+        wanted.sort();
+        wanted.dedup();
+        let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
+        println!("{} materials, {} read", materials.len(), materials.values().filter(|m| m.is_some()).count());
+
+        let (mut low, mut high) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &ground.positions {
+            for k in 0..3 {
+                low[k] = low[k].min(p[k]);
+                high[k] = high[k].max(p[k]);
+            }
+        }
+        let centre = [0, 1, 2].map(|k| (low[k] + high[k]) * 0.5);
+        let radius = (0..3).map(|k| (high[k] - low[k]).powi(2)).sum::<f32>().sqrt() * 0.5;
+        let size = [1280u32, 720];
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+        let pose = navigate::Pose { yaw: 0.785, pitch: 0.95, zoom: 1.0, focus: centre };
+        let zoom: f32 = std::env::var("ZOOM").ok().and_then(|z| z.parse().ok()).unwrap_or(1.0);
+        let cam = Camera::orbit(&pose, true, centre, radius * 1.9 / zoom, rect);
+        let mut asked = Vec::new();
+        let draws: Vec<Draw> = ground
+            .shapes
+            .iter()
+            .enumerate()
+            .map(|(i, (_, start, count))| {
+                let material = ground.materials.get(i).cloned().flatten().and_then(|m| materials.get(&m).cloned().flatten());
+                let (tint, darkest) = super::super::surface_tint(material.as_ref().is_some_and(|m| m.colour.is_some()), true, super::super::shape_color(i, true));
+                Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest }
+            })
+            .collect();
+        // OCCLUSION gives another power for the ambient occlusion (0 leaves it out), to tell what it does.
+        let area = hideout.lighting.clone().map(|l| match std::env::var("OCCLUSION").ok().and_then(|p| p.parse::<f32>().ok()) {
+            Some(power) => {
+                let mut changed = (*l).clone();
+                changed.env.occlusion_power = power;
+                Arc::new(changed)
+            }
+            None => l,
+        });
+        for (name, lighting) in [("hideout_area", area), ("hideout_studio", None)] {
+            let key = lighting.as_ref().map_or_else(|| super::super::norm([0.3, 0.4, -0.85]), |l| l.env.toward_light());
+            let view = gpu::View {
+                mesh: ground,
+                positions: &ground.positions,
+                normals: &ground.normals,
+                tangents: &ground.tangents,
+                pose: 1,
+                draws: draws.clone(),
+                cam: &cam,
+                rect,
+                lit: true,
+                cull: false,
+                wireframe: false,
+                dark: true,
+                key,
+                fill: cam.right,
+                up: [0.0, 0.0, -1.0],
+                flat_light: key,
+                centre,
+                target: centre,
+                radius,
+                reach: radius * 1.1,
+                z_up: true,
+                floor: f32::NAN,
+                step: 1.0,
+                line: egui::Color32::GRAY,
+                effects: None,
+                skinning: None,
+                extras: hideout
+                    .doodads
+                    .iter()
+                    .map(|d| gpu::Extra { mesh: &d.mesh, draws: super::super::extra_draws(&d.mesh, true, true, true, &materials, &mut asked), placed: &d.placed })
+                    .collect(),
+                decals: super::super::decal_draws(&hideout.decals, true, &materials, &mut asked),
+                lighting,
+            };
+            let scene = gpu::scene(view, |_| None);
+            let pixels = capture(&state, &scene, size, name);
+            let lit = pixels.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();
+            assert!(lit * 4 > pixels.len() / 4, "{name}: only {lit} pixels show anything");
+        }
     }
 
     /// The card skins the square as the processor does: bound to a bone that turns it a quarter about the view axis,
@@ -1970,7 +2388,7 @@ mod tests {
             let place = |scale: f32, at: [f32; 3]| -> Mat4 { [[scale, 0.0, 0.0, 0.0], [0.0, scale, 0.0, 0.0], [0.0, 0.0, scale, 0.0], [at[0], at[1], at[2], 1.0]] };
             vec![place(1.0, spot(cam, -1.0)), place(0.5, spot(cam, 1.0))]
         };
-        let shot = shoot_with(&state, false, |_| None, None, None, &copies, &|_| Vec::new(), "copies");
+        let shot = shoot_with(&state, false, |_| None, None, None, &copies, &|_| Vec::new(), None, "copies");
         let at = |p: [f32; 3]| {
             let (screen, _) = cam.project(p).expect("in front of the camera");
             shot.at(screen.x as u32, screen.y as u32)
@@ -2009,8 +2427,8 @@ mod tests {
             vec![crate::parsers::model::pose::IDENTITY, turn]
         };
         let still = shoot(&state, false, |_| None, "unskinned");
-        let card = shoot_with(&state, false, |_| None, None, Some((&bones, true)), &|_| Vec::new(), &|_| Vec::new(), "skinned_card");
-        let processor = shoot_with(&state, false, |_| None, None, Some((&bones, false)), &|_| Vec::new(), &|_| Vec::new(), "skinned_processor");
+        let card = shoot_with(&state, false, |_| None, None, Some((&bones, true)), &|_| Vec::new(), &|_| Vec::new(), None, "skinned_card");
+        let processor = shoot_with(&state, false, |_| None, None, Some((&bones, false)), &|_| Vec::new(), &|_| Vec::new(), None, "skinned_processor");
         let differ = |a: &Shot, b: &Shot| a.0.chunks(4).zip(b.0.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 3)).count();
         let total = (WIDTH * HEIGHT) as usize;
         assert!(differ(&card, &processor) < total / 200, "{} pixels differ between the card's and the processor's skinning", differ(&card, &processor));
