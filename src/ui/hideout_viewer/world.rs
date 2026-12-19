@@ -37,8 +37,8 @@ struct Room {
 }
 
 impl Lie {
-    /// A room's corners (south-west, south-east, north-east, north-west) as they lie once it lies this way.
-    fn corners<T: Copy>(self, [sw, se, ne, nw]: [T; 4]) -> [T; 4] {
+    /// A room's or tile's corners (south-west, south-east, north-east, north-west) as they lie once it lies this way.
+    pub(super) fn corners<T: Copy>(self, [sw, se, ne, nw]: [T; 4]) -> [T; 4] {
         let sides = if self.mirrored { [se, sw, nw, ne] } else { [sw, se, ne, nw] };
         std::array::from_fn(|i| sides[(i + self.turns as usize) % 4])
     }

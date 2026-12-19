@@ -14,12 +14,17 @@ pub struct TdtHeader {
     pub edges: [String; 4],
     /// The tile this one copies; its tag and size are the base's unless `size` is set.
     pub base: Option<String>,
+    /// The storeys its corners stand at, as its own ground is modelled: south-west, south-east, north-east, north-west.
+    /// They follow the size and the four corners' ground types (version 14 on; zero before, and in a copy, the base's).
+    pub corners: [u8; 4],
 }
 
 /// In a tile that copies another, the flags byte after the base's reference: a `.tgt` reference follows that replaces the base's graphics.
 const OWN_GRAPHICS: u8 = 1;
 /// The tile's own tag, four edges and size follow.
 const OWN_LAYOUT: u8 = 8;
+/// The first version known to hold its corners' storeys after the size.
+const CORNERS_FROM: u32 = 14;
 
 pub fn parse_header(data: &[u8]) -> Result<TdtHeader, String> {
     let mut at = 0usize;
@@ -57,7 +62,7 @@ pub fn parse_header(data: &[u8]) -> Result<TdtHeader, String> {
             let own = data.get(at..at + 2).ok_or("the file ends before the tile's size")?;
             size = [own[0] as u32, own[1] as u32];
         }
-        return Ok(TdtHeader { version, tgts, tag, size, edges, base: Some(base) });
+        return Ok(TdtHeader { version, tgts, tag, size, edges, base: Some(base), corners: [0; 4] });
     }
     if version >= 7 {
         string_at(&mut at)?;
@@ -66,7 +71,11 @@ pub fn parse_header(data: &[u8]) -> Result<TdtHeader, String> {
     let tag = string_at(&mut at)?;
     let edges = [string_at(&mut at)?, string_at(&mut at)?, string_at(&mut at)?, string_at(&mut at)?];
     let size = data.get(at..at + 2).ok_or("the file ends before the tile's size")?;
-    Ok(TdtHeader { version, tgts, tag, size: [size[0] as u32, size[1] as u32], edges, base: None })
+    let corners = match data.get(at + 18..at + 22) {
+        Some(c) if version >= CORNERS_FROM => [c[0], c[1], c[2], c[3]],
+        _ => [0; 4],
+    };
+    Ok(TdtHeader { version, tgts, tag, size: [size[0] as u32, size[1] as u32], edges, base: None, corners })
 }
 
 /// The header of the tile at `path` with what it copies from its base filled in.
@@ -77,7 +86,7 @@ pub fn read_tile(path: &str, fetch: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<
         let from = parse_header(&fetch(&base).ok_or_else(|| format!("{base}, the tile {path} copies, is not in the index"))?)?;
         let tgts = if header.tgts.is_empty() { from.tgts } else { header.tgts };
         let (tag, size, edges) = if header.size == [0, 0] { (from.tag, from.size, from.edges) } else { (header.tag, header.size, header.edges) };
-        header = TdtHeader { version: from.version, tgts, tag, size, edges, base: from.base };
+        header = TdtHeader { version: from.version, tgts, tag, size, edges, base: from.base, corners: from.corners };
     }
     Err(format!("{path} copies tiles more than four deep"))
 }
@@ -103,6 +112,16 @@ mod tests {
         assert_eq!(header.tgts, ["A/one.tgt", "A/two.tgt"]);
         assert_eq!(header.tag, "arena");
         assert_eq!(header.size, [39, 33]);
+    }
+
+    #[test]
+    fn a_tile_names_its_corners_storeys_after_its_size_and_grounds() {
+        let mut data = tile(14, &["A/one.tgt"], &[-1, 0, -1, -1, -1, -1, -1], [3, 3]);
+        data.extend([0xff; 16].into_iter().chain([0, 1, 1, 0]).chain([9; 8]));
+        assert_eq!(parse_header(&data).unwrap().corners, [0, 1, 1, 0]);
+        let mut old = tile(6, &["A/one.tgt"], &[0, -1, -1, -1, -1, -1], [3, 3]);
+        old.extend([0xff; 16].into_iter().chain([0, 1, 1, 0]));
+        assert_eq!(parse_header(&old).unwrap().corners, [0; 4]);
     }
 
     #[test]
@@ -163,5 +182,13 @@ mod tests {
         assert!(read.len() * 100 >= files.len() * 99);
         assert!(read.iter().filter(|h| h.base.is_none()).all(|h| h.size[0] >= 1 && h.size[1] >= 1 && h.size[0] <= 128 && h.size[1] <= 128));
         assert!(read.iter().filter(|h| !h.tgts.is_empty()).count() * 10 >= read.len() * 9);
+        let mut by_version = std::collections::BTreeMap::<u32, (usize, usize, u8)>::new();
+        for h in read.iter().filter(|h| h.base.is_none()) {
+            let e = by_version.entry(h.version).or_default();
+            e.0 += 1;
+            e.1 += h.corners.iter().any(|&c| c > 0) as usize;
+            e.2 = e.2.max(*h.corners.iter().max().unwrap());
+        }
+        println!("by version (tiles, raised, highest corner): {by_version:?}");
     }
 }

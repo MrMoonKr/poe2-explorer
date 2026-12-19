@@ -100,7 +100,7 @@ pub fn real_source() -> (crate::ggpk::reader::GgpkReader, crate::bundles::index:
 /// Up to `n` files with extension `ext`, spread across the configured install's index, for `#[ignore]`d real-data tests.
 #[cfg(test)]
 pub fn real_files(ext: &str, n: usize) -> Vec<(String, Vec<u8>)> {
-    let (reader, index) = real_source();
+    let (reader, steam, index) = real_install();
     let suffix = format!(".{}", ext.to_ascii_lowercase());
     let mut files: Vec<_> = index.files.values().filter(|f| f.path.to_ascii_lowercase().ends_with(&suffix)).collect();
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -110,7 +110,7 @@ pub fn real_files(ext: &str, n: usize) -> Vec<(String, Vec<u8>)> {
         .step_by(step)
         .take(n)
         .filter_map(|f| {
-            crate::bundles::extract::extract_bundle_file_sync(f, &index, Some(&reader), None).map(|b| (f.path.clone(), b))
+            crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()).map(|b| (f.path.clone(), b))
         })
         .collect()
 }

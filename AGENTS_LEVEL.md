@@ -147,7 +147,7 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
 
 1. 후보는 슬롯 tag와 타일 tag가 같은 것(대소문자 무시)입니다.
 2. 8가지 `Lie`(미러 여부 × 시계 방향 4회전) 중 크기가 슬롯의 `width×height`에 맞는 것만 봅니다.
-3. 네 변의 `.et`를 파일 이름으로 비교해 맞는 변을 셉니다. `wildcard.et`는 무엇과도 맞습니다. 가장 많이 맞는 후보만 남깁니다.
+3. 네 변의 `.et`를 파일 이름으로 비교해 맞는 변을 셉니다. `wildcard.et`는 무엇과도 맞습니다. 그다음 타일 자신의 모서리 층(`TdtHeader::corners`, 놓인 방향으로 돌림)이 슬롯 모서리 높이와 같은 모양으로 오르는지 봅니다. 점수는 맞는 변 × 2 + 층이 맞으면 1이고, 가장 높은 후보만 남깁니다. 층을 보지 않으면 변이 같은 언덕 타일이 엉뚱한 방향이나 변형으로 놓여, 이웃 타일 사이에 층 높이만큼 틈이 납니다.
 4. 남은 타일 중 하나를 (col, row) 해시와 가중치로 고릅니다. 같은 슬롯에서는 항상 같은 결과가 나옵니다.
 5. 미러는 미러 없는 Lie가 하나도 없을 때만 씁니다.
 6. 슬롯 위치는 `origin`(NE/SE/NW/SW)이 가리키는 모서리 기준이므로, 남서 모서리로 바꿔 둡니다(`corner`).
@@ -166,7 +166,10 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
    - 셀의 주 메시 shape 머티리얼: `.tgt`의 `SubTileMaterialIndices`(셀마다, 남서부터 행 우선)는 (NormalMaterials 번호, 개수) 쌍 목록이고, 셀의 주 메시 shape에 차례로 붙입니다(shape 수 7, 29, 51, 1인 셀로 확인). V1 `.tgt`는 `normal_materials`(머티리얼, 개수)입니다.
    - 지면 shape는 타일셋 `MaterialsList`(`.mtd`)의 기본 그룹(이름 없는 것, 없으면 첫 그룹)의 첫 머티리얼을 받습니다.
    - 같은 메시는 `CellRef`의 키(`tgm|tgt`)로 한 번만 읽습니다. 같은 `.tgm`이라도 `.tgt`가 다르면 머티리얼이 다르기 때문입니다.
-5. `lay`가 배치의 회전·미러 행렬과 오프셋(타일 단위 × `WORLD_UNITS_PER_TILE`)을 셀마다 계산합니다. 슬롯 모서리 높이(`Placement::corners`)가 모두 같으면 층 높이만큼 올리고, 다르면 셀 메시를 쌍선형으로 휘어 사본을 만듭니다(`mesh_preview::lifted`, `Bent`에 캐시).
+5. `lay`가 배치의 회전·미러 행렬과 오프셋(타일 단위 × `WORLD_UNITS_PER_TILE`)을 셀마다 계산합니다.
+   - 타일은 자기 모서리의 층을 메시에 직접 모델링합니다. `.tdt`(v14, v15)의 크기 2바이트와 모서리 지면 종류 4개(u32) 뒤의 4바이트가 남서·남동·북동·북서 모서리의 층입니다(`TdtHeader::corners`). 예: `CcM_CcM_01`은 `00 01 01 01`이고, 메시의 동·북 변이 정확히 −125(한 층 위)에 있습니다. 복사 타일은 바탕 타일의 값을 씁니다.
+   - 올리는 양 = 슬롯 모서리 높이(`Placement::corners`) − 놓인 방향으로 돌린 타일 자신의 모서리 층. 네 값이 같으면 그만큼 통째로 올리고, 다르면 차이만큼 셀 메시를 쌍선형으로 휘어 사본을 만듭니다(`mesh_preview::lifted`, `Bent`에 캐시). 1_11에서 휘는 셀은 528개 중 26개이고, 모두 기울어진 슬롯에 놓인 평평한 채움 타일입니다.
+   - 층 하나 = `StoreyHeight` × 타일/32 월드 단위(`STOREY_UNIT`). 타일 메시로 확인했습니다: woods(16)에서 125, bluff(32)에서 250, Aggorat(10)에서 두 층에 156.
 6. 은신처: [assemble](src/ui/mesh_preview.rs)이 모두를 메시 하나로 합칩니다. shape는 (이름, 머티리얼)별로 묶입니다. 레벨은 합치지 않고 인스턴싱합니다(아래 "레벨 3D 빌드").
 
 ### 4. 머티리얼과 텍스처(지연 로드)
@@ -213,9 +216,9 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
 
 추측과 남은 것:
 
-- 층 높이 = `StoreyHeight` × (250/23) 월드 단위는 추측입니다(`STOREY_UNIT`).
 - 땅 종류별 블렌딩이 없어 지면은 기본 머티리얼 하나입니다. 레이캐스트 풀(`grassmeshworld.fxgraph`)은 숨깁니다(`is_unseen`).
-- 일부 타일 경계에 가는 어두운 틈이 보입니다(층 높이나 겹침이 어긋나는 곳으로 보임). void 칸과 끝 방 자리에 구멍이 있습니다.
+- void 칸과 끝 방 자리에 구멍이 있습니다.
+- bluff의 `Abyss_Streambank` 타일은 모서리 층 1이 메시에서 250 아래에 있습니다(다른 타일셋은 위). 물가 타일만의 규칙인지 아직 모릅니다.
 
 ### 실데이터 확인
 

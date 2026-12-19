@@ -315,16 +315,20 @@ impl Hideout {
                 let Slot::K(k) = slot else { continue };
                 let tag = k.slot_tag.as_deref().unwrap_or("");
                 let want = k.edges.each_ref().map(|e| edge_name(e.edge.as_deref().unwrap_or("")));
+                let heights = k.corners.each_ref().map(|c| c.height);
                 let mut options: Vec<(usize, Lie, usize)> = Vec::new();
                 for (i, candidate) in candidates.iter().enumerate().filter(|(_, c)| c.header.tag.eq_ignore_ascii_case(tag)) {
                     // A tile lists its edges in the order a room's slot does.
                     let have = candidate.header.edges.each_ref().map(|e| edge_name(e));
                     for lie in Lie::ALL.into_iter().filter(|lie| lie.size(candidate.header.size) == [k.width, k.height]) {
-                        let fit = lie.edges(have.each_ref()).iter().zip(&want).filter(|(a, b)| edges_meet(a, b)).count();
-                        options.push((i, lie, fit));
+                        let edges = lie.edges(have.each_ref()).iter().zip(&want).filter(|(a, b)| edges_meet(a, b)).count();
+                        // A tile models its own corners' storeys, so it fits where they rise as the slot's do.
+                        let own = lie.corners(candidate.header.corners.map(i32::from));
+                        let level = (0..4).all(|c| heights[c] - own[c] == heights[0] - own[0]);
+                        options.push((i, lie, edges * 2 + level as usize));
                     }
                 }
-                // The best fit, which is all four edges unless the tile set has no such tile.
+                // The best fit, which is all four edges and the corners' storeys unless the tile set has no such tile.
                 let best = options.iter().map(|o| o.2).max();
                 options.retain(|o| Some(o.2) == best);
                 if options.is_empty() {
@@ -675,8 +679,9 @@ impl<'a> Heights<'a> {
     }
 }
 
-/// World units per unit of a `master.tsi`'s `StoreyHeight`: a guess, the grid's subtile (a tile is 23 of them).
-const STOREY_UNIT: f32 = TILE / crate::parsers::arm::SUBTILES_PER_TILE;
+/// World units per unit of a `master.tsi`'s `StoreyHeight`, a thirty-second of a tile: tiles model a storey of their own
+/// corners as 125 units in the woods (`StoreyHeight` 16), 250 on the bluff (32) and 156 for two in Aggorat (10).
+const STOREY_UNIT: f32 = TILE / 32.0;
 
 /// One cell laid: its placement, the name its copies are drawn under, its mesh, and the turn and shift into the room.
 type Part = (usize, String, std::sync::Arc<MeshData>, Turn, [f32; 3]);
@@ -694,7 +699,9 @@ fn lay(candidates: &[Candidate], placements: &[Placement], cells: &Cells, meshes
         let [w, h] = size;
         let (m, o) = placement.lie.transform(w as f32 * TILE, h as f32 * TILE);
         let [fw, fh] = placement.lie.size(size).map(|v| v as f32 * TILE);
-        let c = placement.corners;
+        // A tile models its own corners' storeys; it is lifted by how far its slot's stand above them.
+        let own = placement.lie.corners(candidates[placement.tile].header.corners.map(i32::from));
+        let c: [i32; 4] = std::array::from_fn(|k| placement.corners[k] - own[k]);
         let low = *c.iter().min().unwrap_or(&0);
         let level = storey == 0.0 || c.iter().all(|&v| v == low);
         for CellRef { key: path, at: [x, y], .. } in cells.get(&placement.tile).into_iter().flatten() {
@@ -912,8 +919,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_turns_so_its_own_storeys_rise_as_its_slot_does() {
+        // A ledge tile rising to the north, in a slot rising to the east: only a quarter turn one way fits its corners.
+        let ledge = Candidate { path: String::new(), header: TdtHeader { version: 14, tgts: Vec::new(), tag: String::new(), size: [3, 3], edges: Default::default(), base: None, corners: [0, 0, 1, 1] }, weight: 1 };
+        let mut k = slot(3, 3, Direction::SW);
+        for (corner, height) in k.corners.iter_mut().zip([0, 1, 1, 0]) {
+            corner.height = height;
+        }
+        let arm = ArmFile { grid: vec![vec![Slot::K(k)]], ..Default::default() };
+        for _ in 0..4 {
+            let placed = Hideout::empty().place(&arm, std::slice::from_ref(&ledge));
+            let [one] = placed.as_slice() else { panic!("{} placed", placed.len()) };
+            assert_eq!(one.lie.corners(ledge.header.corners.map(i32::from)), [0, 1, 1, 0], "{:?}", one.lie);
+        }
+    }
+
+    #[test]
     fn a_random_pick_follows_the_weights_and_stays_put() {
-        let tile = |weight| Candidate { path: String::new(), header: TdtHeader { version: 14, tgts: Vec::new(), tag: String::new(), size: [3, 3], edges: Default::default(), base: None }, weight };
+        let tile = |weight| Candidate { path: String::new(), header: TdtHeader { version: 14, tgts: Vec::new(), tag: String::new(), size: [3, 3], edges: Default::default(), base: None, corners: [0; 4] }, weight };
         let candidates = [tile(1), tile(0), tile(3)];
         let fits = [0, 2];
         let picks: Vec<usize> = (0..400).map(|i| pick(&fits, &candidates, i % 20, i / 20)).collect();
