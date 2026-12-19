@@ -161,8 +161,8 @@ mod tests {
         let painted = |focus: Option<&mut LineFocus>| -> String {
             let ctx = egui::Context::default();
             let mut focus = focus;
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let output = crate::ui::run_ui(&ctx, egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     LinkedTextViewer::show(ui, 1, &text, &mut String::new(), focus.as_deref_mut());
                 });
             });

@@ -1,0 +1,1294 @@
+//! The preview drawn with wgpu: the picture `gpu` draws with OpenGL, built from the same [`Scene`].
+//! egui's prepare step draws it as passes into textures of its own (the key light's shadow map, then the
+//! backdrop, the model and the floor into a multisampled linear picture), and its paint step only copies the
+//! finished picture into egui's frame. Effects follow the model in a pass that tests against its depth and reads it
+//! for soft particles, and haze last, over a copy of everything drawn before it.
+
+use super::gpu::{self, EffectScene, Scene, MOVING};
+use super::{Material, MeshTexture};
+use crate::render::{self, targets::SceneTargets, wgpu, PipelineParts, DEPTH_FORMAT, SCENE_FORMAT};
+use crate::ui::effects::look::{Bend, Blend, MAX_LAYERS, MAX_TEXTURES};
+use crate::ui::effects::sim::{INSTANCE, VERTEX};
+use crate::ui::effects::ParticleMesh;
+use crate::ui::material_viewer::SurfaceMap;
+use eframe::egui::{self, Rect};
+use eframe::egui_wgpu;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const SHADOW_SIZE: u32 = 2048;
+const KEEP_MESHES: usize = 8;
+const KEEP_MATERIALS: usize = 128;
+/// Bytes between one draw's settings and the next, which every device accepts as a dynamic offset.
+const DRAW_STRIDE: u64 = 256;
+/// The same for one effect draw's settings, which take more than 1024 bytes.
+const EFFECT_STRIDE: u64 = 1280;
+/// Floats per corner of a particle model: position, texture coordinates, normal.
+const CORNER: usize = 8;
+const SAMPLES: u32 = 4;
+
+/// What the window's side knows of the card's: why it cannot draw, and the pose it holds for each mesh it has.
+#[derive(Default)]
+struct Shared {
+    failed: Option<String>,
+    meshes: Vec<(u64, Option<u64>)>,
+}
+
+type Status = Arc<Mutex<Shared>>;
+
+fn lock(status: &Status) -> MutexGuard<'_, Shared> {
+    status.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn status(ctx: &egui::Context) -> Option<Status> {
+    ctx.data(|d| d.get_temp::<Status>(egui::Id::unique("mesh_preview_wgpu")))
+}
+
+/// Whether the window is drawn with wgpu and the preview draws there.
+pub(super) fn installed(ctx: &egui::Context) -> bool {
+    status(ctx).is_some()
+}
+
+/// Sets the preview up on the window's wgpu device. Called once, when the window is made.
+pub fn install(state: &egui_wgpu::RenderState, ctx: &egui::Context) {
+    let status = Status::default();
+    let preview = Preview::new(state, status.clone());
+    if let Err(problem) = &preview.pipelines {
+        lock(&status).failed = Some(problem.clone());
+    }
+    // wgpu ends the program on an error nobody catches; one here is reported and the preview falls back to software instead.
+    let caught = status.clone();
+    state.device.on_uncaptured_error(Arc::new(move |error| {
+        eprintln!("wgpu: {}", error);
+        lock(&caught).failed.get_or_insert_with(|| format!("the graphics card reported an error: {}", error));
+    }));
+    state.renderer.write().callback_resources.insert(preview);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("mesh_preview_wgpu"), status));
+}
+
+/// Why the graphics card cannot draw the preview, once that is known.
+pub(super) fn problem(ctx: &egui::Context) -> Option<String> {
+    status(ctx).and_then(|s| lock(&s).failed.clone())
+}
+
+/// Queues the picture for egui's painter; false when the graphics card cannot draw it and the caller should.
+pub(super) fn draw(painter: &egui::Painter, view: gpu::View) -> bool {
+    let Some(status) = status(painter.ctx()) else {
+        return false;
+    };
+    let known = {
+        let shared = lock(&status);
+        if shared.failed.is_some() {
+            return false;
+        }
+        shared.meshes.iter().find(|(serial, _)| *serial == view.mesh.serial).map(|(_, pose)| *pose)
+    };
+    let rect = view.rect;
+    let picture = Picture { scene: gpu::scene(view, known), rect, pass: painter.ctx().cumulative_pass_nr(), slot: AtomicUsize::new(usize::MAX) };
+    painter.add(egui_wgpu::Callback::new_paint_callback(rect, picture));
+    true
+}
+
+/// One picture on its way through egui: drawn in `prepare`, copied in `paint`.
+struct Picture {
+    scene: Scene,
+    rect: Rect,
+    /// egui's pass the picture was asked for in, which tells the pictures of one frame from the next.
+    pass: u64,
+    /// Which of the preview's slots `prepare` drew it into.
+    slot: AtomicUsize,
+}
+
+impl egui_wgpu::CallbackTrait for Picture {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen: &egui_wgpu::ScreenDescriptor,
+        encoder: &mut wgpu::CommandEncoder,
+        resources: &mut egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let Some(preview) = resources.get_mut::<Preview>() else {
+            return Vec::new();
+        };
+        let pixels = |points: f32| (points * screen.pixels_per_point).round().clamp(1.0, 8192.0) as u32;
+        let size = [pixels(self.rect.width()), pixels(self.rect.height())];
+        let slot = preview.slot_for(self.pass);
+        self.slot.store(slot, Ordering::Relaxed);
+        if let Err(problem) = preview.render(device, queue, encoder, slot, size, &self.scene) {
+            lock(&preview.status).failed.get_or_insert(problem);
+        }
+        Vec::new()
+    }
+
+    fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &egui_wgpu::CallbackResources) {
+        let Some(preview) = resources.get::<Preview>() else {
+            return;
+        };
+        let (Ok(pipelines), Some(Some(group))) = (&preview.pipelines, preview.slots.get(self.slot.load(Ordering::Relaxed)).map(|s| s.present.as_ref())) else {
+            return;
+        };
+        pass.set_pipeline(&pipelines.present);
+        pass.set_bind_group(0, group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// Every pass's settings for one picture, as `frame.wgsl` reads them.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrameUniform {
+    clip: [f32; 16],
+    light_clip: [f32; 16],
+    eye: [f32; 4],
+    key: [f32; 4],
+    fill: [f32; 4],
+    up: [f32; 4],
+    flat_light: [f32; 4],
+    ray: [f32; 4],
+    across: [f32; 4],
+    rise: [f32; 4],
+    line: [f32; 4],
+    backdrop_top: [f32; 4],
+    backdrop_bottom: [f32; 4],
+    wire: [f32; 4],
+}
+
+/// One draw's settings, as `material.wgsl` reads them.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct DrawUniform {
+    tint: [f32; 4],
+    glow_colour: [f32; 4],
+    flags: [u32; 4],
+}
+
+fn with(v: [f32; 3], w: f32) -> [f32; 4] {
+    [v[0], v[1], v[2], w]
+}
+
+impl FrameUniform {
+    fn new(scene: &Scene) -> Self {
+        let ground = &scene.ground;
+        let (top, bottom) = if scene.dark { ([0.125, 0.13, 0.165], [0.06, 0.06, 0.075]) } else { ([0.975, 0.975, 0.99], [0.87, 0.87, 0.9]) };
+        Self {
+            clip: render::depth_zero_to_one(scene.clip),
+            light_clip: render::depth_zero_to_one(scene.light_clip),
+            eye: with(scene.eye, scene.reach),
+            key: with(scene.key, scene.lit as u8 as f32),
+            fill: with(scene.fill, 0.0),
+            up: with(scene.up, 0.0),
+            flat_light: with(scene.flat_light, 0.0),
+            ray: with(ground.ray, ground.level),
+            across: with(ground.across, ground.step),
+            rise: with(ground.rise, ground.axis as f32),
+            line: with(ground.line, (scene.lit && ground.shaded) as u8 as f32),
+            backdrop_top: with(top, 1.0),
+            backdrop_bottom: with(bottom, 1.0),
+            wire: if scene.dark { [1.0, 1.0, 1.0, 0.27] } else { [0.0, 0.0, 0.0, 0.27] },
+        }
+    }
+}
+
+/// One effect draw's settings, as `effect.wgsl` reads them.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct EffectUniform {
+    kind: [[f32; 4]; MAX_LAYERS],
+    how: [[f32; 4]; MAX_LAYERS],
+    uv: [[f32; 4]; MAX_LAYERS],
+    offset_cells: [[f32; 4]; MAX_LAYERS],
+    turn: [[f32; 4]; MAX_LAYERS],
+    remap: [[f32; 4]; MAX_LAYERS * 2],
+    ramp: [[f32; 4]; 16],
+    modes: [f32; 4],
+    amounts: [f32; 4],
+    bend: [f32; 4],
+    soft: [f32; 4],
+    alpha_step: [f32; 4],
+    screen: [f32; 4],
+}
+
+/// Which way an effect draw blends: alpha, additive or premultiplied, as `amounts.w` in `effect.wgsl` numbers them.
+fn blend_mode(draw: &gpu::EffectDraw) -> usize {
+    match (draw.look.bend, draw.blend) {
+        (Some(_), _) | (_, Blend::Alpha) => 0,
+        (_, Blend::Additive) => 1,
+        (_, Blend::Premultiplied) => 2,
+    }
+}
+
+impl EffectUniform {
+    /// `loaded` says which layers have their texture on the card; the textures in use are numbered in layer order.
+    fn new(draw: &gpu::EffectDraw, loaded: &[bool; MAX_LAYERS], effects: &EffectScene, scene: &Scene, size: [u32; 2]) -> Self {
+        let mut u: Self = bytemuck::Zeroable::zeroed();
+        let look = &draw.look;
+        let mut unit = 0;
+        for (i, layer) in look.layers.iter().enumerate().take(MAX_LAYERS) {
+            let has = loaded[i] && unit < MAX_TEXTURES;
+            // A texture still on its way, or one that could not be read, is drawn as a soft dot.
+            let shape = if layer.texture.is_some() && !has { 4.0 } else { layer.shape as f32 };
+            u.kind[i] = [has as u8 as f32, shape, layer.channel as f32, layer.target as f32];
+            u.how[i] = [layer.op as f32, layer.scalar, layer.srgb as u8 as f32, unit as f32];
+            u.uv[i] = [layer.tiling[0], layer.tiling[1], layer.scroll[0], layer.scroll[1]];
+            u.offset_cells[i] = [layer.offset[0], layer.offset[1], layer.frames[0], layer.frames[1]];
+            u.turn[i] = [layer.jitter[0], layer.jitter[1], layer.rotation[0], layer.rotation[1]];
+            u.remap[i * 2] = [layer.remap[0], layer.remap[1], layer.remap[2], layer.remap[3]];
+            u.remap[i * 2 + 1] = [layer.remap[4], layer.remap[5], layer.remap[6], layer.remap[7]];
+            if has {
+                unit += 1;
+            }
+        }
+        let ramp_mode = match (&look.ramp, look.ramp_from_alpha) {
+            (None, _) => 0.0,
+            (Some(_), true) => 1.0,
+            (Some(_), false) => 2.0,
+        };
+        if let Some(ramp) = &look.ramp {
+            for (into, colour) in u.ramp.iter_mut().zip(ramp) {
+                *into = with(*colour, 0.0);
+            }
+        }
+        let (bend, amount) = match look.bend {
+            None => (0.0, 0.0),
+            Some(Bend::Shimmer(strength)) => (1.0, strength),
+            Some(Bend::Blur(intensity)) => (2.0, intensity),
+        };
+        u.modes = [look.layers.len().min(MAX_LAYERS) as f32, ramp_mode, look.soft_edge as u8 as f32, look.luminance_alpha as u8 as f32];
+        u.amounts = [look.erosion.clamp(0.0, 1.0), look.alpha_scale, effects.time, blend_mode(draw) as f32];
+        u.bend = [bend, amount, draw.cells[0], draw.cells[1]];
+        u.soft = with(look.soft_particle.unwrap_or([0.0; 3]), 0.0);
+        u.alpha_step = look.alpha_step.map_or([0.0; 4], |[centre, steepness]| [1.0, centre, steepness, 0.0]);
+        u.screen = [size[0] as f32, size[1] as f32, scene.depth_range[0], scene.depth_range[1]];
+        u
+    }
+}
+
+struct GpuMesh {
+    serial: u64,
+    /// Position, normal and tangent, `MOVING` floats a vertex, rewritten when the pose changes.
+    moving: wgpu::Buffer,
+    uvs: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    /// Each triangle's three edges, six indices where the triangle has three, for the wireframe.
+    lines: wgpu::Buffer,
+    vertices: usize,
+    index_count: usize,
+    pose: Option<u64>,
+}
+
+struct GpuMaterial {
+    group: wgpu::BindGroup,
+    flags: [u32; 4],
+    glow_colour: [f32; 3],
+}
+
+/// Each triangle's edges as pairs of indices: a, b, b, c, c, a.
+fn edges(indices: &[u32]) -> Vec<u32> {
+    indices.chunks_exact(3).flat_map(|t| [t[0], t[1], t[1], t[2], t[2], t[0]]).collect()
+}
+
+/// A buffer that grows to what is written into it, for data sent anew each picture.
+struct Stream {
+    label: &'static str,
+    usage: wgpu::BufferUsages,
+    buffer: Option<wgpu::Buffer>,
+}
+
+impl Stream {
+    fn new(label: &'static str, usage: wgpu::BufferUsages) -> Self {
+        Self { label, usage, buffer: None }
+    }
+
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) -> Option<&wgpu::Buffer> {
+        if data.is_empty() {
+            return None;
+        }
+        if self.buffer.as_ref().is_none_or(|b| b.size() < data.len() as u64) {
+            let size = (data.len() as u64).next_power_of_two().max(256);
+            self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor { label: Some(self.label), size, usage: self.usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }));
+        }
+        let buffer = self.buffer.as_ref()?;
+        queue.write_buffer(buffer, 0, data);
+        Some(buffer)
+    }
+}
+
+/// The particle models of one set of effects, with each model's run of corners.
+struct Models {
+    source: Arc<[ParticleMesh]>,
+    corners: Option<wgpu::Buffer>,
+    ranges: Vec<std::ops::Range<u32>>,
+}
+
+/// What one picture of a frame draws with apart from the others, since every picture is prepared before any is painted.
+struct Slot {
+    targets: Option<SceneTargets>,
+    frame: wgpu::Buffer,
+    frame_group: wgpu::BindGroup,
+    light: wgpu::Buffer,
+    light_group: wgpu::BindGroup,
+    draws: wgpu::Buffer,
+    draws_group: wgpu::BindGroup,
+    capacity: usize,
+    present: Option<wgpu::BindGroup>,
+    /// The picture behind the effects and its depth, rebuilt with the targets.
+    inputs: Option<wgpu::BindGroup>,
+    cards: Stream,
+    instances: Stream,
+    effect_settings: Stream,
+    models: Option<Models>,
+}
+
+struct Pipelines {
+    frame_layout: wgpu::BindGroupLayout,
+    material_layout: wgpu::BindGroupLayout,
+    draw_layout: wgpu::BindGroupLayout,
+    light_layout: wgpu::BindGroupLayout,
+    present_layout: wgpu::BindGroupLayout,
+    effect_layout: wgpu::BindGroupLayout,
+    inputs_layout: wgpu::BindGroupLayout,
+    /// Without and with back faces culled.
+    mesh: [wgpu::RenderPipeline; 2],
+    wire: wgpu::RenderPipeline,
+    /// Cards then models, each by `blend_mode`.
+    effects: [[wgpu::RenderPipeline; 3]; 2],
+    shadow: wgpu::RenderPipeline,
+    ground: wgpu::RenderPipeline,
+    backdrop: wgpu::RenderPipeline,
+    present: wgpu::RenderPipeline,
+    shadow_map: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    material_sampler: wgpu::Sampler,
+    picture_sampler: wgpu::Sampler,
+    white: wgpu::TextureView,
+    /// The material of a draw that has none: every texture white.
+    plain: wgpu::BindGroup,
+}
+
+/// The card's side of the preview, kept in egui's callback resources.
+struct Preview {
+    status: Status,
+    pipelines: Result<Pipelines, String>,
+    samples: u32,
+    meshes: Vec<GpuMesh>,
+    materials: Vec<(Arc<Material>, GpuMaterial)>,
+    effect_textures: Vec<(Arc<Material>, wgpu::TextureView)>,
+    slots: Vec<Slot>,
+    pass: u64,
+    used: usize,
+}
+
+fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: dynamic, min_binding_size: None }, count: None }
+}
+
+fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32, kind: wgpu::SamplerBindingType) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(kind), count: None }
+}
+
+fn uniform_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+}
+
+fn data_buffer(device: &wgpu::Device, label: &str, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    use wgpu::util::DeviceExt;
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: data, usage })
+}
+
+/// The texture with every halving `MeshTexture` holds, as its mip levels.
+fn upload(device: &wgpu::Device, queue: &wgpu::Queue, texture: &MeshTexture, srgb: bool) -> wgpu::TextureView {
+    let base = &texture.levels[0];
+    let size = wgpu::Extent3d { width: base.width as u32, height: base.height as u32, depth_or_array_layers: 1 };
+    let made = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("preview material"),
+        size,
+        mip_level_count: texture.levels.len() as u32,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm },
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (mip, level) in texture.levels.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &made, mip_level: mip as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            level.pixels.as_flattened(),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(level.width as u32 * 4), rows_per_image: Some(level.height as u32) },
+            wgpu::Extent3d { width: level.width as u32, height: level.height as u32, depth_or_array_layers: 1 },
+        );
+    }
+    made.create_view(&Default::default())
+}
+
+impl Pipelines {
+    fn new(state: &egui_wgpu::RenderState, samples: u32) -> Result<Self, String> {
+        let device = &state.device;
+        let vertex = wgpu::ShaderStages::VERTEX;
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let float = wgpu::TextureSampleType::Float { filterable: true };
+        let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries });
+        let frame_layout = layout("preview frame", &[uniform_entry(0, vertex | fragment, false), texture_entry(1, wgpu::TextureSampleType::Depth), sampler_entry(2, wgpu::SamplerBindingType::Comparison)]);
+        let material_layout = layout(
+            "preview material",
+            &[sampler_entry(0, wgpu::SamplerBindingType::Filtering), texture_entry(1, float), texture_entry(2, float), texture_entry(3, float), texture_entry(4, float)],
+        );
+        let draw_layout = layout("preview draw", &[uniform_entry(0, fragment, true)]);
+        let light_layout = layout("preview light", &[uniform_entry(0, vertex, false)]);
+        let present_layout = layout("preview present", &[texture_entry(0, float), sampler_entry(1, wgpu::SamplerBindingType::Filtering)]);
+        let effect_layout = layout("preview effect", &[uniform_entry(0, fragment, true)]);
+        let depth_input = wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: fragment,
+            ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 },
+            count: None,
+        };
+        let inputs_layout = layout("preview effect inputs", &[texture_entry(0, float), sampler_entry(1, wgpu::SamplerBindingType::Filtering), depth_input]);
+        let pipeline_layout = |label, groups: &[&wgpu::BindGroupLayout]| {
+            let groups: Vec<Option<&wgpu::BindGroupLayout>> = groups.iter().copied().map(Some).collect();
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(label), bind_group_layouts: &groups, immediate_size: 0 })
+        };
+        let model_layout = pipeline_layout("preview model", &[&frame_layout, &material_layout, &draw_layout]);
+        let shadow_layout = pipeline_layout("preview shadow", &[&light_layout, &material_layout, &draw_layout]);
+        let screen_layout = pipeline_layout("preview screen", &[&frame_layout]);
+        let present_pipeline_layout = pipeline_layout("preview present", &[&present_layout]);
+        let effect_pipeline_layout = pipeline_layout("preview effect", &[&frame_layout, &material_layout, &effect_layout, &inputs_layout]);
+
+        let moving_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
+        let uv_attributes = wgpu::vertex_attr_array![3 => Float32x2];
+        let buffers = [
+            Some(wgpu::VertexBufferLayout { array_stride: (MOVING * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &moving_attributes }),
+            Some(wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &uv_attributes }),
+        ];
+        let less = wgpu::CompareFunction::Less;
+        let triangles = wgpu::PrimitiveTopology::TriangleList;
+        let mesh_module = render::module(device, "mesh", &[])?;
+        let mesh = |cull| {
+            render::pipeline(
+                device,
+                PipelineParts {
+                    label: "preview model",
+                    layout: &model_layout,
+                    module: &mesh_module,
+                    vertex_entry: "vs_main",
+                    fragment_entry: "fs_main",
+                    topology: triangles,
+                    buffers: &buffers,
+                    target: Some((SCENE_FORMAT, None)),
+                    depth: Some(render::depth(less, true)),
+                    cull,
+                    samples,
+                },
+            )
+        };
+        let shadow_module = render::module(device, "shadow", &[])?;
+        let shadow = render::pipeline(
+            device,
+            PipelineParts {
+                label: "preview shadow",
+                layout: &shadow_layout,
+                module: &shadow_module,
+                vertex_entry: "vs_main",
+                fragment_entry: "fs_main",
+                topology: triangles,
+                buffers: &buffers,
+                target: None,
+                depth: Some(wgpu::DepthStencilState { bias: wgpu::DepthBiasState { constant: 4, slope_scale: 2.0, clamp: 0.0 }, ..render::depth(less, true) }),
+                cull: None,
+                samples: 1,
+            },
+        )?;
+        let premultiplied = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+        let screen = |name: &str, blend, depth| -> Result<wgpu::RenderPipeline, String> {
+            let module = render::module(device, name, &[])?;
+            render::pipeline(
+                device,
+                PipelineParts {
+                    label: name,
+                    layout: &screen_layout,
+                    module: &module,
+                    vertex_entry: "vs_screen",
+                    fragment_entry: "fs_main",
+                    topology: triangles,
+                    buffers: &[],
+                    target: Some((SCENE_FORMAT, blend)),
+                    depth: Some(depth),
+                    cull: None,
+                    samples,
+                },
+            )
+        };
+        let backdrop = screen("backdrop", None, render::depth(wgpu::CompareFunction::Always, false))?;
+        let ground = screen("ground", Some(wgpu::BlendState { color: premultiplied, alpha: premultiplied }), render::depth(less, false))?;
+        let present_module = render::module(device, "present", if state.target_format.is_srgb() { &["TARGET_SRGB"] } else { &[] })?;
+        let present = render::pipeline(
+            device,
+            PipelineParts {
+                label: "preview present",
+                layout: &present_pipeline_layout,
+                module: &present_module,
+                vertex_entry: "vs_screen",
+                fragment_entry: "fs_main",
+                topology: triangles,
+                buffers: &[],
+                target: Some((state.target_format, None)),
+                depth: None,
+                cull: None,
+                samples: 1,
+            },
+        )?;
+
+        let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::SrcAlpha, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+        let wire = render::pipeline(
+            device,
+            PipelineParts {
+                label: "preview wireframe",
+                layout: &model_layout,
+                module: &mesh_module,
+                vertex_entry: "vs_wire",
+                fragment_entry: "fs_wire",
+                topology: wgpu::PrimitiveTopology::LineList,
+                buffers: &buffers,
+                target: Some((SCENE_FORMAT, Some(wgpu::BlendState { color: over, alpha: over }))),
+                depth: Some(render::depth(wgpu::CompareFunction::LessEqual, false)),
+                cull: None,
+                samples,
+            },
+        )?;
+
+        // Effects keep the picture's alpha as it is; only colour blends.
+        let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+        let colour = |src, dst| wgpu::BlendState { color: wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add }, alpha: keep };
+        use wgpu::BlendFactor::{One, OneMinusSrcAlpha, SrcAlpha};
+        let blends = [colour(SrcAlpha, OneMinusSrcAlpha), colour(One, One), colour(One, OneMinusSrcAlpha)];
+        let card_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3];
+        let corner_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 8 => Float32x3];
+        let instance_attributes = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Float32x3, 7 => Float32x3];
+        let card_buffers = [Some(wgpu::VertexBufferLayout { array_stride: (VERTEX * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &card_attributes })];
+        let model_buffers = [
+            Some(wgpu::VertexBufferLayout { array_stride: (CORNER * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &corner_attributes }),
+            Some(wgpu::VertexBufferLayout { array_stride: (INSTANCE * 4) as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &instance_attributes }),
+        ];
+        let effects = |model: bool| -> Result<[wgpu::RenderPipeline; 3], String> {
+            let mut defines = Vec::new();
+            if model {
+                defines.push("MODEL");
+            }
+            if samples > 1 {
+                defines.push("MULTISAMPLED");
+            }
+            let module = render::module(device, "effect", &defines)?;
+            let made: Result<Vec<_>, String> = blends
+                .iter()
+                .map(|blend| {
+                    render::pipeline(
+                        device,
+                        PipelineParts {
+                            label: if model { "preview effect models" } else { "preview effect cards" },
+                            layout: &effect_pipeline_layout,
+                            module: &module,
+                            vertex_entry: "vs_main",
+                            fragment_entry: "fs_main",
+                            topology: triangles,
+                            buffers: if model { &model_buffers } else { &card_buffers },
+                            target: Some((SCENE_FORMAT, Some(*blend))),
+                            depth: Some(render::depth(less, false)),
+                            cull: None,
+                            samples,
+                        },
+                    )
+                })
+                .collect();
+            made?.try_into().map_err(|_| "three blends make three pipelines".to_string())
+        };
+        let effects = [effects(false)?, effects(true)?];
+
+        let shadow_map = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("preview shadow map"),
+                size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let linear = wgpu::FilterMode::Linear;
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("preview shadow"), mag_filter: linear, min_filter: linear, compare: Some(wgpu::CompareFunction::LessEqual), ..Default::default() });
+        let anisotropic = state.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::ANISOTROPIC_FILTERING);
+        let repeat = wgpu::AddressMode::Repeat;
+        let material_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("preview material"),
+            address_mode_u: repeat,
+            address_mode_v: repeat,
+            mag_filter: linear,
+            min_filter: linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: if anisotropic { 8 } else { 1 },
+            ..Default::default()
+        });
+        let picture_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("preview picture"), ..Default::default() });
+        let white = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview white"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        state.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &white, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            &[255; 4],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let white = white.create_view(&Default::default());
+        let plain = material_group(device, &material_layout, &material_sampler, [&white, &white, &white, &white]);
+        Ok(Self {
+            mesh: [mesh(None)?, mesh(Some(wgpu::Face::Back))?],
+            wire,
+            effects,
+            effect_layout,
+            inputs_layout,
+            frame_layout,
+            material_layout,
+            draw_layout,
+            light_layout,
+            present_layout,
+            shadow,
+            ground,
+            backdrop,
+            present,
+            shadow_map,
+            shadow_sampler,
+            material_sampler,
+            picture_sampler,
+            white,
+            plain,
+        })
+    }
+}
+
+fn material_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, views: [&wgpu::TextureView; 4]) -> wgpu::BindGroup {
+    let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Sampler(sampler) }];
+    entries.extend(views.iter().enumerate().map(|(i, view)| wgpu::BindGroupEntry { binding: i as u32 + 1, resource: wgpu::BindingResource::TextureView(view) }));
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview material"), layout, entries: &entries })
+}
+
+fn draws_group(device: &wgpu::Device, pipelines: &Pipelines, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("preview draws"),
+        layout: &pipelines.draw_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<DrawUniform>() as u64) }),
+        }],
+    })
+}
+
+impl Slot {
+    fn new(device: &wgpu::Device, pipelines: &Pipelines) -> Self {
+        let frame = uniform_buffer(device, "preview frame", std::mem::size_of::<FrameUniform>() as u64);
+        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview frame"),
+            layout: &pipelines.frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pipelines.shadow_map) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&pipelines.shadow_sampler) },
+            ],
+        });
+        let light = uniform_buffer(device, "preview light", 64);
+        let light_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview light"),
+            layout: &pipelines.light_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: light.as_entire_binding() }],
+        });
+        let capacity = 8;
+        let draws = uniform_buffer(device, "preview draws", DRAW_STRIDE * capacity as u64);
+        let draws_group = draws_group(device, pipelines, &draws);
+        Self {
+            targets: None,
+            frame,
+            frame_group,
+            light,
+            light_group,
+            draws,
+            draws_group,
+            capacity,
+            present: None,
+            inputs: None,
+            cards: Stream::new("preview effect cards", wgpu::BufferUsages::VERTEX),
+            instances: Stream::new("preview effect instances", wgpu::BufferUsages::VERTEX),
+            effect_settings: Stream::new("preview effect settings", wgpu::BufferUsages::UNIFORM),
+            models: None,
+        }
+    }
+}
+
+impl Preview {
+    fn new(state: &egui_wgpu::RenderState, status: Status) -> Self {
+        let samples = render::samples(&state.adapter, &[SCENE_FORMAT, DEPTH_FORMAT], SAMPLES);
+        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: Vec::new(), materials: Vec::new(), effect_textures: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0 }
+    }
+
+    /// The slot for the next picture of egui's pass `pass`; slots no picture of the last pass used are let go.
+    fn slot_for(&mut self, pass: u64) -> usize {
+        if pass != self.pass {
+            self.slots.truncate(self.used);
+            self.pass = pass;
+            self.used = 0;
+        }
+        self.used += 1;
+        self.used - 1
+    }
+
+    /// The mesh's buffers, sent first if the card has not seen it, and moved to the scene's pose.
+    fn mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) -> Option<usize> {
+        if let Some(at) = self.meshes.iter().position(|m| m.serial == scene.mesh) {
+            let mesh = self.meshes.remove(at);
+            self.meshes.push(mesh);
+        } else if let Some(geometry) = scene.geometry.as_ref().filter(|g| g.vertices > 0 && !g.indices.is_empty() && g.uvs.len() == g.vertices * 2) {
+            let vertex = wgpu::BufferUsages::VERTEX;
+            self.meshes.push(GpuMesh {
+                serial: scene.mesh,
+                moving: device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview pose"), size: (geometry.vertices * MOVING * 4) as u64, usage: vertex | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+                uvs: data_buffer(device, "preview uvs", bytemuck::cast_slice(&geometry.uvs), vertex),
+                indices: data_buffer(device, "preview indices", bytemuck::cast_slice(&geometry.indices), wgpu::BufferUsages::INDEX),
+                lines: data_buffer(device, "preview edges", bytemuck::cast_slice(&edges(&geometry.indices)), wgpu::BufferUsages::INDEX),
+                vertices: geometry.vertices,
+                index_count: geometry.indices.len(),
+                pose: None,
+            });
+            if self.meshes.len() > KEEP_MESHES {
+                self.meshes.remove(0);
+            }
+        } else {
+            return None;
+        }
+        let mesh = self.meshes.last_mut().expect("the mesh was just placed last");
+        if let Some(moving) = scene.moving.as_ref().filter(|m| m.len() == mesh.vertices * MOVING && mesh.pose != Some(scene.pose)) {
+            queue.write_buffer(&mesh.moving, 0, bytemuck::cast_slice(moving));
+            mesh.pose = Some(scene.pose);
+        }
+        mesh.pose.is_some().then_some(self.meshes.len() - 1)
+    }
+
+    /// The card's copy of each draw's material, sent the first time it is drawn.
+    fn materials(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) -> Vec<Option<usize>> {
+        let Ok(pipelines) = &self.pipelines else {
+            return Vec::new();
+        };
+        for material in scene.draws.iter().filter_map(|d| d.material.as_ref()) {
+            if self.materials.iter().any(|(m, _)| Arc::ptr_eq(m, material)) {
+                continue;
+            }
+            let send = |texture: Option<&MeshTexture>, srgb| texture.map(|t| upload(device, queue, t, srgb));
+            let colour = send(material.colour.as_ref(), true);
+            let surface = send(material.surface.as_ref().map(|(t, _)| t), false);
+            let glow = send(material.glow.as_ref().map(|g| &g.texture), true);
+            let mask = send(material.glow.as_ref().and_then(|g| g.mask.as_ref()), false);
+            let kind = match material.surface.as_ref().map(|(_, packing)| *packing) {
+                Some(SurfaceMap::NormalGlossAo) => 1,
+                Some(SurfaceMap::NormalSpec) => 2,
+                None => 0,
+            };
+            let cut_out = material.colour.as_ref().is_some_and(|t| t.cut_out);
+            let glow_kind = if glow.is_none() { 0 } else if mask.is_some() { 2 } else { 1 };
+            let views = [&colour, &surface, &glow, &mask].map(|v| v.as_ref().unwrap_or(&pipelines.white));
+            let group = material_group(device, &pipelines.material_layout, &pipelines.material_sampler, views);
+            let gpu = GpuMaterial { group, flags: [colour.is_some() as u32, cut_out as u32, kind, glow_kind], glow_colour: material.glow.as_ref().map_or([0.0; 3], |g| g.colour) };
+            self.materials.push((material.clone(), gpu));
+            if self.materials.len() > KEEP_MATERIALS {
+                self.materials.remove(0);
+            }
+        }
+        scene.draws.iter().map(|d| d.material.as_ref().and_then(|m| self.materials.iter().position(|(known, _)| Arc::ptr_eq(known, m)))).collect()
+    }
+
+    /// Each effect draw's textures by layer, sending any the card has not seen.
+    fn effect_units(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) -> Vec<[Option<wgpu::TextureView>; MAX_LAYERS]> {
+        let Some(effects) = &scene.effects else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(effects.draws.len());
+        for draw in &effects.draws {
+            let mut units: [Option<wgpu::TextureView>; MAX_LAYERS] = Default::default();
+            for (unit, material) in units.iter_mut().zip(&draw.textures) {
+                let Some((material, colour)) = material.as_ref().and_then(|m| Some((m, m.colour.as_ref()?))) else { continue };
+                if let Some((_, known)) = self.effect_textures.iter().find(|(m, _)| Arc::ptr_eq(m, material)) {
+                    *unit = Some(known.clone());
+                    continue;
+                }
+                let view = upload(device, queue, colour, false);
+                self.effect_textures.push((material.clone(), view.clone()));
+                *unit = Some(view);
+            }
+            out.push(units);
+        }
+        while self.effect_textures.len() > KEEP_MATERIALS {
+            self.effect_textures.remove(0);
+        }
+        out
+    }
+
+    fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, slot: usize, size: [u32; 2], scene: &Scene) -> Result<(), String> {
+        if lock(&self.status).failed.is_some() {
+            return Ok(());
+        }
+        let mesh = self.mesh(device, queue, scene);
+        let materials = self.materials(device, queue, scene);
+        let effect_units = self.effect_units(device, queue, scene);
+        lock(&self.status).meshes = self.meshes.iter().map(|m| (m.serial, m.pose)).collect();
+        let Ok(pipelines) = &self.pipelines else {
+            return Ok(());
+        };
+        while self.slots.len() <= slot {
+            self.slots.push(Slot::new(device, pipelines));
+        }
+        let picture = &mut self.slots[slot];
+        if picture.targets.as_ref().is_none_or(|t| t.size != size) {
+            let targets = SceneTargets::new(device, size, self.samples);
+            picture.present = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("preview present"),
+                layout: &pipelines.present_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets.colour) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&pipelines.picture_sampler) },
+                ],
+            }));
+            picture.inputs = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("preview effect inputs"),
+                layout: &pipelines.inputs_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets.behind) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&pipelines.picture_sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&targets.depth) },
+                ],
+            }));
+            picture.targets = Some(targets);
+        }
+        if picture.capacity < scene.draws.len() {
+            picture.capacity = scene.draws.len().next_power_of_two();
+            picture.draws = uniform_buffer(device, "preview draws", DRAW_STRIDE * picture.capacity as u64);
+            picture.draws_group = draws_group(device, pipelines, &picture.draws);
+        }
+
+        queue.write_buffer(&picture.frame, 0, bytemuck::bytes_of(&FrameUniform::new(scene)));
+        queue.write_buffer(&picture.light, 0, bytemuck::cast_slice(&render::depth_zero_to_one(scene.light_clip)));
+        let mut settings = vec![0u8; DRAW_STRIDE as usize * scene.draws.len()];
+        for (i, (draw, material)) in scene.draws.iter().zip(&materials).enumerate() {
+            let material = material.map(|at| &self.materials[at].1);
+            let uniform = DrawUniform {
+                tint: with(draw.tint, draw.darkest),
+                glow_colour: with(material.map_or([0.0; 3], |m| m.glow_colour), 0.0),
+                flags: material.map_or([0; 4], |m| m.flags),
+            };
+            let at = i * DRAW_STRIDE as usize;
+            settings[at..at + std::mem::size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+        }
+        if !settings.is_empty() {
+            queue.write_buffer(&picture.draws, 0, &settings);
+        }
+
+        let mesh = mesh.map(|at| &self.meshes[at]);
+        // Each draw that fits in the mesh's indices, with its material's textures.
+        let runs: Vec<(usize, std::ops::Range<u32>, &wgpu::BindGroup)> = match mesh {
+            Some(mesh) => scene
+                .draws
+                .iter()
+                .zip(&materials)
+                .enumerate()
+                .filter(|(_, (draw, _))| draw.count > 0 && draw.first + draw.count <= mesh.index_count)
+                .map(|(i, (draw, material))| (i, draw.first as u32..(draw.first + draw.count) as u32, material.map_or(&pipelines.plain, |at| &self.materials[at].1.group)))
+                .collect(),
+            None => Vec::new(),
+        };
+        let bind_mesh = |pass: &mut wgpu::RenderPass, mesh: &GpuMesh| {
+            pass.set_vertex_buffer(0, mesh.moving.slice(..));
+            pass.set_vertex_buffer(1, mesh.uvs.slice(..));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+        };
+
+        if let (Some(mesh), true) = (mesh, scene.lit) {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pipelines.shadow_map,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.shadow);
+            pass.set_bind_group(0, &picture.light_group, &[]);
+            bind_mesh(&mut pass, mesh);
+            // A material the game draws only as a shadow still casts one.
+            for (i, range, group) in &runs {
+                pass.set_bind_group(1, *group, &[]);
+                pass.set_bind_group(2, &picture.draws_group, &[(*i as u64 * DRAW_STRIDE) as u32]);
+                pass.draw_indexed(range.clone(), 0, 0..1);
+            }
+        }
+
+        let targets = picture.targets.as_ref().expect("the targets were just made");
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview picture"),
+                color_attachments: &[Some(targets.colour_attachment(Some(wgpu::Color::BLACK)))],
+                depth_stencil_attachment: Some(targets.depth_attachment()),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &picture.frame_group, &[]);
+            pass.set_pipeline(&pipelines.backdrop);
+            pass.draw(0..3, 0..1);
+            if let Some(mesh) = mesh {
+                let shown = || runs.iter().filter(|(i, _, _)| !scene.draws[*i].hidden);
+                pass.set_pipeline(&pipelines.mesh[scene.cull as usize]);
+                bind_mesh(&mut pass, mesh);
+                for (i, range, group) in shown() {
+                    pass.set_bind_group(1, *group, &[]);
+                    pass.set_bind_group(2, &picture.draws_group, &[(*i as u64 * DRAW_STRIDE) as u32]);
+                    pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+                if scene.wireframe {
+                    pass.set_pipeline(&pipelines.wire);
+                    pass.set_index_buffer(mesh.lines.slice(..), wgpu::IndexFormat::Uint32);
+                    for (i, range, group) in shown() {
+                        pass.set_bind_group(1, *group, &[]);
+                        pass.set_bind_group(2, &picture.draws_group, &[(*i as u64 * DRAW_STRIDE) as u32]);
+                        pass.draw_indexed(range.start * 2..range.end * 2, 0, 0..1);
+                    }
+                }
+            }
+            pass.set_pipeline(&pipelines.ground);
+            pass.draw(0..3, 0..1);
+        }
+
+        let Some(effects) = scene.effects.as_ref().filter(|e| !e.draws.is_empty()) else {
+            return Ok(());
+        };
+        let cards = picture.cards.write(device, queue, bytemuck::cast_slice(&effects.vertices)).cloned();
+        let instances = picture.instances.write(device, queue, bytemuck::cast_slice(&effects.instances)).cloned();
+        if !effects.instances.is_empty() && picture.models.as_ref().is_none_or(|m| !Arc::ptr_eq(&m.source, &effects.models)) {
+            let mut data: Vec<f32> = Vec::new();
+            let mut ranges = Vec::with_capacity(effects.models.len());
+            for model in effects.models.iter() {
+                let start = (data.len() / CORNER) as u32;
+                for (k, (p, uv)) in model.corners.iter().enumerate() {
+                    data.extend_from_slice(p);
+                    data.extend_from_slice(uv);
+                    data.extend_from_slice(&model.normals.get(k).copied().unwrap_or([0.0; 3]));
+                }
+                ranges.push(start..(data.len() / CORNER) as u32);
+            }
+            let corners = (!data.is_empty()).then(|| data_buffer(device, "preview effect models", bytemuck::cast_slice(&data), wgpu::BufferUsages::VERTEX));
+            picture.models = Some(Models { source: effects.models.clone(), corners, ranges });
+        }
+
+        // Each draw that has what it draws from, with its settings at its own offset and its textures.
+        let card_count = effects.vertices.len() / VERTEX;
+        let instance_count = effects.instances.len() / INSTANCE;
+        let mut settings = Vec::new();
+        let mut planned = Vec::new();
+        for (draw, units) in effects.draws.iter().zip(&effect_units) {
+            let what = match draw.model {
+                None if cards.is_some() && draw.count > 0 && draw.first + draw.count <= card_count => Some(None),
+                Some(model) if instances.is_some() && draw.count > 0 && draw.first + draw.count <= instance_count => {
+                    let models = picture.models.as_ref();
+                    models.filter(|m| m.corners.is_some()).and_then(|m| m.ranges.get(model)).filter(|r| !r.is_empty()).map(|r| Some(r.clone()))
+                }
+                _ => None,
+            };
+            let Some(corners) = what else { continue };
+            let loaded: [bool; MAX_LAYERS] = std::array::from_fn(|i| units[i].is_some());
+            let mut views: Vec<&wgpu::TextureView> = (0..MAX_LAYERS).filter_map(|i| units[i].as_ref()).take(MAX_TEXTURES).collect();
+            views.resize(4, &pipelines.white);
+            let group = material_group(device, &pipelines.material_layout, &pipelines.material_sampler, [views[0], views[1], views[2], views[3]]);
+            let uniform = EffectUniform::new(draw, &loaded, effects, scene, size);
+            let at = settings.len();
+            settings.resize(at + EFFECT_STRIDE as usize, 0u8);
+            settings[at..at + std::mem::size_of::<EffectUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+            planned.push((draw, corners, group, at as u32));
+        }
+        let Some(settings_buffer) = picture.effect_settings.write(device, queue, &settings).cloned() else {
+            return Ok(());
+        };
+        let settings_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("preview effect settings"),
+            layout: &pipelines.effect_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &settings_buffer, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<EffectUniform>() as u64) }),
+            }],
+        });
+        let inputs = picture.inputs.as_ref().expect("made with the targets");
+        let corners = picture.models.as_ref().and_then(|m| m.corners.as_ref());
+
+        // Haze comes last, over a copy of everything drawn before it.
+        for bending in [false, true] {
+            let these: Vec<_> = planned.iter().filter(|(d, ..)| d.look.bend.is_some() == bending).collect();
+            if these.is_empty() {
+                continue;
+            }
+            if bending {
+                targets.copy_behind(encoder);
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if bending { "preview haze" } else { "preview effects" }),
+                color_attachments: &[Some(targets.colour_attachment(None))],
+                depth_stencil_attachment: Some(targets.depth_read_only()),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &picture.frame_group, &[]);
+            pass.set_bind_group(3, inputs, &[]);
+            for (draw, range, group, at) in these {
+                pass.set_pipeline(&pipelines.effects[range.is_some() as usize][blend_mode(draw)]);
+                pass.set_bind_group(1, group, &[]);
+                pass.set_bind_group(2, &settings_group, &[*at]);
+                let (first, count) = (draw.first as u32, draw.count as u32);
+                match (range, &cards, &instances, corners) {
+                    (None, Some(cards), _, _) => {
+                        pass.set_vertex_buffer(0, cards.slice(..));
+                        pass.draw(first..first + count, 0..1);
+                    }
+                    (Some(range), _, Some(instances), Some(corners)) => {
+                        pass.set_vertex_buffer(0, corners.slice(..));
+                        pass.set_vertex_buffer(1, instances.slice((draw.first * INSTANCE * 4) as u64..));
+                        pass.draw(range.clone(), 0..count);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::effects::look::Look;
+    use crate::ui::mesh_preview::{empty, gpu::Draw, navigate, Camera};
+
+    /// A device of the machine's graphics card, made the way eframe makes the window's.
+    fn render_state() -> Option<egui_wgpu::RenderState> {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let renderer = egui_wgpu::Renderer::new(&device, format, Default::default());
+        Some(egui_wgpu::RenderState { adapter, available_adapters: Vec::new(), instance, device, queue, target_format: format, renderer: Arc::new(egui::mutex::RwLock::new(renderer)) })
+    }
+
+    const WIDTH: u32 = 128;
+    const HEIGHT: u32 = 96;
+
+    /// A picture read back as egui's frame would get it, RGBA by row.
+    struct Shot(Vec<u8>);
+
+    impl Shot {
+        fn at(&self, x: u32, y: u32) -> [u8; 4] {
+            let i = ((y * WIDTH + x) * 4) as usize;
+            [self.0[i], self.0[i + 1], self.0[i + 2], self.0[i + 3]]
+        }
+    }
+
+    /// A card of two triangles over the square's middle, nearer the camera, coloured `colour`.
+    fn card(cam: &Camera, colour: [f32; 4]) -> EffectScene {
+        let near = |a: f32, b: f32| [0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b - cam.fwd[k]);
+        let mut vertices = Vec::new();
+        for (a, b, u, v) in [(-1.0, -1.0, 0.0, 1.0), (1.0, -1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, -1.0, 0.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, 1.0, 0.0, 0.0)] {
+            vertices.extend_from_slice(&near(a, b));
+            vertices.extend_from_slice(&[u, v]);
+            vertices.extend_from_slice(&colour);
+            // Full life, the first seed, no atlas cell.
+            vertices.extend_from_slice(&[1.0, 0.0, -1.0]);
+        }
+        assert_eq!(vertices.len(), 6 * VERTEX);
+        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, blend: Blend::Additive, look: Look::default(), cells: [1.0, 1.0], textures: Vec::new() };
+        EffectScene { vertices, instances: Vec::new(), models: Arc::from(Vec::new()), draws: vec![draw], time: 0.0 }
+    }
+
+    /// Draws a red square facing the camera, with its wireframe and effects if asked for, and reads back what egui's frame would get.
+    /// The floor is left out (its level NaN, which no ray meets) so the backdrop shows around the square.
+    fn shoot(state: &egui_wgpu::RenderState, wireframe: bool, effects: impl FnOnce(&Camera) -> Option<EffectScene>, name: &str) -> Shot {
+        let (width, height) = (WIDTH, HEIGHT);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        let corner = |a: f32, b: f32| [0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b);
+        let mut mesh = empty();
+        mesh.positions = vec![corner(-2.0, -2.0), corner(2.0, -2.0), corner(2.0, 2.0), corner(-2.0, 2.0)];
+        mesh.normals = vec![cam.fwd.map(|v| -v); 4];
+        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        let mesh = mesh.finish();
+        let key = super::super::norm([0, 1, 2].map(|k| -cam.fwd[k] + cam.up[k] * 0.5));
+        let view = gpu::View {
+            mesh: &mesh,
+            positions: &mesh.positions,
+            normals: &mesh.normals,
+            tangents: &mesh.tangents,
+            pose: 1,
+            draws: vec![Draw { first: 0, count: 6, material: None, tint: [0.9, 0.1, 0.1], darkest: 0.3, hidden: false }],
+            cam: &cam,
+            rect,
+            lit: true,
+            cull: false,
+            wireframe,
+            dark: true,
+            key,
+            fill: cam.right,
+            up: [0.0, 0.0, -1.0],
+            flat_light: key,
+            centre: [0.0; 3],
+            target: [0.0; 3],
+            radius: 3.0,
+            reach: 3.0,
+            z_up: true,
+            floor: f32::NAN,
+            step: 1.0,
+            line: egui::Color32::GRAY,
+            effects: effects(&cam),
+        };
+        let scene = gpu::scene(view, None);
+
+        let status = Status::default();
+        let mut preview = Preview::new(state, status.clone());
+        if let Err(problem) = &preview.pipelines {
+            panic!("{}", problem);
+        }
+        let device = &state.device;
+        let output = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: state.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (width * height * 4) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let slot = preview.slot_for(1);
+        preview.render(device, &state.queue, &mut encoder, slot, [width, height], &scene).unwrap();
+        {
+            let view = output.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::GREEN), store: wgpu::StoreOp::Store } })],
+                ..Default::default()
+            });
+            let pipelines = preview.pipelines.as_ref().unwrap();
+            pass.set_pipeline(&pipelines.present);
+            pass.set_bind_group(0, preview.slots[slot].present.as_ref().unwrap(), &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &output, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &readback, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) } },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        state.queue.submit([encoder.finish()]);
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("{}", error);
+        }
+        readback.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("the picture could not be read back"));
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let pixels = readback.slice(..).get_mapped_range().unwrap().to_vec();
+        let file = std::env::temp_dir().join(format!("ggpk_wgpu_{name}.png"));
+        image::RgbaImage::from_raw(width, height, pixels.clone()).unwrap().save(&file).unwrap();
+        eprintln!("picture: {}", file.display());
+        assert!(lock(&status).failed.is_none());
+        Shot(pixels)
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn a_square_draws_over_the_backdrop() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let shot = shoot(&state, false, |_| None, "preview");
+        let middle = shot.at(WIDTH / 2, HEIGHT / 2);
+        // Lit head-on, red at 0.9 runs into the shoulder while green and blue at 0.1 come out near half on screen.
+        assert!(middle[0] > 200 && middle[0] > middle[1] + 80 && middle[1].abs_diff(middle[2]) < 8, "the square's middle is {:?}, not red", middle);
+        let top = shot.at(2, 2);
+        // The dark backdrop's top, as the OpenGL preview shows it: (0.125, 0.13, 0.165) on screen.
+        assert!(top.iter().take(3).zip([32, 33, 42]).all(|(got, want)| got.abs_diff(want) <= 3), "the backdrop's top is {:?}", top);
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn the_wireframe_draws_the_edges_only() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let plain = shoot(&state, false, |_| None, "plain");
+        let wire = shoot(&state, true, |_| None, "wireframe");
+        let changed = plain.0.chunks(4).zip(wire.0.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 6)).count();
+        let total = (WIDTH * HEIGHT) as usize;
+        // Five edges of the two triangles: some pixels, but far from the whole square.
+        assert!(changed > 40 && changed < total / 8, "{} of {} pixels changed", changed, total);
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn an_additive_card_brightens_what_it_covers() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let plain = shoot(&state, false, |_| None, "plain");
+        let lit = shoot(&state, false, |cam| Some(card(cam, [0.0, 1.0, 0.0, 1.0])), "effect");
+        let (before, after) = (plain.at(WIDTH / 2, HEIGHT / 2), lit.at(WIDTH / 2, HEIGHT / 2));
+        assert!(after[1] > before[1] + 40 && after[0] >= before[0].saturating_sub(2), "the middle went from {:?} to {:?}", before, after);
+        // Away from the card the picture is as it was.
+        assert_eq!(plain.at(2, 2), lit.at(2, 2));
+    }
+
+
+    /// A soft card reads the depth it is tested against, and haze reads the picture behind it; both must pass validation.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn soft_cards_and_haze_draw_without_errors() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let plain = shoot(&state, false, |_| None, "plain");
+        let hazy = shoot(
+            &state,
+            false,
+            |cam| {
+                let mut soft = card(cam, [0.0, 1.0, 0.0, 1.0]);
+                soft.draws[0].look.soft_particle = Some([0.5, 0.5, 1.0]);
+                let mut haze = card(cam, [1.0, 1.0, 1.0, 1.0]);
+                haze.draws[0].look.bend = Some(Bend::Blur(4.0));
+                haze.draws[0].first = 6;
+                soft.vertices.extend_from_slice(&haze.vertices);
+                soft.draws.push(haze.draws.remove(0));
+                Some(soft)
+            },
+            "haze",
+        );
+        assert_eq!(plain.at(2, 2), hazy.at(2, 2));
+    }
+
+}

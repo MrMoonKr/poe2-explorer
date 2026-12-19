@@ -187,7 +187,7 @@ impl MaterialViewer {
                                 let (rect, resp) = ui.allocate_exact_size(egui::vec2(THUMB_PX, THUMB_PX), egui::Sense::click());
                                 match thumbs.get(path) {
                                     Some(Some(tex)) => {
-                                        let size = tex.size_vec2();
+                                        let size = tex.resolution_vec2();
                                         let scale = (THUMB_PX / size.x).min(THUMB_PX / size.y);
                                         let draw = egui::Rect::from_center_size(rect.center(), size * scale);
                                         ui.painter().rect_filled(rect, 3.0, if dark { Color32::from_rgb(20, 20, 24) } else { Color32::from_rgb(230, 230, 236) });

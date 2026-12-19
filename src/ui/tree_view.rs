@@ -519,7 +519,7 @@ impl TreeView {
                             is_folder: false,
                             settings: None,
                         };
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             });
@@ -582,7 +582,7 @@ impl TreeView {
                         is_folder: true,
                         settings: None,
                     };
-                    ui.close_menu();
+                    ui.close();
                 }
             });
         }
@@ -677,7 +677,7 @@ impl TreeView {
                                                           is_folder: false,
                                                           settings: None,
                                                       };
-                                                      ui.close_menu();
+                                                      ui.close();
                                                   }
                                               });
                                           },
@@ -707,7 +707,7 @@ impl TreeView {
                      is_folder: true,
                      settings: None,
                  };
-                 ui.close_menu();
+                 ui.close();
              }
          });
     }

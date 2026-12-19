@@ -95,7 +95,7 @@ fn configure_cjk_fonts(ctx: &eframe::egui::Context) {
                      
                      fonts.font_data.insert(
                         name.to_owned(),
-                        eframe::egui::FontData::from_owned(data),
+                        std::sync::Arc::new(eframe::egui::FontData::from_owned(data)),
                      );
                      
                      // Append to default families as fallback
@@ -116,7 +116,13 @@ fn configure_cjk_fonts(ctx: &eframe::egui::Context) {
 }
 
 pub fn run() -> eframe::Result<()> {
+    let wanted = std::env::var("GGPK_RENDERER").unwrap_or_else(|_| crate::settings::AppSettings::load().renderer);
+    let renderer = match wanted.trim().to_ascii_lowercase().as_str() {
+        "wgpu" => eframe::Renderer::Wgpu,
+        _ => eframe::Renderer::Glow,
+    };
     let options = eframe::NativeOptions {
+        renderer,
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([640.0, 480.0])
@@ -136,4 +142,26 @@ pub fn run() -> eframe::Result<()> {
             Ok(Box::new(app::ExplorerApp::new(cc)))
         }),
     )
+}
+
+/// The wheel's movement this frame in points, unsmoothed: what egui 0.29 called `raw_scroll_delta`.
+/// Line steps count as egui's native line height (40 points) and page steps as the screen's height.
+pub fn wheel_delta(input: &eframe::egui::InputState) -> eframe::egui::Vec2 {
+    use eframe::egui::{Event, MouseWheelUnit};
+    input.events.iter().fold(eframe::egui::Vec2::ZERO, |sum, event| match event {
+        Event::MouseWheel { unit, delta, .. } => sum + match unit {
+            MouseWheelUnit::Point => *delta,
+            MouseWheelUnit::Line => *delta * 40.0,
+            MouseWheelUnit::Page => *delta * input.viewport_rect().height(),
+        },
+        _ => sum,
+    })
+}
+
+/// Runs one egui pass for a test and drops its texture uploads, which egui 0.38 asserts were handled.
+#[cfg(test)]
+pub(crate) fn run_ui(ctx: &eframe::egui::Context, input: eframe::egui::RawInput, ui: impl FnMut(&mut eframe::egui::Ui)) -> eframe::egui::FullOutput {
+    let mut output = ctx.run_ui(input, ui);
+    output.textures_delta.clear();
+    output
 }

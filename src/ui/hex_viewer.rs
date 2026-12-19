@@ -21,7 +21,7 @@ impl HexViewer {
     pub fn show(ui: &mut egui::Ui, data: &[u8]) {
         ui.label(format!("Raw Data ({} bytes)", data.len()));
         let font_id = egui::FontId::monospace(12.0);
-        let (char_width, row_height) = ui.fonts(|f| (f.glyph_width(&font_id, '0'), f.row_height(&font_id)));
+        let (char_width, row_height) = ui.fonts_mut(|f| (f.glyph_width(&font_id, '0'), f.row_height(&font_id)));
         // A row is "00000000: " + "XX " per byte + " | " + one character per byte: 13 + 4 per byte.
         let fit = ((ui.available_width().max(300.0) / char_width - 13.0) / 4.0).max(0.0) as usize;
         let per_row = ((fit / 8) * 8).max(16);
@@ -59,8 +59,8 @@ mod tests {
         let mut texts = 0;
         for _ in 0..3 {
             let screen = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0))), ..Default::default() };
-            let output = ctx.run(screen, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let output = crate::ui::run_ui(&ctx, screen, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| HexViewer::show(ui, &data));
                 });
             });

@@ -1,0 +1,25 @@
+// The model's depth as the key light sees it. Cut-out texels leave holes in the shadow as they do in the model.
+#include "material"
+
+@group(0) @binding(0) var<uniform> light_clip: mat4x4<f32>;
+
+struct VertexOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_main(@location(0) position: vec3<f32>, @location(3) uv: vec2<f32>) -> VertexOut {
+    var out: VertexOut;
+    out.clip = light_clip * vec4<f32>(position, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) {
+    let alpha = textureSample(colour_map, material_sampler, in.uv).a;
+    if (draw.flags.y == 1u && alpha < 0.5) {
+        discard;
+    }
+}

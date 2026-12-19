@@ -1,0 +1,31 @@
+// What every pass of one picture reads: the camera, the lights, the floor and the shadow map. Group 0.
+
+struct Frame {
+    // World to clip space, depth 0 to 1.
+    clip: mat4x4<f32>,
+    // World to the key light's clip space, depth 0 to 1.
+    light_clip: mat4x4<f32>,
+    // w: how far the shadow reaches from the centre.
+    eye: vec4<f32>,
+    // w: 1 when the picture is lit, 0 for flat shading.
+    key: vec4<f32>,
+    fill: vec4<f32>,
+    up: vec4<f32>,
+    flat_light: vec4<f32>,
+    // The floor: the ray through the middle of the picture (w: the floor's level),
+    ray: vec4<f32>,
+    // how it turns out to the right edge (w: grid step),
+    across: vec4<f32>,
+    // and to the top edge (w: the up axis, 1 or 2).
+    rise: vec4<f32>,
+    // The grid's colour; w: 1 when the floor takes the model's shadow.
+    line: vec4<f32>,
+    backdrop_top: vec4<f32>,
+    backdrop_bottom: vec4<f32>,
+    // The wireframe's linear colour and its opacity.
+    wire: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(2) var shadow_sampler: sampler_comparison;

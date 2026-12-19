@@ -14,9 +14,9 @@ assets = [
 ]
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
-egui_extras = { version = "0.29", features = ["all_loaders"] }
+eframe = { version = "0.38", features = ["glow", "wgpu"] }
+egui = "0.38"
+egui_extras = { version = "0.38", features = ["all_loaders"] }
 image = { version = "0.25", features = ["dds", "webp", "png", "jpeg", "bmp"] }
 image_dds = "0.7"
 ddsfile = "0.5"
@@ -44,11 +44,14 @@ anyhow = "1.0"
 webp = "0.3"
 zstd = "0.14"
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 velopack = "=1.2.161"
 
 [dev-dependencies]
+naga = { version = "30", features = ["wgsl-in"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "code_asm"] }
 
 [build-dependencies]

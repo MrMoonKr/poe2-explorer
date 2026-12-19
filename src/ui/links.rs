@@ -38,7 +38,7 @@ pub fn labelled_link(ui: &mut egui::Ui, label: &str, path: &str, out: &mut Optio
     r.context_menu(|ui| {
         if ui.button("Copy path").clicked() {
             ui.ctx().copy_text(normalize(path));
-            ui.close_menu();
+            ui.close();
         }
     });
     r
@@ -57,7 +57,7 @@ pub fn maybe_link(ui: &mut egui::Ui, text: &str, monospace: bool, out: &mut Opti
         r.context_menu(|ui| {
             if ui.button("Copy path").clicked() {
                 ui.ctx().copy_text(normalize(text));
-                ui.close_menu();
+                ui.close();
             }
         });
         r

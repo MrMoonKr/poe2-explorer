@@ -500,7 +500,7 @@ impl ContentView {
                              response.context_menu(|ui| {
                                  if ui.button("Export...").clicked() {
                                      self.export_requested = Some((vec![hash], file_info.path.clone(), None));
-                                     ui.close_menu();
+                                     ui.close();
                                  }
                              });
                              ui.add_space(4.0);
@@ -744,7 +744,7 @@ impl ContentView {
                                  // For other content, use ScrollArea
                                       if is_image_path(&file_info.path) {
                                           let texture_info = self.texture_cache.get(&hash)
-                                              .map(|t| (t.id(), t.size_vec2()));
+                                              .map(|t| (t.id(), t.resolution_vec2()));
                                           if let Some((texture_id, texture_size)) = texture_info {
                                               self.touch_texture(hash);
                                               let state = self.image_view_states
@@ -1109,10 +1109,10 @@ impl ContentView {
                                                         } else {
                                                             crate::ui::syntax::Theme::light()
                                                         };
-                                                        let mut layouter = |ui: &egui::Ui, string: &str, _wrap_width: f32| {
-                                                            let mut layout_job = crate::ui::syntax::highlight(ui.ctx(), &theme, string, language);
+                                                        let mut layouter = |ui: &egui::Ui, string: &dyn egui::TextBuffer, _wrap_width: f32| {
+                                                            let mut layout_job = crate::ui::syntax::highlight(ui.ctx(), &theme, string.as_str(), language);
                                                             layout_job.wrap.max_width = f32::INFINITY;
-                                                            ui.fonts(|f| f.layout_job(layout_job))
+                                                            ui.fonts_mut(|f| f.layout_job(layout_job))
                                                         };
                                                         egui::ScrollArea::both().show(ui, |ui| {
                                                             ui.add(egui::TextEdit::multiline(&mut text.as_str())
@@ -3686,7 +3686,7 @@ mod load_tests {
             let decoded = decode_file(&fi.path, data);
             let kind = match &decoded {
                 Decoded::Dat(d) => format!("dat, {} bytes", d.len()),
-                Decoded::Image(img) => format!("image {:?}", img.as_ref().map(|i| i.size).unwrap()),
+                Decoded::Image(img) => format!("image {:?}", img.as_ref().map(|i| i.resolution()).unwrap()),
                 Decoded::Csd(csd) => format!("csd, {} entries", csd.as_ref().unwrap().entries.len()),
                 Decoded::Psg(psg) => format!("psg, {} groups", psg.as_ref().map_err(|(e, _)| e).unwrap().0.groups.len()),
                 Decoded::Raw(d) => format!("raw, {} bytes", d.len()),

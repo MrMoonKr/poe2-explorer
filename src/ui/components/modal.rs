@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-const PAD: f32 = 18.0;
+const PAD: i8 = 18;
 
 pub(crate) fn shade(dark_mode: bool, dark: [u8; 3], light: [u8; 3]) -> egui::Color32 {
     let [r, g, b] = if dark_mode { dark } else { light };
@@ -11,22 +11,22 @@ pub(crate) fn shade(dark_mode: bool, dark: [u8; 3], light: [u8; 3]) -> egui::Col
 
 /// The frame of a dialog or tool window: a step lighter than the page, with a soft shadow under it.
 pub fn frame(dark_mode: bool) -> egui::Frame {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(shade(dark_mode, [18, 18, 21], [255, 255, 255]))
         .stroke(egui::Stroke::new(1.0_f32, shade(dark_mode, [44, 44, 50], [208, 208, 216])))
-        .rounding(egui::Rounding::same(10.0))
+        .corner_radius(egui::CornerRadius::same(10))
         .shadow(egui::Shadow {
-            offset: egui::vec2(0.0, 14.0),
-            blur: 40.0,
-            spread: 0.0,
+            offset: [0, 14],
+            blur: 40,
+            spread: 0,
             color: egui::Color32::from_black_alpha(if dark_mode { 150 } else { 45 }),
         })
 }
 
 /// Dims the app behind a dialog and takes the clicks that land there. Returns whether it was clicked.
 pub fn scrim(ctx: &egui::Context, id: egui::Id) -> bool {
-    let screen = ctx.screen_rect();
-    let dark_mode = ctx.style().visuals.dark_mode;
+    let screen = ctx.content_rect();
+    let dark_mode = ctx.global_style().visuals.dark_mode;
     egui::Area::new(id)
         .order(egui::Order::Middle)
         .fixed_pos(screen.min)
@@ -40,9 +40,9 @@ pub fn scrim(ctx: &egui::Context, id: egui::Id) -> bool {
 
 /// Draws a dialog in the middle of the window. Returns true when the user asked to close it: the close button, Escape, or a click outside.
 pub fn show(ctx: &egui::Context, id: &str, title: &str, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) -> bool {
-    let id = egui::Id::new(("dialog", id));
+    let id = egui::Id::unique(("dialog", id));
     let mut close = scrim(ctx, id.with("scrim")) || ctx.input(|i| i.key_pressed(egui::Key::Escape));
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     egui::Area::new(id).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO).show(ctx, |ui| {
         frame(ui.visuals().dark_mode).show(ui, |ui| {
             ui.set_width(width.min(screen.width() - 48.0));
@@ -58,7 +58,7 @@ pub fn show(ctx: &egui::Context, id: &str, title: &str, width: f32, add_contents
 pub fn header(ui: &mut egui::Ui, title: &str) -> bool {
     let dark_mode = ui.visuals().dark_mode;
     let mut close = false;
-    egui::Frame::none().inner_margin(egui::Margin { left: PAD, right: 10.0, top: 11.0, bottom: 4.0 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(egui::Margin { left: PAD, right: 10, top: 11, bottom: 4 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(title).size(15.0).color(shade(dark_mode, [244, 244, 246], [20, 20, 24])));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| close = close_button(ui).clicked());
@@ -71,7 +71,7 @@ pub fn header(ui: &mut egui::Ui, title: &str) -> bool {
 fn close_button(ui: &mut egui::Ui) -> egui::Response {
     let dark_mode = ui.visuals().dark_mode;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
     if response.hovered() {
         ui.painter().rect_filled(rect, 6.0, shade(dark_mode, [36, 36, 41], [232, 232, 238]));
     }
@@ -100,9 +100,9 @@ pub fn lead(ui: &mut egui::Ui, text: &str) {
 
 /// A dialog's content, padded. It scrolls only when the window is too short to show it all.
 pub fn body(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let room = (ui.ctx().screen_rect().height() - 220.0).max(160.0);
+    let room = (ui.ctx().content_rect().height() - 220.0).max(160.0);
     egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
-        egui::Frame::none().inner_margin(egui::Margin { left: PAD, right: PAD, top: 6.0, bottom: 14.0 }).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: PAD, right: PAD, top: 6, bottom: 14 }).show(ui, |ui| {
             ui.set_width(ui.available_width());
             add_contents(ui);
         });
@@ -112,7 +112,7 @@ pub fn body(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 /// The buttons at the foot of a dialog, laid out from the right, so the main action is added first.
 pub fn footer(ui: &mut egui::Ui, add_buttons: impl FnOnce(&mut egui::Ui)) {
     divider(ui);
-    egui::Frame::none().inner_margin(egui::Margin { left: PAD, right: PAD, top: 5.0, bottom: 12.0 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(egui::Margin { left: PAD, right: PAD, top: 5, bottom: 12 }).show(ui, |ui| {
         ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             add_buttons(ui);
@@ -146,8 +146,9 @@ mod tests {
                 3 => vec![button(true)],
                 _ => vec![button(false)],
             };
-            let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| ui.label("the page behind"));
+            let output = crate::ui::run_ui(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                let ctx = &ui.ctx().clone();
+                egui::CentralPanel::default().show(ui, |ui| ui.label("the page behind"));
                 close |= show(ctx, "test", "A dialog", 320.0, |ui| {
                     body(ui, |ui| lead(ui, "What it does"));
                     footer(ui, |ui| confirmed |= action(ui, "Do it", Kind::Primary, true).clicked());

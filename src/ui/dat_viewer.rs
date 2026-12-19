@@ -480,7 +480,7 @@ fn copy_menu(resp: egui::Response, text: impl Fn() -> String) -> egui::Response 
     resp.context_menu(|ui| {
         if ui.button("Copy value").clicked() {
             ui.ctx().copy_text(text());
-            ui.close_menu();
+            ui.close();
         }
     });
     resp
@@ -1297,10 +1297,10 @@ impl DatViewer {
 
         if show_detail {
             if let Some(sel) = selected {
-                egui::SidePanel::right("dat_row_detail")
+                egui::Panel::right("dat_row_detail")
                     .resizable(true)
-                    .default_width(360.0)
-                    .show_inside(ui, |ui| {
+                    .default_size(360.0)
+                    .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("Row {}", sel)).strong());
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1406,17 +1406,17 @@ impl DatViewer {
                             };
                         }
                         resp.context_menu(|ui| {
-                            if ui.button("Sort ascending").clicked() { sort = Some((ci, true)); ui.close_menu(); }
-                            if ui.button("Sort descending").clicked() { sort = Some((ci, false)); ui.close_menu(); }
-                            if ui.button("Hide column").clicked() { hide_request = Some(ci); ui.close_menu(); }
-                            if ui.button("Copy column name").clicked() { ui.ctx().copy_text(name.clone()); ui.close_menu(); }
+                            if ui.button("Sort ascending").clicked() { sort = Some((ci, true)); ui.close(); }
+                            if ui.button("Sort descending").clicked() { sort = Some((ci, false)); ui.close(); }
+                            if ui.button("Hide column").clicked() { hide_request = Some(ci); ui.close(); }
+                            if ui.button("Copy column name").clicked() { ui.ctx().copy_text(name.clone()); ui.close(); }
                             if let Some(c) = suggestions.get(&ci) {
                                 ui.separator();
                                 ui.menu_button("Set reference target", |ui| {
                                     for cand in c {
                                         if ui.button(candidate_menu_label(cand)).on_hover_text("Saves a custom layout with this reference").clicked() {
                                             set_ref = Some((ci, cand.stem.clone()));
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                     }
                                 });
@@ -1512,10 +1512,10 @@ impl DatViewer {
         let green = Color32::from_rgb(74, 222, 128);
         let red = Color32::from_rgb(239, 68, 68);
 
-        egui::SidePanel::right("dat_schema_editor")
+        egui::Panel::right("dat_schema_editor")
             .resizable(true)
-            .default_width(520.0)
-            .show_inside(ui, |ui| {
+            .default_size(520.0)
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Column layout").strong());
                     if ed.dirty {
@@ -1557,13 +1557,13 @@ impl DatViewer {
                         if ui.button("Current view").clicked() {
                             ed.columns = table.columns.clone();
                             ed.dirty = true;
-                            ui.close_menu();
+                            ui.close();
                         }
                         if let Some(t) = self.table.as_ref().and_then(|t| t.2.clone()) {
                             if !t.custom && ui.button("Community schema").clicked() {
                                 ed.columns = t.columns.clone();
                                 ed.dirty = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                         if ui.button("Guessed from data").clicked() {
@@ -1571,7 +1571,7 @@ impl DatViewer {
                                 ed.columns = g.columns.clone();
                                 ed.dirty = true;
                             }
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                 });
@@ -1631,7 +1631,7 @@ impl DatViewer {
                                                 if ui.button(candidate_menu_label(cand)).clicked() {
                                                     col.references = Some(analysis::reference_to(&cand.stem));
                                                     dirty = true;
-                                                    ui.close_menu();
+                                                    ui.close();
                                                 }
                                             }
                                         });

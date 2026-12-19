@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 mod gpu;
+mod wgpu_view;
 mod navigate;
 
 const MAX_TRIS: usize = 300_000;
@@ -394,7 +395,7 @@ fn rasterize(width: usize, height: usize, triangles: &[ScreenTriangle], lights: 
             }
         }
     });
-    egui::ColorImage { size: [width, height], pixels }
+    egui::ColorImage::new([width, height], pixels)
 }
 
 pub struct MeshData {
@@ -985,6 +986,11 @@ fn norm(a: [f32; 3]) -> [f32; 3] {
     [a[0] / l, a[1] / l, a[2] / l]
 }
 
+/// Sets the GPU preview up on the window's wgpu device, when the window is drawn with wgpu.
+pub fn install_wgpu(state: &eframe::egui_wgpu::RenderState, ctx: &egui::Context) {
+    wgpu_view::install(state, ctx);
+}
+
 pub struct MeshPreview;
 
 impl MeshPreview {
@@ -1407,8 +1413,8 @@ mod tests {
         for order in [[&near, &far], [&far, &near]] {
             let scene: Vec<ScreenTriangle> = order.iter().map(|t| flat(t.points, 1.0 / t.inv_depth[0], t.tint)).collect();
             let image = rasterize(40, 40, &scene, None, None);
-            assert_eq!(image.pixels[5 * 40 + 5], Color32::from_rgb(255, 0, 0));
-            assert_eq!(image.pixels[39 * 40 + 39], Color32::TRANSPARENT, "nothing covers the far corner");
+            assert_eq!(image.pixels()[5 * 40 + 5], Color32::from_rgb(255, 0, 0));
+            assert_eq!(image.pixels()[39 * 40 + 39], Color32::TRANSPARENT, "nothing covers the far corner");
         }
     }
 
@@ -1424,8 +1430,8 @@ mod tests {
         let uv = [[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]];
         let leaf = ScreenTriangle { uv, texture: Some(&texture.levels[0]), cut_out: true, ..flat(cover, 1.0, [1.0; 3]) };
         let picture = rasterize(80, 80, &[flat(cover, 4.0, [0.0, 0.0, 1.0]), leaf], None, None);
-        assert_eq!(picture.pixels[20 * 80 + 20], Color32::from_rgb(0, 0, 255), "the clear texel lets the triangle behind through");
-        assert_eq!(picture.pixels[20 * 80 + 60], Color32::from_rgb(0, 255, 0));
+        assert_eq!(picture.pixels()[20 * 80 + 20], Color32::from_rgb(0, 0, 255), "the clear texel lets the triangle behind through");
+        assert_eq!(picture.pixels()[20 * 80 + 60], Color32::from_rgb(0, 255, 0));
     }
 
     #[test]
@@ -1467,9 +1473,9 @@ mod tests {
         let ground = Ground { corner: [-50.5, -50.5, 100.0], ..ground };
         let cover = [[0.0, 0.0], [200.0, 0.0], [0.0, 200.0]];
         let picture = rasterize(100, 100, &[flat(cover, 50.0, [1.0, 0.0, 0.0])], None, Some(&ground));
-        assert_eq!(picture.pixels[50 * 100 + 50], Color32::from_rgb(255, 0, 0), "the triangle is nearer than the ground");
+        assert_eq!(picture.pixels()[50 * 100 + 50], Color32::from_rgb(255, 0, 0), "the triangle is nearer than the ground");
         let picture = rasterize(100, 100, &[], None, Some(&ground));
-        assert!(picture.pixels[50 * 100 + 50].a() > 200 && picture.pixels[55 * 100 + 55].a() == 0);
+        assert!(picture.pixels()[50 * 100 + 50].a() > 200 && picture.pixels()[55 * 100 + 55].a() == 0);
     }
 
     #[test]
@@ -1496,7 +1502,7 @@ mod tests {
         let map = Arc::new(ShadowMap::new(std::iter::empty(), [0.0, 0.0, -1.0], [0.0; 3], 10.0));
         let lights = Lights { key: [0.0, 0.0, -1.0], fill: [1.0, 0.0, 0.0], eye: [0.0, -50.0, -50.0], up: [0.0, 0.0, -1.0], shadow: map };
         let cover = [[0.0, 0.0], [40.0, 0.0], [0.0, 40.0]];
-        let facing = |normal: [f32; 3]| rasterize(40, 40, &[ScreenTriangle { normal: [normal; 3], ..flat(cover, 5.0, [0.5; 3]) }], Some(&lights), None).pixels[5 * 40 + 5];
+        let facing = |normal: [f32; 3]| rasterize(40, 40, &[ScreenTriangle { normal: [normal; 3], ..flat(cover, 5.0, [0.5; 3]) }], Some(&lights), None).pixels()[5 * 40 + 5];
         let (toward, away) = (facing([0.0, 0.0, -1.0]), facing([0.0, 0.0, 1.0]));
         assert!(toward.r() > away.r() + 60, "{:?} against {:?}", toward, away);
     }

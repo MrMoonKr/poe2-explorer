@@ -1,0 +1,387 @@
+// Particle effects: camera-facing cards, or particle models drawn once per particle.
+// Each layer is a texture, a mask from the card's coordinates, a channel built so far or a number per particle,
+// remapped by a sampled curve and written into albedo, alpha or glow. Writes linear colour.
+// MODEL: the model variant, whose vertices are a model's corners placed by each particle.
+// MULTISAMPLED: the picture's depth has more than one sample a pixel.
+#include "frame"
+
+const LAYERS: i32 = 8;
+
+struct Effect {
+    // Per layer: x has a texture, y shape, z channel, w target.
+    kind: array<vec4<f32>, 8>,
+    // Per layer: x operation, y its scalar, z the texture is sRGB, w which of the four textures.
+    how: array<vec4<f32>, 8>,
+    // Per layer: xy tiling, zw scroll per second.
+    uv: array<vec4<f32>, 8>,
+    // Per layer: xy offset, zw flipbook cells.
+    offset_cells: array<vec4<f32>, 8>,
+    // Per layer: xy jitter, zw rotation range.
+    turn: array<vec4<f32>, 8>,
+    // Eight samples of each layer's remap curve.
+    remap: array<vec4<f32>, 16>,
+    ramp: array<vec4<f32>, 16>,
+    // x layers, y ramp mode (0 none, 1 from alpha, 2 from brightness), z soft edge, w alpha from brightness.
+    modes: vec4<f32>,
+    // x erosion, y alpha scale, z time, w blend (0 alpha, 1 additive, 2 premultiplied).
+    amounts: vec4<f32>,
+    // x bend (0 none, 1 shimmer, 2 blur), y its amount, zw the sprite's flipbook cells.
+    bend: vec4<f32>,
+    // Soft particle: xyz its distance and step; x 0 for none.
+    soft: vec4<f32>,
+    // Alpha step: x 1 when on, y centre, z steepness.
+    alpha_step: vec4<f32>,
+    // xy the picture's size in pixels, zw the camera's near and far.
+    screen: vec4<f32>,
+}
+
+@group(1) @binding(0) var layer_sampler: sampler;
+@group(1) @binding(1) var layer0: texture_2d<f32>;
+@group(1) @binding(2) var layer1: texture_2d<f32>;
+@group(1) @binding(3) var layer2: texture_2d<f32>;
+@group(1) @binding(4) var layer3: texture_2d<f32>;
+
+@group(2) @binding(0) var<uniform> effect: Effect;
+
+// The picture as drawn before the haze, and its depth.
+@group(3) @binding(0) var behind: texture_2d<f32>;
+@group(3) @binding(1) var behind_sampler: sampler;
+#ifdef MULTISAMPLED
+@group(3) @binding(2) var scene_depth: texture_depth_multisampled_2d;
+#else
+@group(3) @binding(2) var scene_depth: texture_depth_2d;
+#endif
+
+#ifdef MODEL
+const MODEL: bool = true;
+#else
+const MODEL: bool = false;
+#endif
+
+struct EffectOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) colour: vec4<f32>,
+    // x life, y seed, z atlas cell (negative: picked from the seed).
+    @location(2) extra: vec3<f32>,
+    // A model particle's centre in clip space.
+    @location(3) centre: vec4<f32>,
+    @location(4) world: vec3<f32>,
+    @location(5) normal: vec3<f32>,
+}
+
+#ifdef MODEL
+@vertex
+fn vs_main(
+    @location(0) corner: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(8) normal: vec3<f32>,
+    @location(2) colour: vec4<f32>,
+    @location(3) extra: vec3<f32>,
+    @location(4) centre: vec3<f32>,
+    @location(5) axis_x: vec3<f32>,
+    @location(6) axis_y: vec3<f32>,
+    @location(7) axis_z: vec3<f32>,
+) -> EffectOut {
+    var out: EffectOut;
+    let p = centre + corner.x * axis_x + corner.y * axis_y + corner.z * axis_z;
+    out.uv = uv;
+    out.colour = colour;
+    out.extra = extra;
+    out.centre = frame.clip * vec4<f32>(centre, 1.0);
+    out.world = p;
+    out.normal = normal.x * axis_x + normal.y * axis_y + normal.z * axis_z;
+    out.position = frame.clip * vec4<f32>(p, 1.0);
+    return out;
+}
+#else
+@vertex
+fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) colour: vec4<f32>, @location(3) extra: vec3<f32>) -> EffectOut {
+    var out: EffectOut;
+    out.uv = uv;
+    out.colour = colour;
+    out.extra = extra;
+    out.centre = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.world = position;
+    out.normal = vec3<f32>(0.0);
+    out.position = frame.clip * vec4<f32>(position, 1.0);
+    return out;
+}
+#endif
+
+fn sample_layer(i: i32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    if (i == 0) {
+        return textureSampleGrad(layer0, layer_sampler, uv, dx, dy);
+    }
+    if (i == 1) {
+        return textureSampleGrad(layer1, layer_sampler, uv, dx, dy);
+    }
+    if (i == 2) {
+        return textureSampleGrad(layer2, layer_sampler, uv, dx, dy);
+    }
+    return textureSampleGrad(layer3, layer_sampler, uv, dx, dy);
+}
+
+fn remap_at(index: i32) -> f32 {
+    return effect.remap[index / 4][index % 4];
+}
+
+fn remap(i: i32, x: f32) -> f32 {
+    let p = clamp(x, 0.0, 1.0) * 7.0;
+    let k = i32(min(floor(p), 6.0));
+    return mix(remap_at(i * 8 + k), remap_at(i * 8 + k + 1), p - f32(k));
+}
+
+// GLSL's mod: the remainder that takes the divisor's sign.
+fn fmod(a: f32, b: f32) -> f32 {
+    return a - b * floor(a / b);
+}
+
+fn apply(op: i32, x: f32, v: f32, s: f32) -> f32 {
+    switch op {
+        case 0: { return x + v; }
+        case 1: { return x - v; }
+        case 2: { return x * v; }
+        case 3: { return v; }
+        case 4: { return max(x, v); }
+        case 5: { return min(x, v); }
+        case 6: { return clamp(x - (1.0 - v), 0.0, 1.0); }
+        case 7: { return x * smoothstep(s - 0.05, s + 0.05, v); }
+        default: { return x; }
+    }
+}
+
+fn apply3(op: i32, x: vec3<f32>, v: vec3<f32>, s: f32) -> vec3<f32> {
+    return vec3<f32>(apply(op, x.r, v.r, s), apply(op, x.g, v.g, s), apply(op, x.b, v.b, s));
+}
+
+fn is_nan(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
+// The game's SmoothStep node: a power curve through the centre, steeper as steepness nears 1.
+fn smooth_step(x: f32, centre: f32, steepness: f32) -> f32 {
+    let c = max(centre, 1e-4);
+    let power = clamp(2.0 / max(1e-3, 1.0 - steepness) - 1.0, -1e5, 1e5);
+    var high = 1.0;
+    if (c < 1.0) {
+        high = clamp((1.0 - max(c, x)) / (1.0 - c), 0.0, 1.0);
+    }
+    let y = 1.0 - c - pow(high, power) * (1.0 - c) + pow(clamp(min(c, x) / c, 0.0, 1.0), power) * c;
+    if (is_nan(y)) {
+        return c;
+    }
+    return clamp(y, 0.0, 1.0);
+}
+
+fn linear_depth(d: f32) -> f32 {
+    let near = effect.screen.z;
+    let far = effect.screen.w;
+    let ndc = d * 2.0 - 1.0;
+    return (2.0 * near * far) / max(1e-5, (far + near) - ndc * (far - near));
+}
+
+@fragment
+fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
+    // Derivatives first, while every pixel of the quad still runs.
+    let across = dpdx(in.uv);
+    let down = dpdy(in.uv);
+    let world_dx = dpdx(in.world);
+    let world_dy = dpdy(in.world);
+    let screen = effect.screen.xy;
+    let layers = i32(effect.modes.x + 0.5);
+    let bend = i32(effect.bend.x + 0.5);
+    let time = effect.amounts.z;
+
+    let seed = in.extra.y;
+    let seed2 = fract(seed * 13.731 + 0.27);
+    let seed3 = fract(seed * 7.129 + 0.61);
+    let dot_mask = clamp(1.0 - length(in.uv - 0.5) * 2.0, 0.0, 1.0);
+    var albedo = vec3<f32>(1.0);
+    var glow = vec3<f32>(0.0);
+    var alpha = 1.0;
+    if (layers == 0 && !(bend != 0 && MODEL)) {
+        alpha = dot_mask * dot_mask;
+    }
+    var normal = in.normal;
+    if (dot(normal, normal) <= 1e-12) {
+        normal = cross(world_dx, world_dy);
+    }
+    var facing = 1.0;
+    if (dot(normal, normal) > 1e-12) {
+        facing = abs(dot(normalize(normal), normalize(frame.eye.xyz - in.world)));
+    }
+    for (var i = 0; i < LAYERS; i++) {
+        if (i >= layers) {
+            break;
+        }
+        let kind = effect.kind[i];
+        let how = effect.how[i];
+        let turn = effect.turn[i];
+        let placing = effect.offset_cells[i];
+        let angle = mix(turn.z, turn.w, seed2);
+        let c = cos(angle);
+        let s = sin(angle);
+        let d = in.uv - 0.5;
+        var uv = vec2<f32>(c * d.x - s * d.y, s * d.x + c * d.y) + 0.5;
+        uv = uv * effect.uv[i].xy + effect.uv[i].zw * time + placing.xy + turn.xy * (vec2<f32>(seed, seed2) * 2.0 - 1.0);
+        var value: vec4<f32>;
+        let shape = i32(kind.y + 0.5);
+        if (kind.x > 0.5) {
+            var cells = effect.bend.zw;
+            if (placing.z * placing.w > 1.0) {
+                cells = placing.zw;
+            }
+            let count = cells.x * cells.y;
+            var dx = dpdx(uv);
+            var dy = dpdy(uv);
+            if (count > 1.0) {
+                var cell = floor(seed * count);
+                if (in.extra.z >= 0.0) {
+                    cell = fmod(in.extra.z, count);
+                }
+                uv = (fract(uv) + vec2<f32>(fmod(cell, cells.x), floor(cell / cells.x))) / cells;
+                dx = dx / cells;
+                dy = dy / cells;
+            }
+            var t = sample_layer(i32(how.w + 0.5), uv, dx, dy);
+            if (how.z > 0.5) {
+                t = vec4<f32>(pow(max(t.rgb, vec3<f32>(0.0)), vec3<f32>(2.2)), t.a);
+            }
+            let channel = i32(kind.z + 0.5);
+            var picked = t.rgb * t.a;
+            switch channel {
+                case 0: { picked = t.rgb; }
+                case 1: { picked = vec3<f32>(t.r); }
+                case 2: { picked = vec3<f32>(t.g); }
+                case 3: { picked = vec3<f32>(t.b); }
+                case 4: { picked = vec3<f32>(t.a); }
+                default: {}
+            }
+            value = vec4<f32>(remap(i, picked.r), remap(i, picked.g), remap(i, picked.b), t.a);
+            if (channel != 0) {
+                value.a = value.r;
+            }
+        } else if (shape == 8) {
+            value = vec4<f32>(mix(remap_at(i * 8), remap_at(i * 8 + 1), seed3));
+        } else if (shape >= 5) {
+            // The particle's colour carries the albedo curve over its life, which the game applies before channels are copied.
+            var source = glow;
+            if (shape == 5) {
+                source = albedo * in.colour.rgb;
+            } else if (shape == 6) {
+                source = vec3<f32>(alpha);
+            }
+            value = vec4<f32>(remap(i, source.r), remap(i, source.g), remap(i, source.b), remap(i, source.r));
+        } else {
+            var x = -1.0;
+            switch shape {
+                case 1: { x = in.uv.x; }
+                case 2: { x = in.uv.y; }
+                case 3: { x = clamp(length(in.uv - 0.5) * 2.0, 0.0, 1.0); }
+                case 4: { x = facing; }
+                default: {}
+            }
+            value = vec4<f32>(dot_mask);
+            if (x >= 0.0) {
+                value = vec4<f32>(remap(i, x));
+            }
+        }
+        let goal = i32(kind.w + 0.5);
+        let op = i32(how.x + 0.5);
+        if (goal == 3) {
+            albedo = value.rgb;
+            alpha *= value.a;
+        } else if (goal == 1) {
+            alpha = apply(op, alpha, value.r, how.y);
+        } else if (goal == 0) {
+            albedo = apply3(op, albedo, value.rgb, how.y);
+        } else if (goal == 2) {
+            glow = apply3(op, glow, value.rgb, how.y);
+        }
+    }
+    if (effect.modes.w > 0.5) {
+        alpha *= clamp(dot(albedo + glow, vec3<f32>(0.3, 0.59, 0.11)), 0.0, 1.0);
+    }
+    alpha = clamp(alpha, 0.0, 1.0);
+    let life = in.extra.x;
+    alpha = mix(alpha * min(life, 1.0), clamp(alpha - (1.0 - life), 0.0, 1.0), effect.amounts.x);
+    if (effect.modes.z > 0.5) {
+        alpha *= smoothstep(0.0, 0.4, 1.0 - abs(in.uv.y * 2.0 - 1.0));
+    }
+    var colour = albedo + glow;
+    let ramp_mode = i32(effect.modes.y + 0.5);
+    if (ramp_mode != 0) {
+        var k = dot(colour, vec3<f32>(0.3, 0.59, 0.11));
+        if (ramp_mode == 1) {
+            k = alpha;
+        }
+        let p = clamp(k, 0.0, 1.0) * 15.0;
+        let j = i32(min(floor(p), 14.0));
+        colour = mix(effect.ramp[j].rgb, effect.ramp[j + 1].rgb, p - f32(j));
+    }
+    if (effect.alpha_step.x > 0.5) {
+        alpha = smooth_step(alpha, effect.alpha_step.y, effect.alpha_step.z);
+    }
+    colour *= in.colour.rgb;
+    alpha *= clamp(in.colour.a * effect.amounts.y, 0.0, 1.0);
+    if (effect.soft.x > 0.0) {
+        let scene_d = linear_depth(textureLoad(scene_depth, vec2<i32>(in.position.xy), 0));
+        let frag_d = linear_depth(in.position.z);
+        // The game's DepthDistance measures the gap along the view ray, not along the view axis.
+        let gap = length(in.world - frame.eye.xyz) * (scene_d / max(frag_d, 1e-5) - 1.0);
+        alpha *= smooth_step(gap / effect.soft.x, effect.soft.y, effect.soft.z);
+    }
+    // From the particle's centre on screen to this pixel, in pixels: a model knows its centre, a card finds it where its coordinates are a half.
+    var outward = vec2<f32>(0.0);
+    if (MODEL) {
+        let centre = in.centre.xy / in.centre.w;
+        outward = in.position.xy - vec2<f32>(centre.x * 0.5 + 0.5, 0.5 - centre.y * 0.5) * screen;
+    } else {
+        let spread = across.x * down.y - down.x * across.y;
+        if (abs(spread) >= 1e-12) {
+            let d = in.uv - 0.5;
+            outward = vec2<f32>(down.y * d.x - down.x * d.y, across.x * d.y - across.y * d.x) / spread;
+        }
+    }
+    if (alpha < 0.002) {
+        discard;
+    }
+    if (bend != 0) {
+        let amount = effect.bend.y;
+        var push = alpha * outward * amount * 0.002;
+        if (bend == 1) {
+            // Red pushes right and green up, and the picture's rows run down.
+            let lean = (albedo.rg * 2.0 - 1.0) * amount * screen.y * 0.03;
+            push = alpha * vec2<f32>(lean.x, -lean.y);
+        }
+        // A different start per pixel turns the steps between taps into fine grain.
+        let start = fract(52.9829189 * fract(dot(in.position.xy, vec2<f32>(0.06711056, 0.00583715))));
+        var seen = vec3<f32>(0.0);
+        for (var k = 0; k < 12; k++) {
+            var along = (f32(k) + start) / 12.0;
+            if (bend == 1) {
+                along = 0.85 + 0.025 * (f32(k) + start) / 2.0;
+            }
+            seen += textureSampleLevel(behind, behind_sampler, (in.position.xy + push * along) / screen, 0.0).rgb;
+        }
+        return vec4<f32>(seen / 12.0, clamp(alpha, 0.0, 1.0));
+    }
+    let blend = i32(effect.amounts.w + 0.5);
+    var lit = colour;
+    if (blend != 0) {
+        lit = colour * alpha;
+    }
+    lit = max(lit, vec3<f32>(0.0));
+    let peak = max(max(lit.r, lit.g), lit.b);
+    if (peak > 0.7) {
+        lit = lit * (0.7 + 0.3 * (1.0 - exp((0.7 - peak) / 0.3))) / peak;
+    }
+    if (blend == 0) {
+        return vec4<f32>(lit, alpha);
+    }
+    if (blend == 1) {
+        return vec4<f32>(lit, 0.0);
+    }
+    return vec4<f32>(lit, alpha * 0.4);
+}

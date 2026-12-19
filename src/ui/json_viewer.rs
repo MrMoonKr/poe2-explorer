@@ -74,7 +74,7 @@ pub fn curve_points(value: &Value) -> Option<Vec<(f32, f32)>> {
 fn swatch(ui: &mut Ui, color: Color32) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
     ui.painter().rect_filled(rect, 2.0, color);
-    ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, ui.visuals().weak_text_color()));
+    ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, ui.visuals().weak_text_color()), egui::StrokeKind::Middle);
     let [r, g, b, a] = color.to_array();
     resp.on_hover_text(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a));
 }

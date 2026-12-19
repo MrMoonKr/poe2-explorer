@@ -149,7 +149,7 @@ impl CsdViewer {
         if let Some(sel) = state.selected {
             if let Some(entry) = file.entries.get(sel) {
                 let mut close = false;
-                egui::SidePanel::right(egui::Id::new(("csd_detail", id))).resizable(true).default_width(420.0).show_inside(ui, |ui| {
+                egui::Panel::right(egui::Id::unique(("csd_detail", id))).resizable(true).default_size(420.0).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Entry").strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -331,6 +331,6 @@ mod tests {
         let job = description_job("Gain {0}% of {1:+d} Life", Color32::WHITE, Color32::RED, egui::FontId::proportional(12.0));
         assert_eq!(job.sections.len(), 5);
         assert_eq!(job.sections[1].format.color, Color32::RED);
-        assert_eq!(&job.text[job.sections[1].byte_range.clone()], "{0}");
+        assert_eq!(&job.text[job.sections[1].byte_range.start.0..job.sections[1].byte_range.end.0], "{0}");
     }
 }

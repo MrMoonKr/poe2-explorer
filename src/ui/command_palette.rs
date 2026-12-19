@@ -185,13 +185,13 @@ impl CommandPalette {
         let moved_by_key = move_down || move_up;
 
         let mut picked: Option<u64> = None;
-        let dismissed = modal::scrim(ctx, egui::Id::new("command_palette_scrim"));
+        let dismissed = modal::scrim(ctx, egui::Id::unique("command_palette_scrim"));
         let query = Query::parse(self.searched.as_deref().unwrap_or_default());
 
-        egui::Area::new(egui::Id::new("command_palette_overlay")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0)).show(ctx, |ui| {
+        egui::Area::new(egui::Id::unique("command_palette_overlay")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0)).show(ctx, |ui| {
             let dark_mode = ui.visuals().dark_mode;
-            modal::frame(dark_mode).inner_margin(egui::Margin::same(14.0)).show(ui, |ui| {
-                ui.set_width(780.0_f32.min(ctx.screen_rect().width() - 48.0));
+            modal::frame(dark_mode).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
+                ui.set_width(780.0_f32.min(ctx.content_rect().width() - 48.0));
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Search files").size(15.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -229,7 +229,7 @@ impl CommandPalette {
                     for (row, item) in self.rows.iter().enumerate() {
                         let selected = row == self.selected_index;
                         let fill = if selected { shade(dark_mode, [34, 34, 40], [232, 236, 246]) } else { egui::Color32::TRANSPARENT };
-                        let res = egui::Frame::none().fill(fill).rounding(egui::Rounding::same(6.0)).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+                        let res = egui::Frame::NONE.fill(fill).corner_radius(egui::CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let room = (ui.available_width() - 80.0).max(120.0);
@@ -277,7 +277,7 @@ mod tests {
         let job = row_text(true, "art/2dart/items/Sword.dds", &Query::parse("sword"), 600.0);
         assert_eq!(job.text, " Sword.dds   art/2dart/items/");
         let accent = shade(true, [125, 178, 255], [29, 78, 216]);
-        let lit: String = job.sections.iter().filter(|section| section.format.color == accent).map(|section| &job.text[section.byte_range.clone()]).collect();
+        let lit: String = job.sections.iter().filter(|section| section.format.color == accent).map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0]).collect();
         assert_eq!(lit, "Sword");
     }
 

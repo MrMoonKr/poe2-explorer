@@ -276,7 +276,7 @@ impl DataExportWindow {
                         });
                     });
 
-                    let room = (ui.ctx().screen_rect().height() - 540.0).clamp(130.0, 320.0);
+                    let room = (ui.ctx().content_rect().height() - 540.0).clamp(130.0, 320.0);
                     card(ui, |ui| {
                         egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
                             for module in &mut self.modules {

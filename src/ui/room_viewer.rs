@@ -181,7 +181,7 @@ impl RoomViewer {
             state.pan += resp.drag_delta();
         }
         if let (true, Some(m)) = (resp.hovered(), resp.hover_pos()) {
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            let scroll = ui.input(|i| crate::ui::wheel_delta(i).y);
             let wheel = if scroll > 0.0 { 1.15 } else if scroll < 0.0 { 1.0 / 1.15 } else { 1.0 };
             let zoom = (state.zoom * wheel * ui.input(|i| i.zoom_delta())).clamp(0.2, 60.0);
             if zoom != state.zoom {
@@ -234,7 +234,7 @@ impl RoomViewer {
                     None => Color32::from_rgba_unmultiplied(cr, cg, cb, if dark { 70 } else { 55 }),
                 };
                 painter.rect_filled(cell, 2.0, fill);
-                painter.rect_stroke(cell, 2.0, Stroke::new(1.0_f32, Color32::from_rgb(cr, cg, cb)));
+                painter.rect_stroke(cell, 2.0, Stroke::new(1.0_f32, Color32::from_rgb(cr, cg, cb)), egui::StrokeKind::Middle);
                 if tile_px >= 16.0 {
                     let label = match slot {
                         Slot::K(k) if w > 1 || h > 1 => format!("k {}×{}", k.width, k.height),
@@ -265,14 +265,14 @@ impl RoomViewer {
                 }
             }
         }
-        painter.rect_stroke(bounds, 0.0, Stroke::new(1.5_f32, text_c.gamma_multiply(0.6)));
+        painter.rect_stroke(bounds, 0.0, Stroke::new(1.5_f32, text_c.gamma_multiply(0.6)), egui::StrokeKind::Middle);
 
         if state.zones {
             for (i, z) in zones.iter().enumerate() {
                 let zr = view.zone(z);
                 let c = palette(i * 3 + 1, dark);
                 painter.rect_filled(zr, 0.0, c.gamma_multiply(0.12));
-                painter.rect_stroke(zr, 0.0, Stroke::new(1.5_f32, c));
+                painter.rect_stroke(zr, 0.0, Stroke::new(1.5_f32, c), egui::StrokeKind::Middle);
                 if zr.width() > 40.0 && zr.height() > 14.0 {
                     painter.text(zr.left_top() + Vec2::new(3.0, 2.0), egui::Align2::LEFT_TOP, &z.name, egui::FontId::proportional(10.0), c);
                 }
@@ -281,7 +281,7 @@ impl RoomViewer {
         if state.decals {
             for d in &arm.decals {
                 let (x, y) = decal_pos(d);
-                painter.rect_stroke(Rect::from_center_size(view.to_screen(x, y), Vec2::splat(dot_r * 2.0)), 1.0, Stroke::new(1.5_f32, Color32::from_rgb(234, 140, 60)));
+                painter.rect_stroke(Rect::from_center_size(view.to_screen(x, y), Vec2::splat(dot_r * 2.0)), 1.0, Stroke::new(1.5_f32, Color32::from_rgb(234, 140, 60)), egui::StrokeKind::Middle);
             }
         }
         if state.doodads {
@@ -391,7 +391,7 @@ impl RoomViewer {
             _ => None,
         };
         if let Some(at) = highlight {
-            painter.rect_stroke(at, 2.0, Stroke::new(2.0_f32, text_c));
+            painter.rect_stroke(at, 2.0, Stroke::new(2.0_f32, text_c), egui::StrokeKind::Middle);
         }
 
         ui.add_space(6.0);

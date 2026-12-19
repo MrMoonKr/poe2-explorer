@@ -247,7 +247,7 @@ impl SearchPage {
                 // A file's name is written once, on the first of its matches.
                 let first_of_file = i == 0 || self.rows[i - 1].hit.hash != row.hit.hash;
                 let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, name_text(dark_mode, &row.path, row.hit.line, f32::INFINITY).text));
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, name_text(dark_mode, &row.path, row.hit.line, f32::INFINITY).text));
                 if response.hovered() {
                     ui.painter().rect_filled(rect, 4.0, shade(dark_mode, [28, 28, 33], [236, 238, 244]));
                 }
@@ -280,7 +280,7 @@ mod tests {
         let hit = LineHit { hash: 1, line: 12, text: "foo = \"Hellion roar\"".to_string(), mark: 7..14 };
         let job = line_text(true, &hit, 600.0);
         assert_eq!(job.text, hit.text);
-        let lit: Vec<&str> = job.sections.iter().filter(|section| section.format.background != egui::Color32::TRANSPARENT).map(|section| &job.text[section.byte_range.clone()]).collect();
+        let lit: Vec<&str> = job.sections.iter().filter(|section| section.format.background != egui::Color32::TRANSPARENT).map(|section| &job.text[section.byte_range.start.0..section.byte_range.end.0]).collect();
         assert_eq!(lit, ["Hellion"]);
         assert_eq!(name_text(true, "metadata/monsters/hellion/hellion.ao", 12, 300.0).text, "hellion.ao:12");
         assert_eq!(name_text(true, "data/mods.datc64", 0, 300.0).text, "mods.datc64");

@@ -18,6 +18,15 @@
             "options": { "cwd": "${workspaceFolder}" },
             "problemMatcher": ["$rustc"],
             "group": "build"
+        },
+        {
+            "label": "cargo test build (debug)",
+            "type": "shell",
+            "command": "powershell",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/.vscode/build-tests.ps1"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"],
+            "group": "build"
         }
     ]
 }

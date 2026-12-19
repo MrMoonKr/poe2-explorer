@@ -59,7 +59,7 @@ impl AppChrome {
     fn nav_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         let font_id = egui::FontId::proportional(13.0);
         let text_width = ui
-            .fonts(|fonts| {
+            .fonts_mut(|fonts| {
                 fonts
                     .layout_no_wrap(label.to_string(), font_id.clone(), egui::Color32::WHITE)
                     .size()
@@ -103,7 +103,7 @@ impl AppChrome {
             egui::Button::new(egui::RichText::new(label).size(13.0).color(text_color))
                 .fill(fill)
                 .stroke(egui::Stroke::NONE)
-                .rounding(egui::Rounding::same(4.0))
+                .corner_radius(egui::CornerRadius::same(4))
                 .min_size(egui::vec2(button_w, button_h)),
         )
     }
@@ -131,7 +131,7 @@ impl AppChrome {
                 let button = egui::Button::new(egui::RichText::new(game.label()).size(12.5).color(text))
                     .fill(if lit { shade(46, 222) } else { egui::Color32::TRANSPARENT })
                     .stroke(egui::Stroke::NONE)
-                    .rounding(egui::Rounding::same(4.0))
+                    .corner_radius(egui::CornerRadius::same(4))
                     .min_size(egui::vec2(48.0, 24.0));
                 let behind = ui.painter().add(egui::Shape::Noop);
                 let response = ui.add_enabled(!games.busy, button).on_hover_text(hint);
@@ -191,7 +191,7 @@ impl AppChrome {
         ui.visuals_mut().widgets.open.bg_stroke = egui::Stroke::NONE;
         ui.visuals_mut().widgets.open.fg_stroke.color = active_text;
 
-        egui::menu::menu_button(ui, egui::RichText::new(label).size(13.0), add_contents);
+        ui.menu_button(egui::RichText::new(label).size(13.0), add_contents);
 
         ui.visuals_mut().widgets.inactive = prev_inactive;
         ui.visuals_mut().widgets.hovered = prev_hovered;
@@ -222,7 +222,7 @@ impl AppChrome {
             egui::Color32::from_rgb(113, 113, 122)
         };
         let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0));
-        ui.painter().rect_stroke(icon_rect, egui::Rounding::ZERO, egui::Stroke::new(1.5_f32, color));
+        ui.painter().rect_stroke(icon_rect, egui::CornerRadius::ZERO, egui::Stroke::new(1.5_f32, color), egui::StrokeKind::Middle);
         response
     }
 
@@ -299,7 +299,7 @@ impl AppChrome {
     }
 
     pub fn show(
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         location: &str,
         _status_msg: &str,
         _has_reader: bool,
@@ -307,17 +307,18 @@ impl AppChrome {
         _inspector_open: &mut bool,
         games: &GameSwitch,
     ) -> ChromeActions {
+        let ctx = &ui.ctx().clone();
         let mut actions = ChromeActions::new();
 
-        egui::TopBottomPanel::top("app_chrome")
+        egui::Panel::top("app_chrome")
             .resizable(false)
             .frame(egui::Frame {
-                inner_margin: egui::Margin::same(0.0),
-                fill: ctx.style().visuals.panel_fill,
+                inner_margin: egui::Margin::same(0),
+                fill: ctx.global_style().visuals.panel_fill,
                 stroke: egui::Stroke::NONE,
                 ..Default::default()
             })
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 // ── Titlebar row ─────────────────────────────────
                 let titlebar_height = 36.0;
                 let available_w = ui.available_width();
@@ -329,7 +330,7 @@ impl AppChrome {
                 // Register drag sense first; buttons painted after take input priority
                 let drag_resp = ui.interact(
                     titlebar_rect,
-                    egui::Id::new("titlebar_drag"),
+                    egui::Id::unique("titlebar_drag"),
                     egui::Sense::click_and_drag(),
                 );
                 if drag_resp.drag_started_by(egui::PointerButton::Primary) {
@@ -379,11 +380,11 @@ impl AppChrome {
                         Self::nav_button_menu(ui, "File", |ui| {
                             if ui.button("Open GGPK...").clicked() {
                                 open_ggpk = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button("Open Steam Folder...").clicked() {
                                 open_steam = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             ui.separator();
                             if ui
@@ -394,7 +395,7 @@ impl AppChrome {
                                 .clicked()
                             {
                                 export_data = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .button("Export PoB Data...")
@@ -404,7 +405,7 @@ impl AppChrome {
                                 .clicked()
                             {
                                 export_pob = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .button("Export PoB Tree...")
@@ -412,7 +413,7 @@ impl AppChrome {
                                 .clicked()
                             {
                                 export_tree = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .button("Export Atlas Tree...")
@@ -420,7 +421,7 @@ impl AppChrome {
                                 .clicked()
                             {
                                 export_atlas = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .button("Export DAT Tables...")
@@ -428,17 +429,17 @@ impl AppChrome {
                                 .clicked()
                             {
                                 export_tables = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             ui.separator();
                             if ui.button("Toggle Inspector (Ctrl+I)").clicked() {
                                 toggle_inspector = true;
-                                ui.close_menu();
+                                ui.close();
                             }
                             ui.separator();
                             if ui.button("Exit").clicked() {
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                         if open_ggpk {
@@ -560,8 +561,8 @@ mod tests {
                 2 => vec![button(true)],
                 _ => vec![button(false)],
             };
-            let output = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| asked = asked.or(AppChrome::game_switch(ui, games)));
+            let output = crate::ui::run_ui(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| asked = asked.or(AppChrome::game_switch(ui, games)));
             });
             at = output.shapes.iter().find_map(|s| find(&s.shape, label)).expect("the switch did not draw this game");
         }

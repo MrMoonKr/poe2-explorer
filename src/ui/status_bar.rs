@@ -28,8 +28,8 @@ fn update_chip(ui: &mut egui::Ui, tag: &str) -> bool {
         true => dot_color,
         false => border,
     };
-    ui.painter().rect_filled(rect, egui::Rounding::same(3.0), fill);
-    ui.painter().rect_stroke(rect, egui::Rounding::same(3.0), egui::Stroke::new(1.0_f32, border));
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(3), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::same(3), egui::Stroke::new(1.0_f32, border), egui::StrokeKind::Middle);
     ui.painter().circle_filled(egui::pos2(rect.min.x + 10.0, rect.center().y), 3.0, dot_color);
     ui.painter().galley(egui::pos2(rect.min.x + 19.0, rect.center().y - galley.size().y / 2.0), galley, text_color);
 
@@ -54,8 +54,8 @@ fn patch_chip(ui: &mut egui::Ui, health: &crate::ui::patch_page::Health) -> bool
     let galley = ui.painter().layout_no_wrap(health.label.clone(), egui::FontId::monospace(10.0), text_color);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(galley.size().x + 26.0, 18.0), egui::Sense::click());
     let border = if response.hovered() { dot_color } else { border };
-    ui.painter().rect_filled(rect, egui::Rounding::same(3.0), fill);
-    ui.painter().rect_stroke(rect, egui::Rounding::same(3.0), egui::Stroke::new(1.0_f32, border));
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(3), fill);
+    ui.painter().rect_stroke(rect, egui::CornerRadius::same(3), egui::Stroke::new(1.0_f32, border), egui::StrokeKind::Middle);
     ui.painter().circle_filled(egui::pos2(rect.min.x + 10.0, rect.center().y), 3.0, dot_color);
     ui.painter().galley(egui::pos2(rect.min.x + 19.0, rect.center().y - galley.size().y / 2.0), galley, text_color);
     response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open the patch report").clicked()
@@ -65,7 +65,7 @@ pub struct StatusBar;
 
 impl StatusBar {
     pub fn show(
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         status_msg: &str,
         is_loading: bool,
         is_mounted: bool,
@@ -75,15 +75,16 @@ impl StatusBar {
         update: Option<&str>,
         patch: Option<&crate::ui::patch_page::Health>,
     ) -> StatusClicks {
+        let ctx = &ui.ctx().clone();
         let mut clicks = StatusClicks::default();
-        egui::TopBottomPanel::bottom("status_panel")
+        egui::Panel::bottom("status_panel")
             .frame(egui::Frame {
-                inner_margin: egui::Margin::same(0.0),
-                fill: ctx.style().visuals.panel_fill,
+                inner_margin: egui::Margin::same(0),
+                fill: ctx.global_style().visuals.panel_fill,
                 stroke: egui::Stroke::NONE,
                 ..Default::default()
             })
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let bar_w = ui.available_width();
                 ui.allocate_ui_with_layout(
                     egui::vec2(bar_w, 28.0),
@@ -122,14 +123,13 @@ impl StatusBar {
                             );
                             ui.painter().rect_filled(
                                 rect,
-                                egui::Rounding::same(3.0),
+                                egui::CornerRadius::same(3),
                                 chip_color,
                             );
                             ui.painter().rect_stroke(
                                 rect,
-                                egui::Rounding::same(3.0),
-                                egui::Stroke::new(1.0_f32, chip_border),
-                            );
+                                egui::CornerRadius::same(3),
+                                egui::Stroke::new(1.0_f32, chip_border), egui::StrokeKind::Middle);
                             // dot
                             let dot_center = egui::pos2(rect.min.x + 10.0, rect.center().y);
                             ui.painter().circle_filled(dot_center, 3.0, dot_color);
@@ -250,9 +250,9 @@ mod tests {
     /// Every piece of text the bar paints, with where it sits and whether it was cut short.
     fn painted(update: Option<&str>, message: &str, input: egui::RawInput) -> Vec<(String, egui::Rect, bool)> {
         let ctx = egui::Context::default();
-        let output = ctx.run(input, |ctx| {
+        let output = crate::ui::run_ui(&ctx, input, |ui| {
             let health = crate::ui::patch_page::Health { label: "2 tables re-fitted".to_string(), tone: crate::ui::patch_page::Tone::Warn };
-            StatusBar::show(ctx, message, false, true, "PoE 2", "4.5.5.2", "2026-09-17", update, Some(&health));
+            StatusBar::show(ui, message, false, true, "PoE 2", "4.5.5.2", "2026-09-17", update, Some(&health));
         });
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect, bool)>) {
             match shape {

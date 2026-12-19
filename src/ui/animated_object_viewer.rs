@@ -486,11 +486,11 @@ impl AnimatedObjectViewer {
             anim.clip = first_clip(skeleton);
         }
         let on_card = MeshPreview::draws_on_card(ui.ctx(), preview);
-        egui::SidePanel::left(egui::Id::new(("anim_details", id))).resizable(true).default_width(300.0).show_inside(ui, |ui| {
+        egui::Panel::left(egui::Id::unique(("anim_details", id))).resizable(true).default_size(300.0).show(ui, |ui| {
             Self::details(ui, id, object, anim, on_card, &mut opened);
         });
         if let Some(skeleton) = &object.skeleton {
-            egui::TopBottomPanel::bottom(egui::Id::new(("anim_transport", id))).show_inside(ui, |ui| {
+            egui::Panel::bottom(egui::Id::unique(("anim_transport", id))).show(ui, |ui| {
                 Self::transport(ui, skeleton, anim);
             });
             Self::advance(ui, skeleton, anim);
@@ -591,7 +591,7 @@ impl AnimatedObjectViewer {
             let length = clip.map_or(0.0, |c| c.seconds());
             ui.add_enabled_ui(clip.is_some(), |ui| {
                 let label = if anim.playing { "Pause" } else { "Play" };
-                let space = !ui.ctx().wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Space));
+                let space = !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Space));
                 if ui.add_sized([56.0, 22.0], egui::Button::new(label)).clicked() || space {
                     if !anim.playing && anim.time >= length {
                         anim.time = 0.0;

@@ -1,4 +1,5 @@
 //! The preview drawn by the graphics card inside egui's OpenGL painter, with the software picture's camera, lights and materials.
+//! When the window is drawn with wgpu, [`draw`] and [`problem`] hand over to `wgpu_view`, which draws the same [`Scene`].
 
 use super::{Camera, Material, MeshData, MeshTexture};
 use crate::ui::effects::look::{Bend, Blend, Look, MAX_LAYERS, MAX_TEXTURES};
@@ -13,7 +14,7 @@ const SHADOW_SIZE: i32 = 2048;
 const KEEP_MESHES: usize = 8;
 const KEEP_MATERIALS: usize = 128;
 /// Floats per vertex in the buffer that moves with the pose: position, normal, tangent.
-const MOVING: usize = 10;
+pub(super) const MOVING: usize = 10;
 
 /// One run of triangles drawn with one material.
 pub(super) struct Draw {
@@ -78,47 +79,47 @@ pub(super) struct View<'a> {
 }
 
 /// The same, owned, for the paint callback to carry.
-struct Scene {
-    mesh: u64,
-    geometry: Option<Arc<Geometry>>,
-    pose: u64,
-    moving: Option<Arc<Vec<f32>>>,
-    draws: Vec<Draw>,
-    clip: [f32; 16],
-    depth_range: [f32; 2],
-    light_clip: [f32; 16],
-    eye: [f32; 3],
-    key: [f32; 3],
-    fill: [f32; 3],
-    up: [f32; 3],
-    flat_light: [f32; 3],
-    reach: f32,
-    lit: bool,
-    cull: bool,
-    wireframe: bool,
-    dark: bool,
-    ground: Ground,
-    effects: Option<EffectScene>,
+pub(super) struct Scene {
+    pub mesh: u64,
+    pub geometry: Option<Arc<Geometry>>,
+    pub pose: u64,
+    pub moving: Option<Arc<Vec<f32>>>,
+    pub draws: Vec<Draw>,
+    pub clip: [f32; 16],
+    pub depth_range: [f32; 2],
+    pub light_clip: [f32; 16],
+    pub eye: [f32; 3],
+    pub key: [f32; 3],
+    pub fill: [f32; 3],
+    pub up: [f32; 3],
+    pub flat_light: [f32; 3],
+    pub reach: f32,
+    pub lit: bool,
+    pub cull: bool,
+    pub wireframe: bool,
+    pub dark: bool,
+    pub ground: Ground,
+    pub effects: Option<EffectScene>,
 }
 
-struct Geometry {
-    vertices: usize,
-    uvs: Vec<f32>,
-    indices: Vec<u32>,
+pub(super) struct Geometry {
+    pub vertices: usize,
+    pub uvs: Vec<f32>,
+    pub indices: Vec<u32>,
 }
 
 /// The floor as an endless plane that each pixel's ray meets, so its horizon is a straight line.
-struct Ground {
-    eye: [f32; 3],
+pub(super) struct Ground {
+    pub eye: [f32; 3],
     /// The ray through the middle of the picture, and how it turns out to the right and top edges.
-    ray: [f32; 3],
-    across: [f32; 3],
-    rise: [f32; 3],
-    axis: i32,
-    level: f32,
-    step: f32,
-    line: [f32; 3],
-    shaded: bool,
+    pub ray: [f32; 3],
+    pub across: [f32; 3],
+    pub rise: [f32; 3],
+    pub axis: i32,
+    pub level: f32,
+    pub step: f32,
+    pub line: [f32; 3],
+    pub shaded: bool,
 }
 
 struct GpuMesh {
@@ -197,11 +198,14 @@ pub(super) struct Renderer {
 }
 
 fn shared(ctx: &egui::Context) -> Arc<Mutex<Renderer>> {
-    ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::new("mesh_preview_gpu"), || Arc::new(Mutex::new(Renderer::default()))).clone())
+    ctx.data_mut(|d| d.get_temp_mut_or_insert_with(egui::Id::unique("mesh_preview_gpu"), || Arc::new(Mutex::new(Renderer::default()))).clone())
 }
 
 /// Why the graphics card cannot draw the preview, once that is known.
 pub(super) fn problem(ctx: &egui::Context) -> Option<String> {
+    if super::wgpu_view::installed(ctx) {
+        return super::wgpu_view::problem(ctx);
+    }
     let shared = shared(ctx);
     let renderer = shared.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(failed) = &renderer.failed {
@@ -213,29 +217,44 @@ pub(super) fn problem(ctx: &egui::Context) -> Option<String> {
 
 /// Queues the picture for egui's painter; false when the graphics card cannot draw it and the caller should.
 pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
+    if super::wgpu_view::installed(painter.ctx()) {
+        return super::wgpu_view::draw(painter, view);
+    }
     if problem(painter.ctx()).is_some() {
         return false;
     }
     let shared = shared(painter.ctx());
-    let (geometry, moving) = {
+    let known = {
         let mut renderer = shared.lock().unwrap_or_else(|e| e.into_inner());
         renderer.requested += 1;
-        let known = renderer.meshes.iter().find(|m| m.serial == view.mesh.serial).map(|m| m.pose);
-        let geometry = known.is_none().then(|| {
-            let uvs = view.mesh.uvs.iter().flatten().copied().collect();
-            Arc::new(Geometry { vertices: view.mesh.positions.len(), uvs, indices: view.mesh.indices.clone() })
-        });
-        let moving = (known.flatten() != Some(view.pose)).then(|| {
-            let mut data = Vec::with_capacity(view.positions.len() * MOVING);
-            for ((p, n), t) in view.positions.iter().zip(view.normals).zip(view.tangents) {
-                data.extend_from_slice(p);
-                data.extend_from_slice(n);
-                data.extend_from_slice(t);
-            }
-            Arc::new(data)
-        });
-        (geometry, moving)
+        renderer.meshes.iter().find(|m| m.serial == view.mesh.serial).map(|m| m.pose)
     };
+    let rect = view.rect;
+    let scene = scene(view, known);
+    let callback = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+        let mut renderer = shared.lock().unwrap_or_else(|e| e.into_inner());
+        renderer.paint(painter, &info, &scene);
+    });
+    painter.add(egui::PaintCallback { rect, callback: Arc::new(callback) });
+    true
+}
+
+/// The picture to draw, owned. `known` is the pose the card holds for the mesh, `None` if it has not seen the mesh:
+/// its geometry is sent only then, and its moving vertices only when the pose has changed.
+pub(super) fn scene(view: View, known: Option<Option<u64>>) -> Scene {
+    let geometry = known.is_none().then(|| {
+        let uvs = view.mesh.uvs.iter().flatten().copied().collect();
+        Arc::new(Geometry { vertices: view.mesh.positions.len(), uvs, indices: view.mesh.indices.clone() })
+    });
+    let moving = (known.flatten() != Some(view.pose)).then(|| {
+        let mut data = Vec::with_capacity(view.positions.len() * MOVING);
+        for ((p, n), t) in view.positions.iter().zip(view.normals).zip(view.tangents) {
+            data.extend_from_slice(p);
+            data.extend_from_slice(n);
+            data.extend_from_slice(t);
+        }
+        Arc::new(data)
+    });
     let cam = view.cam;
     let (half_w, half_h) = (view.rect.width() * 0.5, view.rect.height() * 0.5);
     let pan = cam.center - view.rect.center();
@@ -250,7 +269,7 @@ pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
         line: [view.line.r(), view.line.g(), view.line.b()].map(|channel| channel as f32 / 255.0),
         shaded: if view.z_up { cam.eye[2] < view.floor } else { cam.eye[1] > view.floor },
     };
-    let scene = Scene {
+    Scene {
         mesh: view.mesh.serial,
         geometry,
         pose: view.pose,
@@ -271,13 +290,7 @@ pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
         dark: view.dark,
         ground,
         effects: view.effects,
-    };
-    let callback = eframe::egui_glow::CallbackFn::new(move |info, painter| {
-        let mut renderer = shared.lock().unwrap_or_else(|e| e.into_inner());
-        renderer.paint(painter, &info, &scene);
-    });
-    painter.add(egui::PaintCallback { rect: view.rect, callback: Arc::new(callback) });
-    true
+    }
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -873,7 +886,7 @@ unsafe fn upload_texture(gl: &glow::Context, texture: &MeshTexture, srgb: bool, 
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
     let format = if srgb { glow::SRGB8_ALPHA8 } else { glow::RGBA8 } as i32;
     for (i, level) in texture.levels.iter().enumerate() {
-        gl.tex_image_2d(glow::TEXTURE_2D, i as i32, format, level.width as i32, level.height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, Some(level.pixels.as_flattened()));
+        gl.tex_image_2d(glow::TEXTURE_2D, i as i32, format, level.width as i32, level.height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(level.pixels.as_flattened())));
     }
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, texture.levels.len() as i32 - 1);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
@@ -957,7 +970,7 @@ impl Renderer {
         self.empty = Some(gl.create_vertex_array()?);
         let (shadow, depth) = (gl.create_framebuffer()?, gl.create_texture()?);
         gl.bind_texture(glow::TEXTURE_2D, Some(depth));
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, SHADOW_SIZE, SHADOW_SIZE, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, None);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, SHADOW_SIZE, SHADOW_SIZE, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(None));
         for (parameter, value) in [
             (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
             (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
@@ -1002,12 +1015,12 @@ impl Renderer {
         self.targets = Some(Targets { size, msaa, msaa_buffers, resolve, picture, depth });
         check_framebuffer(gl, "picture")?;
         gl.bind_texture(glow::TEXTURE_2D, Some(picture));
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0, size.1, 0, glow::RGBA, glow::UNSIGNED_BYTE, None);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0, size.1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
         for (parameter, value) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
             gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
         }
         gl.bind_texture(glow::TEXTURE_2D, Some(depth));
-        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, size.0, size.1, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, None);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::DEPTH_COMPONENT24 as i32, size.0, size.1, 0, glow::DEPTH_COMPONENT, glow::UNSIGNED_INT, glow::PixelUnpackData::Slice(None));
         for (parameter, value) in [(glow::TEXTURE_MIN_FILTER, glow::NEAREST), (glow::TEXTURE_MAG_FILTER, glow::NEAREST), (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE), (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE)] {
             gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
         }

@@ -139,7 +139,7 @@ impl<'a> FxGraphViewer<'a> {
 
                 ui.input(|i| {
                     if i.modifiers.is_none() {
-                        let scroll = i.raw_scroll_delta.y;
+                        let scroll = crate::ui::wheel_delta(i).y;
                         if scroll > 0.0 {
                             self.state.zoom *= 1.1;
                         } else if scroll < 0.0 {
@@ -193,7 +193,7 @@ impl<'a> FxGraphViewer<'a> {
                 } else {
                     node.node_type.clone()
                 };
-                let galley = ui.fonts(|f| f.layout_no_wrap(label.clone(), font_id.clone(), egui::Color32::WHITE));
+                let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.clone(), font_id.clone(), egui::Color32::WHITE));
                 let pad = egui::vec2(10.0, 6.0) * zoom.clamp(0.4, 1.5);
                 let size = galley.size() + pad * 2.0;
                 let center_pos = to_screen(node.position());
@@ -225,7 +225,7 @@ impl<'a> FxGraphViewer<'a> {
                     continue;
                 }
                 painter.rect_filled(*rect, 4.0 * zoom, egui::Color32::from_rgb(45, 45, 52));
-                painter.rect_stroke(*rect, 4.0 * zoom, egui::Stroke::new(1.5 * zoom.max(0.3), *accent));
+                painter.rect_stroke(*rect, 4.0 * zoom, egui::Stroke::new(1.5 * zoom.max(0.3), *accent), egui::StrokeKind::Middle);
                 let accent_strip = egui::Rect::from_min_size(rect.min, egui::vec2(3.0 * zoom, rect.height()));
                 painter.rect_filled(accent_strip, 0.0, *accent);
                 painter.text(
@@ -242,7 +242,7 @@ impl<'a> FxGraphViewer<'a> {
                 for node in &self.graph.nodes {
                     if let Some(rect) = key_to_rect.get(&node.key()) {
                         if rect.contains(hover_pos) {
-                            egui::show_tooltip(ui.ctx(), ui.layer_id(), egui::Id::new("fxgraph_node_tooltip"), |ui| {
+                            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("fxgraph_node_tooltip"), egui::PopupAnchor::Pointer).show(|ui| {
                                 ui.strong(&node.node_type);
                                 if let Some(stage) = &node.stage {
                                     ui.label(format!("stage: {}", stage));

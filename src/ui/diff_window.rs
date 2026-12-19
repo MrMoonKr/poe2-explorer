@@ -478,7 +478,7 @@ impl DiffWindow {
 
         egui::Window::new("Patch Diff")
             .title_bar(false)
-            .frame(modal::frame(ctx.style().visuals.dark_mode))
+            .frame(modal::frame(ctx.global_style().visuals.dark_mode))
             .collapsible(false)
             .resizable(true)
             .default_size([860.0, 560.0])
@@ -487,7 +487,7 @@ impl DiffWindow {
                 if modal::header(ui, "Patch Diff") {
                     open = false;
                 }
-                egui::Frame::none().inner_margin(egui::Margin { left: 18.0, right: 18.0, top: 2.0, bottom: 14.0 }).show(ui, |ui| {
+                egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 18, top: 2, bottom: 14 }).show(ui, |ui| {
                     pending = self.show_snapshot_list(ui, current_index.is_some());
 
                     if let Some((msg, is_error)) = &self.status {

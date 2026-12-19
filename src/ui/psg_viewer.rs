@@ -352,7 +352,7 @@ impl<'a> PsgViewer<'a> {
         {
             return vec2(w as f32, h as f32);
         }
-        let [w, h] = tex.size();
+        let [w, h] = tex.resolution();
         vec2(w as f32, h as f32)
     }
 
@@ -543,7 +543,7 @@ impl<'a> PsgViewer<'a> {
                 self.state.zoom *= zoom_delta;
                 ui.input(|i| {
                     if i.modifiers.is_none() {
-                        let scroll = i.raw_scroll_delta.y;
+                        let scroll = crate::ui::wheel_delta(i).y;
                         if scroll > 0.0 {
                             self.state.zoom *= 1.1;
                         } else if scroll < 0.0 {
@@ -1347,7 +1347,7 @@ impl<'a> PsgViewer<'a> {
     }
 
     fn show_tooltip(&self, ui: &egui::Ui, hovered_id: u32, db: Option<&SkillGraphDatabase>) {
-        egui::show_tooltip(ui.ctx(), ui.layer_id(), egui::Id::new(hovered_id), |ui| {
+        egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique(hovered_id), egui::PopupAnchor::Pointer).show(|ui| {
             let Some(info) = db.and_then(|d| d.nodes.get(&hovered_id)) else {
                 ui.label(format!("Skill ID: {}", hovered_id));
                 return;

@@ -34,7 +34,7 @@ impl SkinnedMeshViewer {
     /// Returns a path when a link is clicked.
     pub fn show(ui: &mut egui::Ui, id: u64, sm: &SkinnedMesh, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) -> Option<String> {
         let mut opened = None;
-        egui::SidePanel::left(egui::Id::new(("sm_details", id))).resizable(true).default_width(360.0).show_inside(ui, |ui| {
+        egui::Panel::left(egui::Id::unique(("sm_details", id))).resizable(true).default_size(360.0).show(ui, |ui| {
             egui::ScrollArea::both().id_salt(("sm_details_scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
                 Self::details(ui, sm, state, &mut opened);
             });

@@ -366,7 +366,7 @@ impl HideoutViewer {
     /// The ground in the 3D preview beside what was placed and left out; returns a clicked file.
     pub fn show(ui: &mut egui::Ui, id: u64, hideout: &Hideout, preview: &mut MeshPreviewState, materials: &crate::ui::mesh_preview::Materials, wanted: &mut Vec<String>) -> Option<String> {
         let mut opened = None;
-        egui::SidePanel::left(egui::Id::new(("hideout_details", id))).resizable(true).default_width(300.0).show_inside(ui, |ui| {
+        egui::Panel::left(egui::Id::unique(("hideout_details", id))).resizable(true).default_size(300.0).show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt(("hideout_details_scroll", id)).show(ui, |ui| Self::details(ui, id, hideout, &mut opened));
         });
         match &hideout.ground {

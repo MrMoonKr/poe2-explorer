@@ -24,6 +24,76 @@
             "preLaunchTask": "cargo build (release)"
         },
         {
+            "name": "Rust: GUI wgpu DX12 (debug, validation)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/ggpk-explorer.exe",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+                { "name": "RUST_BACKTRACE", "value": "1" },
+                { "name": "GGPK_RENDERER", "value": "wgpu" },
+                { "name": "WGPU_BACKEND", "value": "dx12" },
+                { "name": "WGPU_VALIDATION", "value": "1" },
+                { "name": "WGPU_DEBUG", "value": "1" },
+                { "name": "RUST_LOG", "value": "warn,wgpu_core=warn,wgpu_hal=warn,naga=warn" }
+            ],
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo build (debug)"
+        },
+        {
+            "name": "Rust: GUI wgpu Vulkan (debug, validation)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/ggpk-explorer.exe",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+                { "name": "RUST_BACKTRACE", "value": "1" },
+                { "name": "GGPK_RENDERER", "value": "wgpu" },
+                { "name": "WGPU_BACKEND", "value": "vulkan" },
+                { "name": "WGPU_VALIDATION", "value": "1" },
+                { "name": "WGPU_DEBUG", "value": "1" },
+                { "name": "RUST_LOG", "value": "warn,wgpu_core=warn,wgpu_hal=warn,naga=warn" }
+            ],
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo build (debug)"
+        },
+        {
+            "name": "Rust: GUI wgpu DX12 (GPU-based validation, slow)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/ggpk-explorer.exe",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+                { "name": "RUST_BACKTRACE", "value": "1" },
+                { "name": "GGPK_RENDERER", "value": "wgpu" },
+                { "name": "WGPU_BACKEND", "value": "dx12" },
+                { "name": "WGPU_VALIDATION", "value": "1" },
+                { "name": "WGPU_DEBUG", "value": "1" },
+                { "name": "RUST_LOG", "value": "warn,wgpu_core=warn,wgpu_hal=warn,naga=warn" },
+                { "name": "WGPU_GPU_BASED_VALIDATION", "value": "1" }
+            ],
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo build (debug)"
+        },
+        {
+            "name": "Rust: test wgpu_view on the GPU (debug)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/ggpk-explorer-tests.exe",
+            "args": ["wgpu_view", "--ignored", "--nocapture", "--test-threads=1"],
+            "cwd": "${workspaceFolder}",
+            "environment": [
+                { "name": "RUST_BACKTRACE", "value": "1" },
+                { "name": "WGPU_VALIDATION", "value": "1" },
+                { "name": "WGPU_DEBUG", "value": "1" }
+            ],
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo test build (debug)"
+        },
+        {
             "name": "Rust: CLI export-data --ls (Steam, debug)",
             "type": "cppvsdbg",
             "request": "launch",

@@ -308,6 +308,22 @@ impl SettingsWindow {
         });
 
         ui.separator();
+        modal_section(ui, "RENDERER");
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("3D preview").size(12.5));
+            egui::ComboBox::from_id_salt("renderer_selector")
+                .selected_text(match settings.renderer.as_str() {
+                    "wgpu" => "wgpu (Direct3D 12 / Vulkan)",
+                    _ => "OpenGL",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut settings.renderer, "opengl".to_string(), "OpenGL");
+                    ui.selectable_value(&mut settings.renderer, "wgpu".to_string(), "wgpu (Direct3D 12 / Vulkan)");
+                });
+        });
+        note(ui, "Takes effect the next time the explorer starts. The GGPK_RENDERER environment variable overrides it.");
+
+        ui.separator();
         modal_section(ui, "FILE TREE");
         ui.checkbox(&mut settings.hide_shader_cache, "Hide shader cache files").on_hover_text(
             "shadercache*/ holds ~2.8 million compiled shader blobs (two thirds of the index). Hiding them cuts memory and search time.",

@@ -19,7 +19,7 @@ impl Sidebar {
             };
             ui.painter().rect_filled(
                 rect,
-                egui::Rounding::same(4.0),
+                egui::CornerRadius::same(4),
                 bg_color,
             );
         }
@@ -50,7 +50,7 @@ impl Sidebar {
     }
 
     pub fn show(
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         expanded: &mut bool,
         tree_view: &mut TreeView,
         selected_file: &mut Option<crate::ui::app::FileSelection>,
@@ -58,24 +58,25 @@ impl Sidebar {
         reader_available: bool,
         export_window: &mut ExportWindow,
     ) {
+        let ctx = &ui.ctx().clone();
         let panel_frame = egui::Frame {
-            inner_margin: egui::Margin::same(0.0),
-            fill: ctx.style().visuals.panel_fill,
+            inner_margin: egui::Margin::same(0),
+            fill: ctx.global_style().visuals.panel_fill,
             stroke: egui::Stroke::NONE,
             ..Default::default()
         };
 
-        let panel = egui::SidePanel::left("tree_panel")
+        let panel = egui::Panel::left("tree_panel")
             .resizable(*expanded)
             .frame(panel_frame);
 
         let panel = if *expanded {
-            panel.min_width(240.0).default_width(260.0)
+            panel.min_size(240.0).default_size(260.0)
         } else {
-            panel.exact_width(32.0)
+            panel.exact_size(32.0)
         };
 
-        panel.show(ctx, |ui| {
+        panel.show(ui, |ui| {
             if *expanded {
                 Self::show_expanded(ui, expanded, tree_view, selected_file, schema, reader_available, export_window);
             } else {
@@ -125,17 +126,17 @@ impl Sidebar {
             if reader_available {
                 // Transparent padding wrapper so tree content has left/right breathing room
                 egui::Frame {
-                    inner_margin: egui::Margin { left: 6.0, right: 4.0, top: 4.0, bottom: 8.0 },
+                    inner_margin: egui::Margin { left: 6, right: 4, top: 4, bottom: 8 },
                     ..Default::default()
                 }
                 .show(ui, |ui| {
                     ui.push_id("tree_scroll", |ui| {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
-                            .drag_to_scroll(false)
+                            .scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() })
                             .show(ui, |ui| {
                                 #[allow(deprecated)]
-                                { ui.style_mut().wrap = Some(false); }
+                                { ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend); }
 
                                 let action = tree_view.show(ui, selected_file, schema);
                                 Self::handle_tree_action(action, export_window);

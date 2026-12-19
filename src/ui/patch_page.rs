@@ -85,11 +85,11 @@ pub fn health_line(ui: &mut egui::Ui, health: &Health, size: f32) {
 
 fn tile(ui: &mut egui::Ui, value: &str, label: &str, tone: Option<Tone>) {
     let color = tone.map_or(ui.visuals().text_color(), |t| t.color(ui.visuals().dark_mode));
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(ui.visuals().widgets.noninteractive.bg_fill)
         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-        .inner_margin(egui::Margin::symmetric(12.0, 8.0))
-        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .corner_radius(egui::CornerRadius::same(6))
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_min_width(96.0);
@@ -303,8 +303,8 @@ impl PatchPage {
 #[cfg(test)]
 pub(crate) fn painted_text(draw: impl Fn(&mut egui::Ui)) -> String {
     let ctx = egui::Context::default();
-    let output = ctx.run(egui::RawInput::default(), |ctx| {
-        egui::CentralPanel::default().show(ctx, |ui| draw(ui));
+    let output = crate::ui::run_ui(&ctx, egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| draw(ui));
     });
     fn walk(shape: &egui::Shape, out: &mut String) {
         match shape {

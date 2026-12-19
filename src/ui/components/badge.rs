@@ -4,11 +4,11 @@ pub fn badge(ui: &mut egui::Ui, text: &str) {
     let fill = ui.visuals().widgets.noninteractive.bg_fill;
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
 
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(fill)
         .stroke(stroke)
-        .inner_margin(egui::Margin::symmetric(8.0, 4.0))
-        .rounding(egui::Rounding::same(4.0))
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .corner_radius(egui::CornerRadius::same(4))
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(text)

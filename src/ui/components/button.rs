@@ -13,7 +13,7 @@ pub fn action(ui: &mut egui::Ui, label: &str, kind: Kind, enabled: bool) -> egui
     let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), egui::Color32::PLACEHOLDER);
     let size = egui::vec2((galley.size().x + 28.0).max(76.0), 30.0);
     let (rect, response) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if ui.is_rect_visible(rect) {
         let (hovered, pressed) = (response.hovered(), response.is_pointer_button_down_on());
         let (fill, ink, edge) = match (kind, enabled) {
@@ -36,7 +36,7 @@ pub fn action(ui: &mut egui::Ui, label: &str, kind: Kind, enabled: bool) -> egui
             }
         };
         let stroke = edge.map_or(egui::Stroke::NONE, |colour| egui::Stroke::new(1.0_f32, colour));
-        ui.painter().rect(rect, 6.0, fill, stroke);
+        ui.painter().rect(rect, 6.0, fill, stroke, egui::StrokeKind::Middle);
         ui.painter().galley(rect.center() - galley.size() / 2.0, galley, ink);
     }
     match enabled {

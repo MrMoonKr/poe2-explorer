@@ -72,13 +72,16 @@ pub struct ExplorerApp {
 
 impl ExplorerApp {
     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        if let Some(state) = _cc.wgpu_render_state.as_ref() {
+            crate::ui::mesh_preview::install_wgpu(state, &_cc.egui_ctx);
+        }
         let settings = crate::settings::AppSettings::load();
 
         // Apply theme preferences dynamically on startup
         let is_dark = match settings.theme.as_str() {
             "light" => false,
             "dark" => true,
-            _ => _cc.egui_ctx.style().visuals.dark_mode,
+            _ => _cc.egui_ctx.global_style().visuals.dark_mode,
         };
 
         _cc.egui_ctx.options_mut(|o| {
@@ -89,13 +92,13 @@ impl ExplorerApp {
             };
         });
 
-        let mut style = (*_cc.egui_ctx.style()).clone();
+        let mut style = (*_cc.egui_ctx.global_style()).clone();
         if is_dark {
             crate::ui::theme::PremiumDarkTheme::apply_to_style(&mut style);
         } else {
             crate::ui::theme::PremiumLightTheme::apply_to_style(&mut style);
         }
-        _cc.egui_ctx.set_style(style);
+        _cc.egui_ctx.set_global_style(style);
 
         let mut content_view = ContentView::default();
         
@@ -1022,18 +1025,19 @@ impl ExplorerApp {
         true
     }
 
-    fn show_inspector(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::right("inspector_panel")
+    fn show_inspector(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
+        egui::Panel::right("inspector_panel")
             .resizable(true)
-            .min_width(220.0)
-            .default_width(240.0)
+            .min_size(220.0)
+            .default_size(240.0)
             .frame(egui::Frame {
-                inner_margin: egui::Margin::same(0.0),
-                fill: ctx.style().visuals.panel_fill,
+                inner_margin: egui::Margin::same(0),
+                fill: ctx.global_style().visuals.panel_fill,
                 stroke: egui::Stroke::NONE,
                 ..Default::default()
             })
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let header_w = ui.available_width();
                 ui.allocate_ui_with_layout(
                     egui::vec2(header_w, 34.0),
@@ -1072,7 +1076,7 @@ impl ExplorerApp {
 
                 // Content area with left/right padding
                 egui::Frame {
-                    inner_margin: egui::Margin { left: 10.0, right: 10.0, top: 8.0, bottom: 8.0 },
+                    inner_margin: egui::Margin { left: 10, right: 10, top: 8, bottom: 8 },
                     ..Default::default()
                 }
                 .show(ui, |ui| {
@@ -1140,7 +1144,7 @@ impl ExplorerApp {
 }
 
 fn handle_resize_zones(ctx: &egui::Context) {
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let border: f32 = 6.0;
 
     let pos = match ctx.input(|i| i.pointer.latest_pos()) {
@@ -1241,7 +1245,8 @@ fn download_latest_schema(target_path: &str) -> Result<String, String> {
 }
 
 impl eframe::App for ExplorerApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         // Enforce the preferred theme (Dark, Light, or System) dynamically
         let current_pref = self.settings.theme.as_str();
         if self.last_applied_theme.as_deref() != Some(current_pref) {
@@ -1255,9 +1260,9 @@ impl eframe::App for ExplorerApp {
             self.last_applied_theme = Some(self.settings.theme.clone());
         }
 
-        let current_dark = ctx.style().visuals.dark_mode;
+        let current_dark = ctx.global_style().visuals.dark_mode;
         if self.last_theme_dark != Some(current_dark) {
-            ctx.style_mut(|style| {
+            ctx.global_style_mut(|style| {
                 if current_dark {
                     crate::ui::theme::PremiumDarkTheme::apply_to_style(style);
                 } else {
@@ -1370,7 +1375,7 @@ impl eframe::App for ExplorerApp {
             saved: [crate::settings::Game::Poe1, crate::settings::Game::Poe2].map(|game| self.settings.ggpk_path_for(game).or(self.settings.steam_path_for(game)).is_some()),
         };
         let chrome_actions = crate::ui::chrome::AppChrome::show(
-            ctx,
+            ui,
             &location,
             &self.status_msg,
             is_loaded,
@@ -1471,7 +1476,7 @@ impl eframe::App for ExplorerApp {
         let patch_running = self.patch_check_for.as_ref().is_some_and(|checked| *checked == self.current_patch());
         let patch_health = crate::ui::patch_page::health(self.patch_report.as_ref(), patch_running);
         let clicks = crate::ui::status_bar::StatusBar::show(
-            ctx,
+            ui,
             &self.status_msg,
             self.is_loading,
             self.reader.is_some() || self.bundle_index.is_some(),
@@ -1601,7 +1606,7 @@ impl eframe::App for ExplorerApp {
         let schema_ref = self.content_view.dat_viewer.schema.as_ref();
         
         crate::ui::sidebar::Sidebar::show(
-            ctx,
+            ui,
             &mut self.sidebar_expanded,
             &mut self.tree_view,
             &mut self.selected_file,
@@ -1611,7 +1616,7 @@ impl eframe::App for ExplorerApp {
         );
 
         if self.inspector_open && !on_page {
-            self.show_inspector(ctx);
+            self.show_inspector(ui);
         }
 
         // Central Panel
@@ -1620,7 +1625,7 @@ impl eframe::App for ExplorerApp {
         let mut patch_actions = crate::ui::patch_page::PatchActions::default();
         let mut home_actions = crate::ui::home::HomeActions::default();
         let mut search_actions = crate::ui::search_page::SearchActions::default();
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
              if self.settings_window.is_open() {
                  let loaded = (self.reader.is_some() || self.bundle_index.is_some())
                      .then(|| crate::settings::Game::from_is_poe2(self.is_poe2));

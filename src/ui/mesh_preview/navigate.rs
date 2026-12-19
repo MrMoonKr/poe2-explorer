@@ -265,7 +265,7 @@ pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &
         pose.pan(pan.drag_delta(), &cam, frame);
     }
     if let (true, Some(at)) = (viewport.hovered(), viewport.hover_pos()) {
-        let (scroll, pinch) = ui.input(|i| (i.raw_scroll_delta.y, i.zoom_delta()));
+        let (scroll, pinch) = ui.input(|i| (crate::ui::wheel_delta(i).y, i.zoom_delta()));
         // Ctrl and the wheel come through as a pinch, so the wheel counts only without one.
         let factor = if pinch != 1.0 { 1.0 / pinch } else { (-scroll * 0.0015).exp() };
         if factor != 1.0 {
@@ -293,7 +293,7 @@ pub(super) fn steer(ui: &mut egui::Ui, viewport: &Response, rect: Rect, frame: &
         }
     }
     let over = viewport.hovered() || ring.hovered() || zoom.hovered() || pan.hovered() || fit.hovered();
-    if over && !ui.ctx().wants_keyboard_input() {
+    if over && !ui.ctx().egui_wants_keyboard_input() {
         use egui::Key;
         let pressed = |key: Key| ui.input(|i| i.key_pressed(key));
         let view = |k: usize| Some(Pose { yaw: VIEWS[k].2, pitch: VIEWS[k].3, ..base });

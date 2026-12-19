@@ -6,6 +6,7 @@ mod calc;
 mod ooz;
 pub mod bundles;
 mod ui;
+mod render;
 pub mod settings;
 pub mod cli;
 pub mod diff;

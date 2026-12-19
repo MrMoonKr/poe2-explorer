@@ -22,46 +22,46 @@ impl PremiumDarkTheme {
         visuals.extreme_bg_color = bg_tertiary;
         visuals.faint_bg_color = bg_secondary;
         visuals.override_text_color = Some(text_primary);
-        visuals.window_rounding = egui::Rounding::same(10.0);
-        visuals.menu_rounding = egui::Rounding::same(8.0);
+        visuals.window_corner_radius = egui::CornerRadius::same(10);
+        visuals.menu_corner_radius = egui::CornerRadius::same(8);
         visuals.window_shadow = egui::Shadow {
-            offset: egui::vec2(0.0, 14.0),
-            blur: 40.0,
-            spread: 0.0,
+            offset: [0, 14],
+            blur: 40,
+            spread: 0,
             color: egui::Color32::from_black_alpha(150),
         };
         visuals.popup_shadow = egui::Shadow {
-            offset: egui::vec2(0.0, 8.0),
-            blur: 24.0,
-            spread: 0.0,
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
             color: egui::Color32::from_black_alpha(112),
         };
         visuals.window_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(44, 44, 50));
 
-        visuals.widgets.noninteractive.rounding = egui::Rounding::same(4.0);
+        visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(4);
         visuals.widgets.noninteractive.bg_fill = bg_secondary;
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text_muted);
 
-        visuals.widgets.inactive.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(5);
         visuals.widgets.inactive.weak_bg_fill = Color::from_rgb(26, 26, 30);
         visuals.widgets.inactive.bg_fill = bg_secondary;
         visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(44, 44, 50));
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
 
-        visuals.widgets.hovered.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(5);
         visuals.widgets.hovered.weak_bg_fill = Color::from_rgb(36, 36, 41);
         visuals.widgets.hovered.bg_fill = bg_hover;
         visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(68, 68, 76));
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
 
-        visuals.widgets.active.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(5);
         visuals.widgets.active.weak_bg_fill = Color::from_rgb(46, 46, 52);
         visuals.widgets.active.bg_fill = selection;
         visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(68, 68, 76));
         visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
 
-        visuals.widgets.open.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.open.corner_radius = egui::CornerRadius::same(5);
         visuals.widgets.open.weak_bg_fill = Color::from_rgb(36, 36, 41);
         visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(68, 68, 76));
 
@@ -101,7 +101,7 @@ impl PremiumDarkTheme {
         let mut spacing = egui::style::Spacing::default();
 
         spacing.item_spacing = egui::vec2(6.0, 6.0);
-        spacing.window_margin = egui::Margin::same(12.0);
+        spacing.window_margin = egui::Margin::same(12);
         spacing.button_padding = egui::vec2(8.0, 4.0);
         spacing.indent = 14.0;
         spacing.interact_size = egui::vec2(30.0, 22.0);
@@ -141,46 +141,46 @@ impl PremiumLightTheme {
         visuals.extreme_bg_color = bg_tertiary;
         visuals.faint_bg_color = bg_secondary;
         visuals.override_text_color = Some(text_primary);
-        visuals.window_rounding = egui::Rounding::same(10.0);
-        visuals.menu_rounding = egui::Rounding::same(8.0);
+        visuals.window_corner_radius = egui::CornerRadius::same(10);
+        visuals.menu_corner_radius = egui::CornerRadius::same(8);
         visuals.window_shadow = egui::Shadow {
-            offset: egui::vec2(0.0, 14.0),
-            blur: 40.0,
-            spread: 0.0,
+            offset: [0, 14],
+            blur: 40,
+            spread: 0,
             color: egui::Color32::from_black_alpha(44),
         };
         visuals.popup_shadow = egui::Shadow {
-            offset: egui::vec2(0.0, 8.0),
-            blur: 24.0,
-            spread: 0.0,
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
             color: egui::Color32::from_black_alpha(33),
         };
         visuals.window_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(206, 206, 214));
 
-        visuals.widgets.noninteractive.rounding = egui::Rounding::same(4.0);
+        visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(4);
         visuals.widgets.noninteractive.bg_fill = bg_secondary;
         visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, border);
         visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, text_muted);
 
-        visuals.widgets.inactive.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(5);
         visuals.widgets.inactive.weak_bg_fill = Color::from_rgb(255, 255, 255);
         visuals.widgets.inactive.bg_fill = bg_secondary;
         visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(206, 206, 214));
         visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
 
-        visuals.widgets.hovered.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(5);
         visuals.widgets.hovered.weak_bg_fill = Color::from_rgb(240, 240, 245);
         visuals.widgets.hovered.bg_fill = bg_hover;
         visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(176, 176, 186));
         visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
 
-        visuals.widgets.active.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(5);
         visuals.widgets.active.weak_bg_fill = Color::from_rgb(228, 228, 236);
         visuals.widgets.active.bg_fill = selection;
         visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(176, 176, 186));
         visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, text_primary);
 
-        visuals.widgets.open.rounding = egui::Rounding::same(5.0);
+        visuals.widgets.open.corner_radius = egui::CornerRadius::same(5);
         visuals.widgets.open.weak_bg_fill = Color::from_rgb(240, 240, 245);
         visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, Color::from_rgb(176, 176, 186));
 
