@@ -93,8 +93,10 @@ impl Recipe {
             let value = prop.value.trim().trim_matches('"');
             match prop.key.as_str() {
                 "attached_object" => {
-                    if let Some((at, path)) = value.split_once(char::is_whitespace) {
-                        self.attached.push((at.to_string(), path.trim().to_string()));
+                    // `<root> Metadata/…/Body.ao alias Body_Attach`: the words after the file name it.
+                    let mut words = value.split_whitespace();
+                    if let (Some(at), Some(path)) = (words.next(), words.next()) {
+                        self.attached.push((at.to_string(), path.to_string()));
                     }
                 }
                 "clear_inherited_attached_objects" => clear = value == "true" || value == "1",

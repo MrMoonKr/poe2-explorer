@@ -13,6 +13,14 @@ assets = [
     ["assets/icon-256x256.png", "usr/share/icons/hicolor/256x256/apps/ggpk-explorer.png", "644"],
 ]
 
+[[bin]]
+name = "ggpk-explorer"
+path = "src/main.rs"
+
+[[bin]]
+name = "player-effects"
+path = "src/player_effects/main.rs"
+
 [dependencies]
 eframe = "0.38"
 egui = "0.38"

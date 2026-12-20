@@ -4,7 +4,8 @@
 //! with the events of the timeline's animation of the same name. A timeline may extend another: its
 //! animations then add events to the parent's of the same name, replace those with the same id, and
 //! take away those marked `delete`. An animation that is a `view` of another and has no client events
-//! of its own plays that one's.
+//! of its own plays that one's, and a view may also take on the events of the animations it names in
+//! `inherit_animation_events`, its own coming first and putting by those of the same id.
 
 use crate::parsers::object_dsl::Component;
 use crate::ui::animated_object_viewer::chain;
@@ -22,6 +23,8 @@ const MAX_VIEWS: usize = 8;
 pub struct Animation {
     pub name: String,
     pub view_of: Option<String>,
+    /// The animations whose events this one takes on as well.
+    pub inherits: Vec<String>,
     /// `None` when the animation gives no client events of its own.
     pub client_events: Option<Vec<Value>>,
 }
@@ -53,6 +56,7 @@ impl Timeline {
         for anim in doc.get("animations").and_then(Value::as_array).into_iter().flatten() {
             let Some(name) = anim.get("name").and_then(Value::as_str) else { continue };
             let view_of = anim.pointer("/view/of").and_then(Value::as_str).map(str::to_string);
+            let inherits: Option<Vec<String>> = anim.pointer("/view/inherit_animation_events").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
             let own = anim.get("client_events").and_then(Value::as_array);
             let at = match self.animations.iter().position(|a| a.name.eq_ignore_ascii_case(name)) {
                 Some(at) => at,
@@ -64,6 +68,9 @@ impl Timeline {
             let animation = &mut self.animations[at];
             if view_of.is_some() {
                 animation.view_of = view_of;
+            }
+            if let Some(inherits) = inherits {
+                animation.inherits = inherits;
             }
             let Some(own) = own else { continue };
             let events = animation.client_events.get_or_insert_with(Vec::new);
@@ -116,20 +123,33 @@ impl Timeline {
         found
     }
 
-    /// The client events clip `name` plays: its animation's own, else those of the animation it views.
-    pub fn events(&self, name: &str) -> &[Value] {
-        let mut name = name;
-        for _ in 0..=MAX_VIEWS {
-            let Some(animation) = self.animations.iter().find(|a| a.name.eq_ignore_ascii_case(name)) else { return &[] };
-            if let Some(events) = &animation.client_events {
-                return events;
-            }
-            match &animation.view_of {
-                Some(of) => name = of,
-                None => return &[],
-            }
+    /// The client events clip `name` plays: its animation's own, else those of the animation it views, then those of the animations it inherits from that it does not put by.
+    pub fn events(&self, name: &str) -> Vec<&Value> {
+        let mut out = Vec::new();
+        self.gather(name, 0, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn gather<'t>(&'t self, name: &str, depth: usize, seen: &mut Vec<String>, out: &mut Vec<&'t Value>) {
+        if depth > MAX_VIEWS || seen.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            return;
         }
-        &[]
+        seen.push(name.to_string());
+        let Some(animation) = self.animations.iter().find(|a| a.name.eq_ignore_ascii_case(name)) else { return };
+        match (&animation.client_events, &animation.view_of) {
+            (Some(events), _) => {
+                for event in events {
+                    if id_of(event).is_none() || !out.iter().any(|e| id_of(e) == id_of(event)) {
+                        out.push(event);
+                    }
+                }
+            }
+            (None, Some(of)) => self.gather(of, depth + 1, seen, out),
+            (None, None) => {}
+        }
+        for other in &animation.inherits {
+            self.gather(other, depth + 1, seen, out);
+        }
     }
 }
 
@@ -245,5 +265,24 @@ mod tests {
         assert!(files("walk").is_empty());
         assert_eq!(timeline.viewed("cast_fast"), Some("cast"));
         assert_eq!(timeline.viewed("cast"), None);
+    }
+
+    #[test]
+    fn a_view_takes_on_the_events_of_the_animations_it_inherits_from() {
+        let doc = Timeline::document(r#"version 2
+{ "animations": [
+    { "name": "FX_base_R", "view": { "of": "cast_2h_01" }, "client_events": [ { "id": 1, "type": "EffectPackEventType", "filename": "hand.epk" }, { "id": 2, "type": "EffectPackEventType", "filename": "flash.epk" } ] },
+    { "name": "GP_base", "view": { "of": "cast_2h_01" }, "events": [ { "id": 9, "type": "StandardEventType" } ] },
+    { "name": "AU_base_R", "view": { "of": "cast_bow_01", "inherit_animation_events": [ "GP_base", "FX_base_R" ] } },
+    { "name": "arc_unarmed_01", "view": { "of": "cast_unarmed_01", "inherit_animation_events": [ "AU_base_R" ] }, "client_events": [ { "id": 2, "type": "EffectPackEventType", "filename": "own.epk" } ] },
+    { "name": "loop_a", "view": { "of": "x", "inherit_animation_events": [ "loop_b" ] } },
+    { "name": "loop_b", "view": { "of": "x", "inherit_animation_events": [ "loop_a" ] } }
+] }"#).unwrap();
+        let mut loader = |_: &str| Some(format!("version 2\n{}", doc).into_bytes());
+        let timeline = Timeline::read("t.atl", &mut loader).unwrap();
+        let files = |clip: &str| timeline.events(clip).iter().filter_map(|e| e.get("filename").and_then(Value::as_str)).collect::<Vec<_>>();
+        assert_eq!(files("arc_unarmed_01"), vec!["own.epk", "hand.epk"], "its own event puts by the inherited one of the same id");
+        assert_eq!(files("AU_base_R"), vec!["hand.epk", "flash.epk"]);
+        assert!(files("loop_a").is_empty());
     }
 }
