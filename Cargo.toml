@@ -55,12 +55,15 @@ zstd = "0.14"
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "0.4"
+# Read SPIR-V and write WGSL: the game's material shaders made ready for wgpu.
+naga = { version = "30", features = ["wgsl-in", "spv-in", "wgsl-out"] }
+# Compiles the game's HLSL material shaders, read from the installed game, to SPIR-V for naga.
+glslang = "0.9.1"
 
 [target.'cfg(windows)'.dependencies]
 velopack = "=1.2.161"
 
 [dev-dependencies]
-naga = { version = "30", features = ["wgsl-in"] }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info", "code_asm"] }
 
 [build-dependencies]

@@ -1,0 +1,241 @@
+//! The shader around a material's graphs when it draws particles: this program's own code, standing in for the
+//! engine's particle draw. It reads each particle as the pool lays it out, fills the extension points the engine fills
+//! (`ParticlesRender::VertexParticlePhase` and the rest), runs the graphs' stages in order with the card built between
+//! them, and writes the pixel's colour from the surface the graphs leave.
+//!
+//! Spaces, as the graphs use them: `VertexPosition` starts as the card's corner in the particle's own space, in
+//! centimetres (the corner times the particle's scale), so `LocalTransform` offsets are in centimetres too. After
+//! `LocalTransform` the template turns it to face the camera and moves it to the particle, and from `WorldTransform` on
+//! it is in the world. `VertexProjectedPosition` is in clip space from `ProjectionTransform` on.
+//!
+//! Groups: 0 the picture's frame (as `frame.wgsl`), 1 the particles, 2 the material (bound by name, as compiled), 3 what
+//! is behind and its depth.
+
+/// Floats one particle takes in `pe_render`, as `RenderParticle` reads them.
+pub const RENDER_PARTICLE: usize = 28;
+
+pub const RENDER: &str = r#"
+struct PeFrame
+{
+	float4 clip[4];
+	float4 light_clip[4];
+	float4 eye;
+	float4 key;
+	float4 fill;
+	float4 up;
+	float4 flat_light;
+	float4 ray;
+	float4 across;
+	float4 rise;
+	float4 grid_line;
+	float4 backdrop_top;
+	float4 backdrop_bottom;
+	float4 wire;
+	float4 unclip[4];
+	float4 key_light;
+	float4 fill_light;
+	float4 environment;
+	float4 cube_turn;
+	float4 occlusion;
+};
+[[vk::binding(0, 0)]] cbuffer PeFrameBlock { PeFrame pe_frame; };
+
+// One particle as the pool leaves it for drawing.
+struct RenderParticle
+{
+	// xyz where it is, w its share of its life gone.
+	float4 position_phase;
+	// xyz its scale (the card's half width, half height and depth), w its life in seconds.
+	float4 scale_duration;
+	// Its turn as a quaternion.
+	float4 rotation;
+	// xyz how fast it goes, w its seed.
+	float4 velocity_seed;
+	float4 colour;
+	// x its roll, y how it faces (0 the camera, 1 along its motion, 2 the ground), z its emitter's share of its life,
+	// w its run.
+	float4 card;
+	// x its atlas cell, y its custom data, z its inverse mass, w its size.
+	float4 extra;
+};
+[[vk::binding(0, 1)]] StructuredBuffer<RenderParticle> pe_render;
+[[vk::binding(1, 1)]] StructuredBuffer<uint> pe_order;
+
+// Settings of the draw: x the time now.
+struct PeDraw { float4 now; };
+[[vk::binding(2, 1)]] cbuffer PeDrawBlock { PeDraw pe_draw; };
+
+static const float2 PE_CORNERS[6] = { float2(-1, -1), float2(1, -1), float2(1, 1), float2(-1, -1), float2(1, 1), float2(-1, 1) };
+
+float4x4 PeRows(float4 c0, float4 c1, float4 c2, float4 c3)
+{
+	// A WGSL matrix's columns are the rows of the matrix HLSL multiplies a row vector by.
+	return float4x4(c0, c1, c2, c3);
+}
+
+float3 PeRotate(float4 q, float3 v)
+{
+	float3 t = 2.0f * cross(q.xyz, v);
+	return v + q.w * t + cross(q.xyz, t);
+}
+
+void PeEngineValues()
+{
+	time = pe_draw.now.x;
+	current_time = pe_draw.now.x;
+	scene_view_projection_transform = PeRows(pe_frame.clip[0], pe_frame.clip[1], pe_frame.clip[2], pe_frame.clip[3]);
+	scene_view_projection_transform_inv = PeRows(pe_frame.unclip[0], pe_frame.unclip[1], pe_frame.unclip[2], pe_frame.unclip[3]);
+	scene_view_projection_transform_nopost = scene_view_projection_transform;
+	last_view_projection_transform = scene_view_projection_transform;
+	scene_camera_position = pe_frame.eye.xyz;
+	scene_camera_right_vector = normalize(pe_frame.across.xyz);
+	scene_camera_up_vector = normalize(pe_frame.rise.xyz);
+	scene_camera_forward_vector = normalize(cross(scene_camera_up_vector, scene_camera_right_vector));
+	world_transform = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+	prev_world_transform = world_transform;
+	frame_delta_time = float4(1.0f / 60.0f, 0, 1, 0);
+	exposure = 1.0f;
+}
+
+struct PeVaryings
+{
+	float4 position : SV_Position;
+	[[vk::location(0)]] float4 world_pos : TEXCOORD0;
+	[[vk::location(1)]] float4 uv : TEXCOORD1;
+	[[vk::location(2)]] float4 color0 : COLOR0;
+	[[vk::location(3)]] float4 normal : TEXCOORD5;
+	[[vk::location(4)]] float4 tangent : TEXCOORD6;
+	[[vk::location(5)]] float4 binormal : TEXCOORD7;
+	// x its share of its life gone, y its life, z its emitter's share, w its custom data.
+	[[vk::location(6)]] nointerpolation float4 particle : TEXCOORD2;
+	// x its seed, y its id.
+	[[vk::location(7)]] nointerpolation float4 identity : TEXCOORD3;
+	VARYINGS
+};
+
+#ifdef STAGE_VERTEX
+PeVaryings vs_main(uint vertex_id : SV_VertexID)
+{
+	PeEngineValues();
+	uint index = pe_order[vertex_id / 6u];
+	RenderParticle p = pe_render[index];
+	float2 corner = PE_CORNERS[vertex_id % 6u];
+	InitSemanticsData(g_semantics_data);
+	g_random_seed = p.velocity_seed.w;
+	g_particle_id = index;
+	g_particle_local_id = index;
+	g_sv_vertexid = vertex_id;
+	graph_start_vertex();
+	ep_ParticlesRender__VertexParticlePosition = p.position_phase.xyz;
+	ep_ParticlesRender__VertexParticlePhase = p.position_phase.w;
+	ep_ParticlesRender__VertexParticleScale = p.scale_duration.xyz;
+	ep_ParticlesRender__VertexParticleDuration = p.scale_duration.w;
+	ep_ParticlesRender__VertexParticleRotation = p.rotation;
+	ep_ParticlesRender__VertexParticleVelocity = p.velocity_seed.xyz;
+	ep_ParticlesRender__VertexParticleSize = p.extra.w;
+	ep_ParticlesRender__VertexEmitterPhase = p.card.z;
+	ep_ParticlesRender__VertexCustomData = p.extra.y;
+	ep_ParticlesRender__VertexParticleInverseMass = p.extra.z;
+	ep_VertexColor = p.colour;
+	ep_VertexUV = float2(0.5f + 0.5f * corner.x, 0.5f - 0.5f * corner.y);
+	ep_VertexUV2 = ep_VertexUV;
+	ep_VertexNormal = float3(0, 0, 1);
+	ep_VertexTangent = float4(1, 0, 0, 1);
+	ep_VertexBinormal = float3(0, 1, 0);
+	graph_vertex_init();
+	// The corner in the particle's own space, in centimetres.
+	ep_VertexPosition = float4(corner * ep_ParticlesRender__VertexParticleScale.xy, 0, 1);
+	graph_local();
+	// Turned to face the way the particle faces, and moved to it.
+	float roll = p.card.x;
+	float c = cos(roll);
+	float s = sin(roll);
+	float3 right = scene_camera_right_vector;
+	float3 up = scene_camera_up_vector;
+	float3 x = right * c + up * s;
+	float3 y = up * c - right * s;
+	int face = int(p.card.y + 0.5f);
+	float3 centre = ep_ParticlesRender__VertexParticlePosition;
+	if (face == 2)
+	{
+		x = float3(c, s, 0);
+		y = float3(-s, c, 0);
+	}
+	else if (face == 1)
+	{
+		float3 fwd = normalize(centre - scene_camera_position);
+		float3 v = ep_ParticlesRender__VertexParticleVelocity;
+		float3 flat_v = v - fwd * dot(v, fwd);
+		if (length(flat_v) > 1e-3f)
+		{
+			y = normalize(flat_v);
+			x = normalize(cross(fwd, y));
+		}
+	}
+	float3 z = cross(x, y);
+	float3 local = ep_VertexPosition.xyz;
+	ep_VertexPosition = float4(centre + x * local.x + y * local.y + z * local.z, 1);
+	ep_VertexNormal = normalize(x * ep_VertexNormal.x + y * ep_VertexNormal.y + z * ep_VertexNormal.z);
+	ep_VertexTangent = float4(normalize(x * ep_VertexTangent.x + y * ep_VertexTangent.y + z * ep_VertexTangent.z), ep_VertexTangent.w);
+	ep_VertexBinormal = normalize(x * ep_VertexBinormal.x + y * ep_VertexBinormal.y + z * ep_VertexBinormal.z);
+	graph_world();
+	ep_VertexProjectedPosition = mul(float4(ep_VertexPosition.xyz, 1), scene_view_projection_transform);
+	graph_projection();
+	graph_vertex_output();
+	PeVaryings o;
+	o.position = ep_VertexProjectedPosition;
+	o.world_pos = float4(ep_VertexPosition.xyz, 1);
+	o.uv = float4(ep_VertexUV, ep_VertexUV2);
+	o.color0 = ep_VertexColor;
+	o.normal = float4(ep_VertexNormal, 0);
+	o.tangent = ep_VertexTangent;
+	o.binormal = float4(ep_VertexBinormal, 0);
+	o.particle = float4(ep_ParticlesRender__VertexParticlePhase, ep_ParticlesRender__VertexParticleDuration, ep_ParticlesRender__VertexEmitterPhase, ep_ParticlesRender__VertexCustomData);
+	o.identity = float4(p.velocity_seed.w, asfloat(index), 0, 0);
+	WRITE_VARYINGS(o)
+	return o;
+}
+#endif
+
+#ifdef STAGE_PIXEL
+float4 ps_main(PeVaryings i) : SV_Target0
+{
+	PeEngineValues();
+	InitSemanticsData(g_semantics_data);
+	g_semantics_data.world_pos = i.world_pos;
+	g_semantics_data.uv1 = i.uv.xy;
+	g_semantics_data.uv_set_2 = i.uv.zw;
+	g_semantics_data.color0 = i.color0;
+	g_semantics_data.normal = i.normal.xyz;
+	g_semantics_data.tangent = i.tangent.xyz;
+	g_semantics_data.binormal = i.binormal.xyz;
+	g_semantics_data.seed = i.identity.x;
+	g_random_seed = i.identity.x;
+	g_particle_id = asuint(i.identity.y);
+	g_particle_local_id = g_particle_id;
+	g_sv_position = i.position;
+	InitSurface(g_surface_data);
+	InitEmission(g_emission_data);
+	g_surface_data.world_pos = i.world_pos.xyz;
+	g_surface_data.uv = i.uv.xy;
+	g_surface_data.world_normal = normalize(i.normal.xyz);
+	g_surface_data.view_dir = normalize(i.world_pos.xyz - scene_camera_position);
+	g_surface_data.material.albedo_color = i.color0;
+	READ_VARYINGS(i)
+	graph_start_pixel();
+	ep_ParticlesRender__ParticlePhase = i.particle.x;
+	ep_ParticlesRender__ParticleDuration = i.particle.y;
+	ep_ParticlesRender__EmitterPhase = i.particle.z;
+	ep_ParticlesRender__CustomData = i.particle.w;
+	ep_WorldPos = i.world_pos.xyz;
+	ep_UV = i.uv.xy;
+	graph_pixel();
+	graph_lighting();
+	float4 albedo = g_surface_data.material.albedo_color;
+	float3 colour = albedo.rgb + g_surface_data.material.emissive_color;
+	g_emission_data.pixel_color = float4(colour, albedo.a);
+	graph_fog();
+	return g_emission_data.pixel_color;
+}
+#endif
+"#;

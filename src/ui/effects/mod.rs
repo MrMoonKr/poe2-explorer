@@ -1,5 +1,6 @@
 //! The particles and trails an animated object carries, found through its client components and played on its bones.
 
+pub mod graph;
 pub mod look;
 pub mod pool;
 pub mod sim;
