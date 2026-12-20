@@ -149,6 +149,7 @@ mod tests {
         for defines in [&["MULTISAMPLED"][..], &["MULTIPLY"], &["MULTIPLY", "MULTISAMPLED"]] {
             check("decal", defines).unwrap_or_else(|e| panic!("decal {:?}:\n{}", defines, e));
         }
+        check("effect_composite", &["MULTISAMPLED"]).unwrap_or_else(|e| panic!("effect_composite (multisampled):\n{}", e));
         check("occlusion", &["MULTISAMPLED"]).unwrap_or_else(|e| panic!("occlusion (multisampled):\n{}", e));
     }
 

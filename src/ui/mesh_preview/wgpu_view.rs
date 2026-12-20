@@ -531,7 +531,6 @@ struct FlightPipelines {
     /// Lays the half-size effects over the picture.
     composite: wgpu::RenderPipeline,
     composite_layout: wgpu::BindGroupLayout,
-    composite_sampler: wgpu::Sampler,
 }
 
 impl FlightPipelines {
@@ -639,10 +638,11 @@ impl FlightPipelines {
             "preview effects composite",
             &[
                 wgpu::BindGroupLayoutEntry { binding: 0, visibility: fragment, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
-                wgpu::BindGroupLayoutEntry { binding: 1, visibility: fragment, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: fragment, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 }, count: None },
+                uniform_entry(2, fragment, false),
             ],
         );
-        let composite_module = render::module(device, "effect_composite", &[])?;
+        let composite_module = render::module(device, "effect_composite", if samples > 1 { &["MULTISAMPLED"] } else { &[] })?;
         let over = wgpu::BlendState {
             color: wgpu::BlendComponent { src_factor: One, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: Zero, dst_factor: One, operation: wgpu::BlendOperation::Add },
@@ -663,8 +663,7 @@ impl FlightPipelines {
                 samples,
             },
         )?;
-        let composite_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("preview effects composite"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
-        Ok(Self { simulate, advance, pool_layout, lay, lay_layout, begin, sort, flight_layout, order_layout, cards_layout, cards, low_cards, composite, composite_layout, composite_sampler })
+        Ok(Self { simulate, advance, pool_layout, lay, lay_layout, begin, sort, flight_layout, order_layout, cards_layout, cards, low_cards, composite, composite_layout })
     }
 }
 
@@ -724,6 +723,8 @@ struct Slot {
     pool_holds: Stream,
     pool_instances: Stream,
     pool_settings: wgpu::Buffer,
+    /// The full picture's size and the camera's near and far, for laying the half-size effects over it.
+    composite_settings: wgpu::Buffer,
     pool_known: Option<(u64, u64)>,
 }
 
@@ -1417,6 +1418,7 @@ impl Slot {
             pool_holds: Stream::new("preview kept bones", wgpu::BufferUsages::STORAGE),
             pool_instances: Stream::new("preview kept models", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX),
             pool_settings: uniform_buffer(device, "preview particle pool", std::mem::size_of::<PoolSettings>() as u64),
+            composite_settings: uniform_buffer(device, "preview effects composite", 16),
             pool_known: None,
         }
     }
@@ -2072,7 +2074,13 @@ impl Preview {
                         let (first, count) = (draw.first as u32 * 6, draw.count as u32 * 6);
                         pass.draw(first..first + count, 0..1);
                     }
-                    let entries = [wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets.low) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&flight.composite_sampler) }];
+                    let screen = [size[0] as f32, size[1] as f32, scene.depth_range[0], scene.depth_range[1]];
+                    queue.write_buffer(&picture.composite_settings, 0, bytemuck::cast_slice(&screen));
+                    let entries = [
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets.low) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&targets.depth) },
+                        wgpu::BindGroupEntry { binding: 2, resource: picture.composite_settings.as_entire_binding() },
+                    ];
                     Some((*flight, device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview effects composite"), layout: &flight.composite_layout, entries: &entries })))
                 }
                 _ => None,
@@ -3361,24 +3369,6 @@ mod tests {
         }
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
         let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
-        // Big soft puffs from a sphere about the middle, half in front of the square and half behind it.
-        let emitter = Emitter {
-            count: Count::Rate(Curve::constant(20.0)),
-            continuous: true,
-            cycle: 1.0,
-            life: [1.0, 2.0],
-            looks: vec![0],
-            card: 4.0,
-            size: Curve::constant(1.0),
-            shape: Shape::Sphere { radius: 1.5, filled: 1.0 },
-            along: Curve::constant(0.2),
-            when: crate::ui::effects::When::Always,
-            anchor: crate::ui::effects::Anchor { bones: vec![(0, [0.0; 3])] },
-            ..Emitter::default()
-        };
-        let mut look = Look { lit: false, blend: Blend::Alpha, soft_edge: true, ..Look::default() };
-        look.alpha_life = Some(Curve::constant(0.5));
-        let effects = crate::ui::effects::Effects { looks: vec![look], emitters: vec![emitter], ..crate::ui::effects::Effects::default() };
         let ast = crate::parsers::model::ast::AstFile {
             header: crate::parsers::model::ast::Header { version: 12, num_bones: 1, unk1: 0, num_animations: 0, unk3: 0, unk4: 0, num_lights: 0 },
             bones: vec![crate::parsers::model::ast::Bone { sibling: None, child: None, transform: crate::parsers::model::pose::IDENTITY, unk1: Some(0), name: "root".into() }],
@@ -3387,18 +3377,40 @@ mod tests {
             bundle: None,
         };
         let skeleton = crate::parsers::model::pose::Skeleton::from_ast(&ast);
-        let half = kept_effects(&effects, &skeleton, &cam, 4.0, Some(&mut Pool::new(&effects)));
-        assert!(half.draws.iter().all(|d| d.low), "cards this big are drawn at half size");
-        let mut full = kept_effects(&effects, &skeleton, &cam, 4.0, Some(&mut Pool::new(&effects)));
-        full.draws.iter_mut().for_each(|d| d.low = false);
-        let half = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, half, "low_half");
-        let full = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, full, "low_full");
         let plain = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, EffectScene { vertices: Vec::new(), instances: Vec::new(), particles: Vec::new(), physics: Vec::new(), models: Arc::from(Vec::new()), draws: Vec::new(), time: 0.0, pool: None }, "low_plain");
         let differ = |a: &Shot, b: &Shot, by: u8| a.0.chunks(4).zip(b.0.chunks(4)).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > by)).count();
-        let lit = differ(&full, &plain, 10);
-        let apart = differ(&half, &full, 24);
-        println!("lit {lit}, half size against full size {apart}, by more than 2: {}", differ(&half, &full, 2));
-        assert!(lit > 1000, "the puffs cover only {} pixels", lit);
-        assert!(apart * 20 < lit, "{} of {} pixels differ between half and full size", apart, lit);
+        // Soft puffs from a sphere about the middle, half in front of the square and half behind it; then bright
+        // solid cards just behind it, whose edge the square cuts.
+        for (name, behind, alpha, soft) in [("mixed", 0.0, 0.5, true), ("edge", 1.0, 1.0, false)] {
+            let emitter = Emitter {
+                count: Count::Rate(Curve::constant(20.0)),
+                continuous: true,
+                cycle: 1.0,
+                life: [1.0, 2.0],
+                looks: vec![0],
+                card: 4.0,
+                size: Curve::constant(1.0),
+                shape: Shape::Sphere { radius: 1.5, filled: 1.0 },
+                along: Curve::constant(0.2),
+                when: crate::ui::effects::When::Always,
+                anchor: crate::ui::effects::Anchor { bones: vec![(0, cam.fwd.map(|v| v * behind))] },
+                ..Emitter::default()
+            };
+            let mut look = Look { lit: false, blend: Blend::Alpha, soft_edge: soft, ..Look::default() };
+            look.alpha_life = Some(Curve::constant(alpha));
+            let effects = crate::ui::effects::Effects { looks: vec![look], emitters: vec![emitter], ..crate::ui::effects::Effects::default() };
+            let half = kept_effects(&effects, &skeleton, &cam, 4.0, Some(&mut Pool::new(&effects)));
+            assert!(half.draws.iter().all(|d| d.low), "cards this big are drawn at half size");
+            let mut full = kept_effects(&effects, &skeleton, &cam, 4.0, Some(&mut Pool::new(&effects)));
+            full.draws.iter_mut().for_each(|d| d.low = false);
+            let half = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, half, &format!("low_{name}_half"));
+            let full = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, full, &format!("low_{name}_full"));
+            let lit = differ(&full, &plain, 10);
+            let apart = differ(&half, &full, 24);
+            println!("{name}: lit {lit}, half size against full size {apart}, by more than 2: {}", differ(&half, &full, 2));
+            assert!(lit > 1000, "the cards cover only {} pixels", lit);
+            assert!(apart * 20 < lit, "{} of {} pixels differ between half and full size", apart, lit);
+        }
     }
+
 }
