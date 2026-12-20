@@ -1,14 +1,15 @@
 # PoE2 Explorer의 egui · eframe · wgpu 실습
 
-각 주차의 진입점이 `01_app.rs`부터 `32_mini_editor.rs`까지 순서대로 놓여 있습니다. 교육용 패키지가 창과 GPU 장치를 초기화하므로 PoE2 설치와 게임 에셋 없이 실습할 수 있습니다. UI는 egui 기본 스타일과 기본 도킹 위젯으로 구성합니다.
+각 주차의 진입점이 `01_app.rs`부터 `35_gi_cascades.rs`까지 순서대로 놓여 있습니다. 01~32주는 에디터 제작, 33~35주는 [GI 심화 실습](33-35_gi.md)입니다. 교육용 패키지가 창과 GPU 장치를 초기화하므로 PoE2 설치와 게임 에셋 없이 실습할 수 있습니다. UI는 egui 기본 스타일과 기본 도킹 위젯으로 구성합니다.
 
 ```powershell
 cargo run --locked --manifest-path tutorials/Cargo.toml --target-dir target -- --list
 cargo run --locked --manifest-path tutorials/Cargo.toml --target-dir target -- 04
 cargo run --locked --manifest-path tutorials/Cargo.toml --target-dir target -- 32
+cargo run --locked --manifest-path tutorials/Cargo.toml --target-dir target -- 33
 ```
 
-VS Code에서는 Microsoft C/C++ 확장의 **Rust: Tutorial 01–32 (debug)** 구성을 선택한 뒤, F5로 시작하고 주차를 고릅니다. GPU가 필요한 예제는 wgpu를 지원하는 데스크톱 세션에서 실행합니다.
+VS Code에서는 Microsoft C/C++ 확장의 **Rust: Tutorial 01–35 (debug)** 구성을 선택한 뒤, F5로 시작하고 주차를 고릅니다. GPU가 필요한 예제는 wgpu를 지원하는 데스크톱 세션에서 실행합니다.
 
 ## 순서대로 따라가기
 
@@ -46,6 +47,9 @@ VS Code에서는 Microsoft C/C++ 확장의 **Rust: Tutorial 01–32 (debug)** �
 | 30 | 콘솔과 비동기 로딩 | glTF를 열고 컨트롤을 조작하며 결과 메시지 확인 |
 | 31 | Play/Stop 스냅샷 | Play에서 회전한 큐브가 Stop에서 복원되는지 확인 |
 | 32 | 컴퓨트 셰이더와 인스턴싱 | Compute instances를 켜고 두 뷰가 공유하는 100개 인스턴스 관찰 |
+| 33 | GI 1회 · 1바운스 확산 반사 | Direct와 Indirect를 전환해 흰 바닥에 번지는 벽 색 비교 |
+| 34 | GI 2회 · 방향성 프로브 격자 | Coarse grid와 Ray reference를 비교하고 가시성 필터로 빛샘 관찰 |
+| 35 | GI 3회 · 두 단계 캐스케이드 | Coverage로 전환 경계를 확인하고 근거리 격자만 다시 계산 |
 
 ## 셰이더 학습 순서
 

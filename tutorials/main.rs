@@ -4,6 +4,8 @@ use eframe::egui;
 mod basics;
 #[path = "17_editor.rs"]
 mod editor;
+#[path = "33_gi_lab.rs"]
+mod gi;
 #[path = "04_gpu.rs"]
 mod gpu;
 #[path = "10_model.rs"]
@@ -65,6 +67,12 @@ mod week30;
 mod week31;
 #[path = "32_mini_editor.rs"]
 mod week32;
+#[path = "33_one_bounce.rs"]
+mod week33;
+#[path = "34_probe_volume.rs"]
+mod week34;
+#[path = "35_gi_cascades.rs"]
+mod week35;
 #[path = "04_triangle.rs"]
 mod week4;
 #[path = "05_uniform.rs"]
@@ -81,7 +89,7 @@ mod week9;
 type Creator = fn(&eframe::CreationContext<'_>) -> Box<dyn eframe::App>;
 
 fn main() -> eframe::Result<()> {
-    let lessons: [(&str, Creator); 32] = [
+    let lessons: [(&str, Creator); 35] = [
         ("01 app", week1::create),
         ("02 widgets", week2::create),
         ("03 render_state", week3::create),
@@ -114,6 +122,9 @@ fn main() -> eframe::Result<()> {
         ("30 async_console", week30::create),
         ("31 play_stop", week31::create),
         ("32 mini_editor", week32::create),
+        ("33 one_bounce", week33::create),
+        ("34 probe_volume", week34::create),
+        ("35 gi_cascades", week35::create),
     ];
     let argument = std::env::args().nth(1).unwrap_or_else(|| "01".into());
     if argument == "--list" {
@@ -128,7 +139,7 @@ fn main() -> eframe::Result<()> {
         .and_then(|week| week.checked_sub(1))
         .and_then(|index| lessons.get(index))
     else {
-        eprintln!("Select a week from 01 to 32, or use --list.");
+        eprintln!("Select a week from 01 to 35, or use --list.");
         std::process::exit(2);
     };
     let options = eframe::NativeOptions {
