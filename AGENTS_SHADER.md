@@ -193,6 +193,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
     - 확인: `big_kept_cards_at_half_size_look_as_they_do_at_full_size_and_hide_behind_the_scene`: 사각형 앞뒤의 부드러운 반투명 카드(24단계 넘게 다른 픽셀 10,087개 중 0개)와 사각형 바로 뒤의 밝고 불투명한 카드(9,037개 중 46개).
     - 벤치(`kept`/`full`, 1280x720, 텍스처 포함): Owl 4.25 → 1.58 ms(절반 크기 0.97 + 나머지 0.60), CrazedCannibalPicts 2.02 → 0.66 ms, Dredgefiend 1.36 → 1.20 ms.
   - 아직 없는 것: 트레일의 GPU 경로, 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
+  - 화면 타이밍(2026-12-20): 미리보기 도구 줄의 `Timings`를 켜면 그림 왼쪽 위에 프레임 시간, 카드의 단계별 시간(`mark!`과 같은 이름), 프로세서의 단계별 시간(`effects simulate`, `effect cards`, `scene`, `encode and upload`)을 최근 프레임 평균(한 프레임 가중 0.1)으로 보입니다. 창의 장치는 어댑터에 있으면 `TIMESTAMP_QUERY`와 `TIMESTAMP_QUERY_INSIDE_ENCODERS`를 요청합니다(`render::device_features`). `Profiler`는 읽기 버퍼 넷을 돌려 씁니다: 그림 끝에 타임스탬프를 복사하고, 그 패스가 카드로 간 다음 그림에서 `map_async`를 걸고 `PollType::Poll`로 기다리지 않고 받습니다. 켜져 있을 때만 타임스탬프를 씁니다. 확인: `the_window_reads_timings_a_few_pictures_late_without_waiting`(세 번째 그림에서 첫 값).
   - 측정(2026-12-20): `cargo test --release effects_gpu_bench -- --ignored --nocapture`가 실제 몬스터 이펙트를 헤드리스로 1280x720에 120프레임 그리고, 단계마다 CPU 시간과 GPU 타임스탬프(`Profiler`, `TIMESTAMP_QUERY_INSIDE_ENCODERS`)를 냅니다. `BENCH_OBJECTS="경로@클립;…"`로 대상을, `BENCH_SCAN=n`으로 n번째 몬스터마다 입자가 가장 많은 클립을 찾습니다. 텍스처는 읽지 않습니다(흰색), 그래서 채우기 비용은 실제보다 낮게 나옵니다.
     - RTX 3060(Vulkan) 결과:
 

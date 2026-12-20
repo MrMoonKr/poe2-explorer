@@ -1131,6 +1131,8 @@ pub struct MeshPreviewState {
     pub bones: bool,
     /// Draw with the graphics card when it can, rather than in software.
     pub gpu: bool,
+    /// Show how long each stretch of the picture's work takes, over the picture.
+    pub timings: bool,
     /// The last picture drawn and the hash of everything it was drawn from.
     picture: Option<(u64, egui::TextureHandle)>,
     shadow: Option<(u64, Arc<ShadowMap>)>,
@@ -1138,7 +1140,7 @@ pub struct MeshPreviewState {
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, picture: None, shadow: None }
+        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, timings: false, picture: None, shadow: None }
     }
 }
 
@@ -1148,6 +1150,22 @@ impl MeshPreviewState {
         let home = navigate::Pose { pitch: 0.95, ..navigate::Pose::default() };
         Self { pose: home, home, ..Self::default() }
     }
+}
+
+/// The timings in a box at the picture's top left: the card's stretches, then the processor's, in milliseconds.
+fn show_timings(painter: &egui::Painter, rect: Rect, timings: &wgpu_view::Timings, frame: f32) {
+    let font = egui::FontId::monospace(11.0);
+    let mut lines = vec![format!("frame {:>7.2} ms  {:>5.0} fps", frame * 1000.0, 1.0 / frame.max(1e-4))];
+    let total = |list: &[(&str, f64)]| list.iter().map(|(_, ms)| ms).sum::<f64>();
+    lines.push(format!("card {:>8.3} ms", total(&timings.card)));
+    lines.extend(timings.card.iter().filter(|(_, ms)| *ms >= 0.0005).map(|(name, ms)| format!("  {name:<24} {ms:>7.3}")));
+    lines.push(format!("processor {:>3.3} ms", total(&timings.processor)));
+    lines.extend(timings.processor.iter().map(|(name, ms)| format!("  {name:<24} {ms:>7.3}")));
+    let text = lines.join("\n");
+    let galley = painter.layout_no_wrap(text, font, Color32::from_rgb(230, 230, 235));
+    let at = rect.left_top() + Vec2::new(8.0, 30.0);
+    painter.rect_filled(Rect::from_min_size(at - Vec2::splat(4.0), galley.size() + Vec2::splat(8.0)), 4.0, Color32::from_black_alpha(170));
+    painter.galley(at, galley, Color32::WHITE);
 }
 
 fn shape_color(i: usize, dark: bool) -> Color32 {
@@ -1240,6 +1258,11 @@ impl MeshPreview {
     /// Whether the graphics card flies particles itself, and so can keep them from frame to frame.
     pub fn flies(ctx: &egui::Context) -> bool {
         gpu::flies(ctx)
+    }
+
+    /// Adds `ms` of the processor's work, named `name`, to the timings a preview shows.
+    pub fn note(ctx: &egui::Context, name: &'static str, ms: f64) {
+        gpu::note(ctx, name, ms);
     }
 
     /// The effects as triangles facing the camera, each run with its look and the textures its layers sample.
@@ -1346,6 +1369,9 @@ impl MeshPreview {
                 match gpu::problem(ui.ctx()) {
                     None => {
                         ui.toggle_value(&mut state.gpu, "GPU").on_hover_text("Draw with the graphics card: smooth edges, a finer shadow and effects. Turn off to draw in software");
+                        if state.gpu && gpu::can_measure(ui.ctx()) {
+                            ui.toggle_value(&mut state.timings, "Timings").on_hover_text("Show how long each stretch of the picture takes on the graphics card and the processor, averaged over the last frames");
+                        }
                     }
                     Some(problem) => {
                         ui.label(egui::RichText::new("Software").weak()).on_hover_text(format!("The graphics card cannot draw this view: {}.", problem));
@@ -1510,7 +1536,12 @@ impl MeshPreview {
                 floor,
                 step,
                 line: grid_c,
-                effects: motion.and_then(|m| m.effects.as_ref()).map(|shown| Self::effect_scene(shown, &cam, gpu::flies(ui.ctx()), materials, wanted)),
+                effects: motion.and_then(|m| m.effects.as_ref()).map(|shown| {
+                    let started = std::time::Instant::now();
+                    let scene = Self::effect_scene(shown, &cam, gpu::flies(ui.ctx()), materials, wanted);
+                    gpu::note(ui.ctx(), "effect cards", started.elapsed().as_secs_f64() * 1000.0);
+                    scene
+                }),
                 extras: placed
                     .iter()
                     .filter(|p| !p.at.is_empty() && !p.mesh.indices.is_empty())
@@ -1519,11 +1550,16 @@ impl MeshPreview {
                 decals: decal_draws(room.decals, state.textured, materials, wanted),
                 lighting: lighting.cloned(),
             };
+            let timings = gpu::timings(ui.ctx(), state.timings);
             if gpu::draw(&painter, view) {
                 if state.bones {
                     draw_bones(&painter, 1.5);
                 }
                 gizmo.draw(&painter, dark);
+                if let Some(timings) = timings.filter(|_| state.timings) {
+                    show_timings(&painter, rect, &timings, ui.input(|i| i.stable_dt));
+                    ui.ctx().request_repaint();
+                }
                 return;
             }
         }

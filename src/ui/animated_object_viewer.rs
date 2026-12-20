@@ -645,9 +645,11 @@ impl AnimatedObjectViewer {
             } else if anim.pool.as_ref().is_none_or(|p| !p.is_for(effects)) {
                 anim.pool = Some(crate::ui::effects::pool::Pool::new(effects)).filter(|p| !p.is_empty());
             }
+            let started = std::time::Instant::now();
             let kept = anim.pool.as_ref().map_or(&[][..], |p| &p.kept[..]);
             let frame = sim::frame_without(effects, skeleton, &clock, &mut anim.poses, kept);
             let pooled = anim.pool.as_mut().map(|p| p.update(effects, skeleton, &clock, &mut anim.poses));
+            MeshPreview::note(ui.ctx(), "effects simulate", started.elapsed().as_secs_f64() * 1000.0);
             anim.effect_frame = Some((clock, frame, pooled));
         }
     }

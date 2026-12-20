@@ -44,6 +44,11 @@ pub fn samples(adapter: &wgpu::Adapter, formats: &[wgpu::TextureFormat], wanted:
 /// Column-major matrix from OpenGL's clip space (depth -1 to 1) to wgpu's (depth 0 to 1).
 /// What the device is asked for: egui's own limits, with buffers as large as the adapter allows. A hideout's ground runs
 /// to millions of vertices, past the 256 MiB a buffer may otherwise hold.
+/// The features the device is asked for when the adapter has them: timestamps between passes, for the preview's timings.
+pub fn device_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+}
+
 pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let base = if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::default() };
     let offered = adapter.limits();

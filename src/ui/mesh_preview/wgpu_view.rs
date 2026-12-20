@@ -52,6 +52,57 @@ struct Shared {
     /// The device flies, sorts and makes particle cards itself, so each particle is sent as its birth.
     flies: bool,
     meshes: HashMap<u64, Option<u64>>,
+    /// The device can time its passes.
+    can_measure: bool,
+    /// Something on screen shows the timings, so the passes are timed.
+    measure: bool,
+    timings: Timings,
+}
+
+/// How long each stretch of a picture's work takes, in milliseconds, averaged over the last frames.
+#[derive(Default, Clone)]
+pub struct Timings {
+    pub card: Vec<(&'static str, f64)>,
+    pub processor: Vec<(&'static str, f64)>,
+}
+
+/// Each frame weighs this much in the averages.
+const LATEST: f64 = 0.1;
+
+fn average(list: &mut Vec<(&'static str, f64)>, name: &'static str, ms: f64) {
+    match list.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, mean)) => *mean += (ms - *mean) * LATEST,
+        None => list.push((name, ms)),
+    }
+}
+
+/// Adds a stretch of the processor's work to the timings, when they are shown.
+pub(super) fn note(ctx: &egui::Context, name: &'static str, ms: f64) {
+    if let Some(status) = status(ctx) {
+        let mut shared = lock(&status);
+        if shared.measure {
+            average(&mut shared.timings.processor, name, ms);
+        }
+    }
+}
+
+/// Turns the timings on or off, and what they are so far; `None` when the device cannot time its passes.
+pub(super) fn timings(ctx: &egui::Context, on: bool) -> Option<Timings> {
+    let status = status(ctx)?;
+    let mut shared = lock(&status);
+    if !shared.can_measure {
+        return None;
+    }
+    if shared.measure != on {
+        shared.measure = on;
+        shared.timings = Timings::default();
+    }
+    Some(shared.timings.clone())
+}
+
+/// Whether the device can time its passes.
+pub(super) fn can_measure(ctx: &egui::Context) -> bool {
+    status(ctx).is_some_and(|s| lock(&s).can_measure)
 }
 
 type Status = Arc<Mutex<Shared>>;
@@ -119,7 +170,10 @@ pub(super) fn draw(painter: &egui::Painter, view: gpu::View) -> bool {
         shared.meshes.clone()
     };
     let rect = view.rect;
-    let picture = Picture { scene: gpu::scene(view, |serial| known.get(&serial).copied()), rect, pass: painter.ctx().cumulative_pass_nr(), slot: AtomicUsize::new(usize::MAX) };
+    let started = std::time::Instant::now();
+    let scene = gpu::scene(view, |serial| known.get(&serial).copied());
+    note(painter.ctx(), "scene", started.elapsed().as_secs_f64() * 1000.0);
+    let picture = Picture { scene, rect, pass: painter.ctx().cumulative_pass_nr(), slot: AtomicUsize::new(usize::MAX) };
     painter.add(egui_wgpu::Callback::new_paint_callback(rect, picture));
     true
 }
@@ -150,8 +204,19 @@ impl egui_wgpu::CallbackTrait for Picture {
         let size = [pixels(self.rect.width()), pixels(self.rect.height())];
         let slot = preview.slot_for(self.pass);
         self.slot.store(slot, Ordering::Relaxed);
+        let started = std::time::Instant::now();
         if let Err(problem) = preview.render(device, queue, encoder, slot, size, &self.scene) {
             lock(&preview.status).failed.get_or_insert(problem);
+        }
+        let mut shared = lock(&preview.status);
+        if shared.measure {
+            average(&mut shared.timings.processor, "encode and upload", started.elapsed().as_secs_f64() * 1000.0);
+            if let Some(profiler) = &preview.profiler {
+                let latest = profiler.latest.clone();
+                for (name, ms) in latest {
+                    average(&mut shared.timings.card, name, ms);
+                }
+            }
         }
         Vec::new()
     }
@@ -875,20 +940,40 @@ struct Preview {
 const MAX_MARKS: u32 = 32;
 
 /// Timestamps the card writes between the passes of one picture, read back as how long each stretch took.
-/// Only the benchmark turns it on so far; the window's device is made without timestamps.
-#[cfg_attr(not(test), allow(dead_code))]
+/// The window reads them a few pictures late, from a ring of buffers, so it never waits on the card; the benchmark
+/// waits for each picture's.
 pub(super) struct Profiler {
     set: wgpu::QuerySet,
     resolved: wgpu::Buffer,
-    readback: wgpu::Buffer,
+    ring: Vec<Readback>,
+    /// The buffer this picture's marks go to, when one was free.
+    at: Option<usize>,
     names: Vec<&'static str>,
     /// Nanoseconds a tick.
     period: f64,
+    /// The last picture read back: each stretch's name and milliseconds.
+    pub(super) latest: Vec<(&'static str, f64)>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+/// One picture's timestamps on their way back from the card.
+struct Readback {
+    buffer: wgpu::Buffer,
+    names: Vec<&'static str>,
+    /// The pass the copy into it was recorded in; it may be mapped only once that pass has gone to the card.
+    pass: u64,
+    state: Arc<std::sync::atomic::AtomicU8>,
+}
+
+const IDLE: u8 = 0;
+const COPIED: u8 = 1;
+const MAPPING: u8 = 2;
+const MAPPED: u8 = 3;
+/// Pictures whose timestamps may be on their way back at once.
+const RING: usize = 4;
+
 impl Profiler {
     /// The features a device needs to be measured; `None` when the adapter lacks them.
+    #[cfg(test)]
     pub(super) fn features(adapter: &wgpu::Adapter) -> Option<wgpu::Features> {
         let wanted = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         adapter.features().contains(wanted).then_some(wanted)
@@ -902,45 +987,78 @@ impl Profiler {
         let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("preview timestamps"), ty: wgpu::QueryType::Timestamp, count: MAX_MARKS });
         let size = MAX_MARKS as u64 * 8;
         let resolved = device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview timestamps"), size, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview timestamps read"), size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-        Some(Self { set, resolved, readback, names: Vec::new(), period: queue.get_timestamp_period() as f64 })
+        let ring = (0..RING)
+            .map(|_| Readback {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview timestamps read"), size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false }),
+                names: Vec::new(),
+                pass: 0,
+                state: Arc::new(std::sync::atomic::AtomicU8::new(IDLE)),
+            })
+            .collect();
+        Some(Self { set, resolved, ring, at: None, names: Vec::new(), period: queue.get_timestamp_period() as f64, latest: Vec::new() })
+    }
+
+    /// Before a picture in egui's pass `pass`: asks for what earlier passes measured, takes what has come back, and
+    /// picks a free buffer for this picture's marks.
+    fn begin(&mut self, pass: u64, measure: bool) {
+        self.collect(|readback| readback.pass < pass);
+        self.names.clear();
+        self.at = self.ring.iter().position(|r| r.state.load(Ordering::Acquire) == IDLE).filter(|_| measure);
+    }
+
+    /// Maps the buffers `ready` allows, and reads those mapped.
+    fn collect(&mut self, ready: impl Fn(&Readback) -> bool) {
+        for readback in self.ring.iter_mut() {
+            match readback.state.load(Ordering::Acquire) {
+                COPIED if ready(readback) => {
+                    readback.state.store(MAPPING, Ordering::Release);
+                    let state = readback.state.clone();
+                    readback.buffer.slice(..readback.names.len() as u64 * 8).map_async(wgpu::MapMode::Read, move |done| state.store(if done.is_ok() { MAPPED } else { IDLE }, Ordering::Release));
+                }
+                MAPPED => {
+                    let ticks: Vec<u64> = match readback.buffer.slice(..readback.names.len() as u64 * 8).get_mapped_range() {
+                        Ok(range) => bytemuck::cast_slice(&range).to_vec(),
+                        Err(_) => Vec::new(),
+                    };
+                    readback.buffer.unmap();
+                    readback.state.store(IDLE, Ordering::Release);
+                    if ticks.len() >= 2 {
+                        self.latest = ticks.windows(2).zip(&readback.names[1..]).map(|(t, name)| (*name, t[1].saturating_sub(t[0]) as f64 * self.period / 1e6)).collect();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The card's time when it gets here, named for the stretch that ends here.
     fn mark(&mut self, encoder: &mut wgpu::CommandEncoder, name: &'static str) {
-        if (self.names.len() as u32) < MAX_MARKS {
+        if self.at.is_some() && (self.names.len() as u32) < MAX_MARKS {
             encoder.write_timestamp(&self.set, self.names.len() as u32);
             self.names.push(name);
         }
     }
 
     /// Copies the picture's timestamps out, after its last pass.
-    fn finish(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn finish(&mut self, encoder: &mut wgpu::CommandEncoder, pass: u64) {
         let n = self.names.len() as u32;
-        if n > 0 {
-            encoder.resolve_query_set(&self.set, 0..n, &self.resolved, 0);
-            encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, n as u64 * 8);
-        }
+        let Some(at) = self.at.take().filter(|_| n >= 2) else { return };
+        encoder.resolve_query_set(&self.set, 0..n, &self.resolved, 0);
+        let readback = &mut self.ring[at];
+        encoder.copy_buffer_to_buffer(&self.resolved, 0, &readback.buffer, 0, n as u64 * 8);
+        readback.names = std::mem::take(&mut self.names);
+        readback.pass = pass;
+        readback.state.store(COPIED, Ordering::Release);
     }
 
-    /// Once the picture's work is done: each stretch's name and milliseconds, and clears the marks for the next picture.
+    /// Once the picture's work has gone to the card: waits for it, and gives each stretch's name and milliseconds.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn read(&mut self, device: &wgpu::Device) -> Vec<(&'static str, f64)> {
-        let n = self.names.len();
-        if n < 2 {
-            self.names.clear();
-            return Vec::new();
-        }
-        let slice = self.readback.slice(..n as u64 * 8);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.latest.clear();
+        self.collect(|_| true);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let ticks: Vec<u64> = match slice.get_mapped_range() {
-            Ok(range) => bytemuck::cast_slice(&range).to_vec(),
-            Err(_) => Vec::new(),
-        };
-        self.readback.unmap();
-        let out = ticks.windows(2).zip(&self.names[1..]).map(|(t, name)| (*name, t[1].saturating_sub(t[0]) as f64 * self.period / 1e6)).collect();
-        self.names.clear();
-        out
+        self.collect(|_| true);
+        self.latest.clone()
     }
 }
 
@@ -1427,7 +1545,9 @@ impl Slot {
 impl Preview {
     fn new(state: &egui_wgpu::RenderState, status: Status) -> Self {
         let samples = render::samples(&state.adapter, &[SCENE_FORMAT, DEPTH_FORMAT], SAMPLES);
-        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0, profiler: None }
+        let profiler = Profiler::new(&state.device, &state.queue);
+        lock(&status).can_measure = profiler.is_some();
+        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0, profiler }
     }
 
     /// The slot for the next picture of egui's pass `pass`; slots no picture of the last pass used are let go.
@@ -1723,6 +1843,13 @@ impl Preview {
             }
         };
 
+        let measure = lock(&self.status).measure;
+        if let Some(profiler) = self.profiler.as_mut() {
+            if measure {
+                let _ = device.poll(wgpu::PollType::Poll);
+            }
+            profiler.begin(self.pass, measure);
+        }
         mark!(self.profiler, encoder, "begin");
         // Cleared even with no model to cast a shadow, since lit effects read it too.
         if scene.lit {
@@ -2169,8 +2296,8 @@ impl Preview {
             }
         }
         mark!(self.profiler, encoder, "bloom");
-        if let Some(profiler) = &self.profiler {
-            profiler.finish(encoder);
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.finish(encoder, self.pass);
         }
         Ok(())
     }
@@ -2985,7 +3112,7 @@ mod tests {
                 let flies = mode != "processor";
                 let mut pool = (mode == "kept" || mode == "full").then(|| crate::ui::effects::pool::Pool::new(effects));
                 let mut preview = Preview::new(&state, Status::default());
-                preview.profiler = Profiler::new(&state.device, &state.queue);
+                lock(&preview.status).measure = true;
                 let mut poses = sim::Poses::default();
                 let mut cpu: Vec<(&'static str, Vec<f64>)> = ["simulate", "cards and births", "scene", "encode and upload", "card wall"].iter().map(|n| (*n, Vec::new())).collect();
                 let mut gpu_times: Vec<(&'static str, Vec<f64>)> = Vec::new();
@@ -3413,4 +3540,76 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn the_window_reads_timings_a_few_pictures_late_without_waiting() {
+        let Some(state) = render_state_with(|a| Profiler::features(a).unwrap_or_default()) else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let mut preview = Preview::new(&state, Status::default());
+        if !lock(&preview.status).can_measure {
+            eprintln!("the card cannot time its passes; skipped");
+            return;
+        }
+        lock(&preview.status).measure = true;
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        let mut mesh = empty();
+        mesh.positions = vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0]];
+        mesh.normals = vec![[0.0, 0.0, -1.0]; 3];
+        mesh.indices = vec![0, 1, 2];
+        let mesh = mesh.finish();
+        let view = || gpu::View {
+            cam: &cam,
+            mesh: &mesh,
+            positions: &mesh.positions,
+            normals: &mesh.normals,
+            tangents: &mesh.tangents,
+            pose: 1,
+            draws: vec![Draw { first: 0, count: 3, material: None, tint: [0.5, 0.5, 0.5], darkest: 0.3, hidden: false }],
+            rect,
+            lit: true,
+            cull: false,
+            wireframe: false,
+            dark: true,
+            key: [0.0, 0.0, -1.0],
+            fill: cam.right,
+            up: [0.0, 0.0, -1.0],
+            flat_light: [0.0, 0.0, -1.0],
+            centre: [0.0; 3],
+            target: [0.0; 3],
+            radius: 3.0,
+            reach: 3.0,
+            z_up: true,
+            floor: 0.0,
+            step: 1.0,
+            line: egui::Color32::GRAY,
+            effects: None,
+            skinning: None,
+            extras: Vec::new(),
+            decals: Vec::new(),
+            lighting: None,
+        };
+        // As egui does: one picture a pass, the pass's work sent, and the card never waited for.
+        let mut read_after = None;
+        for pass in 1..=30u64 {
+            let scene = gpu::scene(view(), |_| None);
+            let mut encoder = state.device.create_command_encoder(&Default::default());
+            let slot = preview.slot_for(pass);
+            preview.render(&state.device, &state.queue, &mut encoder, slot, [WIDTH, HEIGHT], &scene).unwrap();
+            state.queue.submit([encoder.finish()]);
+            if read_after.is_none() && preview.profiler.as_ref().is_some_and(|p| !p.latest.is_empty()) {
+                read_after = Some(pass);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(lock(&preview.status).failed.is_none(), "{:?}", lock(&preview.status).failed);
+        let latest = preview.profiler.as_ref().map(|p| p.latest.clone()).unwrap_or_default();
+        println!("first read after {read_after:?} pictures: {latest:?}");
+        assert!(read_after.is_some(), "no timings came back");
+        assert!(latest.iter().any(|(name, _)| *name == "models"), "{latest:?}");
+        assert!(latest.iter().all(|(_, ms)| (0.0..1000.0).contains(ms)), "{latest:?}");
+    }
 }

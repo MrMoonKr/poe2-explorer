@@ -129,6 +129,7 @@ pub fn run() -> eframe::Result<()> {
             wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(eframe::egui_wgpu::WgpuSetupCreateNew {
                 device_descriptor: std::sync::Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
                     label: Some("egui wgpu device"),
+                    required_features: crate::render::device_features(adapter),
                     required_limits: crate::render::device_limits(adapter),
                     ..Default::default()
                 }),

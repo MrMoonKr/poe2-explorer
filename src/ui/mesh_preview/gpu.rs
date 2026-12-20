@@ -211,6 +211,23 @@ pub(super) fn skins(ctx: &egui::Context) -> bool {
     super::wgpu_view::skins(ctx)
 }
 
+/// Adds a stretch of the processor's work to the timings, when they are shown.
+pub(super) fn note(ctx: &egui::Context, name: &'static str, ms: f64) {
+    if super::wgpu_view::installed(ctx) {
+        super::wgpu_view::note(ctx, name, ms);
+    }
+}
+
+/// Turns the timings on or off, and what they are so far; `None` when the card cannot time its passes.
+pub(super) fn timings(ctx: &egui::Context, on: bool) -> Option<super::wgpu_view::Timings> {
+    super::wgpu_view::installed(ctx).then(|| super::wgpu_view::timings(ctx, on)).flatten()
+}
+
+/// Whether the card can time its passes.
+pub(super) fn can_measure(ctx: &egui::Context) -> bool {
+    super::wgpu_view::installed(ctx) && super::wgpu_view::can_measure(ctx)
+}
+
 /// Queues the picture for egui's painter; false when the graphics card cannot draw it and the caller should.
 pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
     super::wgpu_view::installed(painter.ctx()) && super::wgpu_view::draw(painter, view)
