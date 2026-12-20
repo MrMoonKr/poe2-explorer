@@ -10,6 +10,26 @@ pub struct Class {
     pub name: String,
     pub object: String,
     pub actions: String,
+    /// The `BaseItemTypes` the class starts holding, by id.
+    pub start_weapons: Vec<String>,
+}
+
+/// A stance from `ItemStances`: the way of holding an item, which the action files' stances are named from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stance {
+    pub id: String,
+    /// Whether the item is held in the off hand, as shields are.
+    pub off_hand: bool,
+}
+
+/// An item that can be held, from `BaseItemTypes`, with the stance it is held in and its object as held.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub id: String,
+    pub name: String,
+    pub stance: String,
+    pub object: String,
+    pub drop_level: i64,
 }
 
 /// A skill from `GrantedEffects`, named by its active skill.
@@ -27,6 +47,8 @@ pub struct Skill {
 pub struct Catalog {
     pub classes: Vec<Class>,
     pub skills: Vec<Skill>,
+    pub stances: Vec<Stance>,
+    pub items: Vec<Item>,
     pub problems: Vec<String>,
 }
 
@@ -46,12 +68,31 @@ impl Catalog {
             Some(t) => Some(t),
         };
         let (characters, granted, active, animations) = (table("Characters"), table("GrantedEffects"), table("ActiveSkills"), table("Animation"));
+        let (base_items, classes, stances, visuals) = (table("BaseItemTypes"), table("ItemClasses"), table("ItemStances"), table("ItemVisualIdentity"));
+        let item_id = |k: usize| base_items.as_ref().and_then(|t| t.row(k)).map(|r| r.string("Id"));
         if let Some(characters) = characters {
             out.classes = characters
                 .rows()
                 .filter(|r| !r.str("AOFile").is_empty())
-                .map(|r| Class { id: r.string("Id"), name: r.string("Name"), object: r.string("AOFile"), actions: r.string("ACTFile") })
+                .map(|r| Class {
+                    id: r.string("Id"),
+                    name: r.string("Name"),
+                    object: r.string("AOFile"),
+                    actions: r.string("ACTFile"),
+                    start_weapons: r.list_keys("StartWeapons").into_iter().chain(r.key("StartingWeapon")).filter_map(item_id).collect(),
+                })
                 .collect();
+        }
+        if let (Some(base_items), Some(stances), Some(visuals)) = (&base_items, &stances, &visuals) {
+            // The second column says the item goes in the off hand; the schema leaves it unnamed.
+            out.stances = stances.rows().map(|r| Stance { id: r.string("Id"), off_hand: r.bool_at(1) }).collect();
+            for row in base_items.rows() {
+                let class = row.key("ItemClass").and_then(|k| classes.as_ref()?.row(k));
+                let Some(stance) = row.key("ItemStance").or_else(|| class.and_then(|c| c.key("ItemStance"))).and_then(|k| stances.row(k)) else { continue };
+                // The second file is the item as it is held; the first is how it lies on the ground.
+                let Some(object) = row.key("ItemVisualIdentity").and_then(|k| visuals.row(k)).and_then(|v| [v.str("AOFile2"), v.str("AOFile")].into_iter().find(|f| !f.is_empty())) else { continue };
+                out.items.push(Item { id: row.string("Id"), name: row.string("Name"), stance: stance.string("Id"), object: object.to_string(), drop_level: row.int("DropLevel") });
+            }
         }
         if let (Some(granted), Some(active)) = (granted, active) {
             for row in granted.rows() {
@@ -86,22 +127,35 @@ mod tests {
         anims.sort();
         anims.dedup();
         println!("{} animations the class has", anims.len());
-        let picked: Vec<&str> = ["Arc", "Fireball", "Fulgurate"].into_iter().filter(|a| anims.contains(a)).chain(anims.iter().copied().step_by(12)).collect();
+        let picked: Vec<&str> = ["Arc", "ChargeStaff", "Fulgurate", "Blight", "Sunder", "PowerShotFire"].into_iter().filter(|a| anims.contains(a)).chain(anims.iter().copied().step_by(12)).collect();
         let (mut played, mut timed, mut drawn) = (0, 0, 0);
         let started = std::time::Instant::now();
         for anim in &picked {
             let timer = std::time::Instant::now();
             // The object's own stance, else the first that plays, as the app starts on.
             let steps = actions.resolve(anim);
-            let first = steps.iter().find(|a| a.timeline.is_some() && a.stance.is_empty()).or_else(|| steps.iter().find(|a| a.timeline.is_some())).map(|a| a.stance.clone());
+            // A stance that holds something, to see the item held; else the object's own.
+            let holds = |a: &&crate::actions::Action| a.timeline.is_some() && !crate::weapons::hands(&a.stance, &catalog.stances).is_empty();
+            let first = steps.iter().find(holds).or_else(|| steps.iter().find(|a| a.timeline.is_some())).map(|a| a.stance.clone());
             let steps: Vec<_> = steps.into_iter().filter(|a| Some(&a.stance) == first.as_ref()).collect();
-            let scene = crate::scene::Scene::load(class, anim, steps, &mut loader);
+            let stance = steps.first().map(|a| a.stance.clone()).unwrap_or_default();
+            let held: Vec<_> = crate::weapons::hands(&stance, &catalog.stances)
+                .into_iter()
+                .filter_map(|h| crate::weapons::pick(&catalog.items, &h.stance, class).map(|i| (h.role, h.socket.to_string(), i.object.clone())))
+                .collect();
+            let scene = crate::scene::Scene::load(class, anim, steps, held, &mut loader);
+            for s in scene.object.iter().flat_map(|o| o.sources.iter()).filter(|s| matches!(s.role, "main hand" | "off hand")) {
+                println!("     {} {} {:?}", s.role, s.path, s.problem);
+            }
             let notes: Vec<_> = scene.object.as_ref().and_then(|o| o.effects.as_ref()).map(|e| e.notes.iter().filter(|n| matches!(n.when, When::During { .. })).collect()).unwrap_or_default();
             played += !scene.played.is_empty() as usize;
             timed += notes.len();
             drawn += notes.iter().filter(|n| n.drawn > 0).count();
             let clips: Vec<&str> = scene.object.as_ref().and_then(|o| o.skeleton.as_ref()).map(|s| scene.played.iter().map(|p| s.clips[p.clip].name.as_str()).collect()).unwrap_or_default();
             println!("{anim}: {} steps, {} clips {:?}, {} timed effects ({} drawn), {:?}, {:.2} s", scene.actions.len(), clips.len(), &clips[..clips.len().min(3)], notes.len(), notes.iter().filter(|n| n.drawn > 0).count(), scene.problem, timer.elapsed().as_secs_f64());
+            for n in notes.iter().filter(|n| n.drawn == 0).take(3) {
+                println!("     undrawn {} on {} {:?}", n.path, n.on, n.problem);
+            }
             for a in scene.actions.iter().filter(|a| a.problem.is_some()).take(2) {
                 println!("     {} {:?} {:?} {:?}", a.stance_label(), a.clips, a.timeline, a.problem);
             }

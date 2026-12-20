@@ -60,6 +60,7 @@ mod app;
 mod catalog;
 mod marks;
 mod scene;
+mod weapons;
 
 fn main() -> eframe::Result<()> {
     app::run()

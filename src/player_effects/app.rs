@@ -1,7 +1,7 @@
 //! The window: classes and their skills on the left, the body playing the chosen skill in the middle.
 
 use crate::actions::{Action, Actions};
-use crate::catalog::{Catalog, Class, Skill};
+use crate::catalog::{Catalog, Class, Item, Skill};
 use crate::scene::Scene;
 use crate::ui::animated_object_viewer::{AnimatedObjectViewer, AnimationState};
 use crate::ui::mesh_preview::{Material, Materials, MeshPreviewState};
@@ -140,6 +140,8 @@ struct Ready {
     textures: Option<Receiver<Vec<(String, Option<Material>)>>>,
     /// The stances each action, by name, plays effects in, as far as the scan has come.
     effects: HashMap<String, Vec<String>>,
+    /// The item chosen for each item stance, by id.
+    chosen: HashMap<String, String>,
     scan: Option<Receiver<Found>>,
     /// Timelines the scans have read, kept for the next class's.
     timelines: Arc<std::sync::Mutex<crate::marks::Timelines>>,
@@ -169,6 +171,7 @@ impl Ready {
             asked: HashSet::new(),
             textures: None,
             effects: HashMap::new(),
+            chosen: HashMap::new(),
             scan: None,
             timelines: Arc::default(),
         };
@@ -205,7 +208,14 @@ impl Ready {
         let before = stances(&self.resolved).get(self.stance).cloned();
         self.resolved = self.actions.resolve(&entry.animation);
         let now = stances(&self.resolved);
-        self.stance = before.and_then(|b| now.iter().position(|s| *s == b)).unwrap_or(0);
+        // The stance kept from the skill before, else one that holds what the class starts with, else the first.
+        let starts: Vec<&str> = self.class().map(|c| self.catalog.items.iter().filter(|i| c.start_weapons.iter().any(|w| w.eq_ignore_ascii_case(&i.id))).map(|i| i.stance.as_str()).collect()).unwrap_or_default();
+        let holds_start = now.iter().position(|label| {
+            let Some(step) = self.resolved.iter().find(|a| a.stance_label() == *label) else { return false };
+            let hands = crate::weapons::hands(&step.stance, &self.catalog.stances);
+            !hands.is_empty() && hands.iter().all(|h| starts.contains(&h.stance.as_str()))
+        });
+        self.stance = before.and_then(|b| now.iter().position(|s| *s == b)).or(holds_start).unwrap_or(0);
         self.load();
     }
 
@@ -238,16 +248,30 @@ impl Ready {
         self.effects.get(name).map(|s| !s.is_empty())
     }
 
+    /// The hands the chosen stance holds something in.
+    fn hands(&self) -> Vec<crate::weapons::Hand> {
+        let label = stances(&self.resolved).get(self.stance).cloned();
+        let Some(step) = self.resolved.iter().find(|a| Some(a.stance_label()) == label) else { return Vec::new() };
+        crate::weapons::hands(&step.stance, &self.catalog.stances)
+    }
+
+    /// The item held in item stance `stance`: the one chosen for it, else the class's own pick.
+    fn held(&self, stance: &str) -> Option<&Item> {
+        let chosen = self.chosen.get(stance).and_then(|id| self.catalog.items.iter().find(|i| i.id == *id && i.stance == stance));
+        chosen.or_else(|| crate::weapons::pick(&self.catalog.items, stance, self.class()?))
+    }
+
     /// Puts the scene together on its own thread, for the chosen stance alone.
     fn load(&mut self) {
         let (Some(class), Some(entry)) = (self.class().cloned(), self.skill.and_then(|s| self.entries.get(s)).cloned()) else { return };
         let stance = stances(&self.resolved).get(self.stance).cloned();
         let actions: Vec<Action> = self.resolved.iter().filter(|a| Some(a.stance_label()) == stance).cloned().collect();
+        let held: Vec<(&'static str, String, String)> = self.hands().into_iter().filter_map(|h| self.held(&h.stance).map(|i| (h.role, h.socket.to_string(), i.object.clone()))).collect();
         let source = self.source.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut loader = |p: &str| source.fetch(p);
-            let _ = tx.send(Scene::load(&class, &entry.animation, actions, &mut loader));
+            let _ = tx.send(Scene::load(&class, &entry.animation, actions, held, &mut loader));
         });
         self.loading = Some(rx);
     }
@@ -393,11 +417,40 @@ impl Ready {
                 self.stance = stance;
                 self.load();
             }
+            // What each hand holds, and the other items held the same way.
+            let mut reload = false;
+            for hand in self.hands() {
+                let choices: Vec<(String, String)> = crate::weapons::choices(&self.catalog.items, &hand.stance).into_iter().map(|i| (i.id.clone(), if i.name.is_empty() { i.id.clone() } else { i.name.clone() })).collect();
+                let current = self.held(&hand.stance).map(|i| i.id.clone());
+                let mut picked = current.clone();
+                ui.label(format!("{}", hand.role));
+                let shown = choices.iter().find(|(id, _)| Some(id) == current.as_ref()).map(|(_, n)| n.clone()).unwrap_or_else(|| "nothing".to_string());
+                egui::ComboBox::from_id_salt(("held", hand.role)).selected_text(shown).height(480.0).show_ui(ui, |ui| {
+                    for (id, name) in &choices {
+                        ui.selectable_value(&mut picked, Some(id.clone()), name).on_hover_text(id);
+                    }
+                }).response.on_hover_text(format!("held as {}", hand.stance));
+                if picked != current {
+                    if let Some(id) = picked {
+                        self.chosen.insert(hand.stance.clone(), id);
+                        reload = true;
+                    }
+                }
+            }
+            if reload {
+                self.load();
+            }
             if self.loading.is_some() {
                 ui.spinner();
             }
         });
         let Some(scene) = self.scene.clone() else { return };
+        // A held item that could not be put in the hand.
+        for source in scene.object.iter().flat_map(|o| o.sources.iter()).filter(|s| matches!(s.role, "main hand" | "off hand")) {
+            if let Some(problem) = &source.problem {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("{} {}: {}", source.role, source.path, problem));
+            }
+        }
         if let Some(problem) = &scene.problem {
             ui.colored_label(ui.visuals().warn_fg_color, problem);
         }

@@ -25,8 +25,8 @@ pub struct Scene {
 }
 
 impl Scene {
-    /// The class's body playing `actions`, steps of the class's action `animation`.
-    pub fn load(class: &Class, animation: &str, actions: Vec<Action>, loader: &mut Loader<'_>) -> Self {
+    /// The class's body playing `actions`, steps of the class's action `animation`, holding `held` as `(role, socket, object)`.
+    pub fn load(class: &Class, animation: &str, actions: Vec<Action>, held: Vec<(&'static str, String, String)>, loader: &mut Loader<'_>) -> Self {
         let fail = |actions, problem: String| Self { actions, object: None, played: Vec::new(), problem: Some(problem) };
         if actions.is_empty() {
             return fail(actions, format!("{} gives no action {}", class.actions, animation));
@@ -36,7 +36,7 @@ impl Scene {
         }
         let act = actions::act_file(&class.object, &actions).into_bytes();
         let mut served = |p: &str| if p.eq_ignore_ascii_case(SKILL_ACT) { Some(act.clone()) } else { loader(p) };
-        let carried = Carried { variety: None, items: Vec::new(), acts: vec![SKILL_ACT.to_string()] };
+        let carried = Carried { variety: None, items: held, acts: vec![SKILL_ACT.to_string()] };
         let Some(object) = AnimatedObject::load_carrying(&class.object, Some(&carried), &mut served) else {
             return fail(actions, format!("{} could not be put together", class.object));
         };
