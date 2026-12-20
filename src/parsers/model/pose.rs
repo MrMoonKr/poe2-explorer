@@ -377,6 +377,41 @@ impl Skeleton {
         bone
     }
 
+    /// Hangs `other` from bone `at` through a new bone `name`, and returns it: `other` is out of sight but in `shows`, as `(clip, start, end, other's clip)` in frames, from `start` to `end` of the clip, where it plays its own clip from `start` on. A clip shorter than a showing is lengthened to its end.
+    pub fn add_shown(&mut self, name: &str, at: usize, other: &Skeleton, shows: &[(usize, f32, f32, Option<usize>)]) -> usize {
+        /// Small enough to be out of sight, and not nothing, so nothing divides by it.
+        const HIDDEN: f32 = 1e-4;
+        let socket = self.attach(name, other, Some(at), IDENTITY, &[]);
+        self.rest[socket].scale = [HIDDEN; 3];
+        for &i in self.order.iter().filter(|&&i| i >= socket) {
+            self.bind[i] = match (self.follows[i], self.parents[i]) {
+                (Some(f), _) => self.bind[f],
+                (None, Some(p)) => mul(&self.rest[i].matrix(), &self.bind[p]),
+                (None, None) => self.rest[i].matrix(),
+            };
+        }
+        let first = socket + 1;
+        for &(clip, start, end, theirs) in shows {
+            let Some(c) = self.clips.get_mut(clip) else { continue };
+            let end = end.max(start + 2e-3);
+            let scale = |frame: f32, s: f32| [frame, s, s, s];
+            // A clip keyed as offsets from a base clip scales the base's rest, which keeps it out of sight.
+            let (hidden, seen) = if c.base.is_some() { (1.0, 1.0 / HIDDEN) } else { (HIDDEN, 1.0) };
+            let shown = vec![scale(start - 1e-3, hidden), scale(start, seen), scale(end, seen), scale(end + 1e-3, hidden)];
+            c.tracks.push(Track { bone: socket, scales: shown, rotations: Vec::new(), positions: Vec::new() });
+            // Its own clip's keys are no offsets, so a clip of offsets leaves it in its rest pose.
+            if let Some(own) = theirs.and_then(|t| other.clips.get(t)).filter(|t| t.base.is_none() && c.base.is_none()) {
+                let k = c.fps / own.fps;
+                fn shifted<const K: usize>(keys: &[[f32; K]], k: f32, start: f32) -> Vec<[f32; K]> {
+                    keys.iter().map(|key| std::array::from_fn(|i| if i == 0 { key[0] * k + start } else { key[i] })).collect()
+                }
+                c.tracks.extend(own.tracks.iter().map(|t| Track { bone: t.bone + first, scales: shifted(&t.scales, k, start), rotations: shifted(&t.rotations, k, start), positions: shifted(&t.positions, k, start) }));
+            }
+            c.frames = c.frames.max(end + 1e-3);
+        }
+        socket
+    }
+
     /// For each bone, the matrix that carries a vertex bound to it from the bind pose to where `pose` puts the bone.
     pub fn skinning(&self, pose: &[Mat4]) -> Vec<Mat4> {
         self.unbind.iter().zip(pose).map(|(unbind, world)| mul(unbind, world)).collect()
@@ -539,5 +574,35 @@ mod tests {
         assert!(close(&at(middle)[..3], &[0.0, -590.0, -140.0]), "{:?}", at(middle));
         assert!(close(&at(frames + 40.0)[..3], &[0.0, -1090.0, -140.0]));
         assert_eq!(skeleton.pose(None, 0.0)[bone], IDENTITY);
+    }
+
+    #[test]
+    fn a_skeleton_shown_on_a_bone_is_out_of_sight_but_while_shown_and_rides_the_bone_then() {
+        let mut skeleton = Skeleton::from_ast(&leg(vec![animation("cast", "", Vec::new())]));
+        let other = Skeleton::from_ast(&leg(Vec::new()));
+        let frames = skeleton.clips[0].frames;
+        let mover = skeleton.add_mover("flight", &[(0, 0.0, frames + 20.0, [0.0, -90.0, 0.0], [0.0, -1090.0, 0.0])]);
+        let socket = skeleton.add_shown("model", mover, &other, &[(0, 5.0, frames + 20.0, None)]);
+        assert_eq!(skeleton.len(), socket + 1 + other.len());
+        let size = |frame: f32| {
+            let m = skeleton.pose(Some(0), frame)[socket + 1];
+            (m[0][..3].iter().map(|v| v * v).sum::<f32>().sqrt(), [m[3][0], m[3][1], m[3][2]])
+        };
+        assert!(size(1.0).0 < 1e-3, "out of sight before it is shown");
+        let (shown, at) = size(frames + 10.0);
+        assert!((shown - 1.0).abs() < 1e-3 && at[1] < -500.0, "shown at the bone: {} {:?}", shown, at);
+        assert!(size(frames + 40.0).0 < 1e-3, "out of sight after");
+        assert!(skeleton.pose(None, 0.0)[socket + 1][0][0].abs() < 1e-3, "out of sight in the bind pose");
+    }
+
+    #[test]
+    fn a_skeleton_shown_in_a_clip_of_offsets_is_seen_at_its_own_size() {
+        let mut skeleton = Skeleton::from_ast(&leg(vec![animation("base", "", Vec::new()), animation("cast", "base", Vec::new())]));
+        assert_eq!(skeleton.clips[1].base, Some(0), "the clip is keyed as offsets");
+        let other = Skeleton::from_ast(&leg(Vec::new()));
+        let socket = skeleton.add_shown("model", 0, &other, &[(1, 0.0, 10.0, None)]);
+        let size = |frame: f32| skeleton.pose(Some(1), frame)[socket + 1][0][..3].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((size(5.0) - 1.0).abs() < 1e-3, "{}", size(5.0));
+        assert!(size(20.0) < 1e-3);
     }
 }

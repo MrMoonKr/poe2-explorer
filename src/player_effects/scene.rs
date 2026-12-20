@@ -84,8 +84,9 @@ impl Scene {
         let Some(mut object) = AnimatedObject::load_carrying(&class.object, Some(&carried), &mut served) else {
             return fail(actions, format!("{} could not be put together", class.object));
         };
+        let model = fired.filter(|_| !flights.is_empty()).and_then(|f| projectile::Model::load(f, &mut served));
         if let Some(skeleton) = object.skeleton.as_mut() {
-            projectile::fly(skeleton, object.effects.as_mut(), &flights);
+            projectile::fly(skeleton, object.effects.as_mut(), &mut object.mesh, model, &flights);
         }
         let Some(skeleton) = object.skeleton.as_ref() else {
             return Self { actions, object: Some(object), played: Vec::new(), problem: Some(format!("{} has no skeleton", class.object)), flights };

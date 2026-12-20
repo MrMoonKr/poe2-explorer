@@ -502,7 +502,7 @@ impl Ready {
             if guessed > 0 {
                 text.push_str(&format!("; {} of {} clips name no contact, so they let it go at {:.1} s", guessed, scene.flights.len(), flight.start));
             }
-            ui.label(RichText::new(text).weak()).on_hover_text("Only the projectile's effects are drawn, not its own meshes");
+            ui.label(RichText::new(text).weak()).on_hover_text("Its effects and its own model, if it has one, fly straight ahead; the model shows only in flight");
         }
         let Some(skeleton) = scene.object.as_ref().and_then(|o| o.skeleton.as_ref()) else { return };
         // The clips the scene drew some effect in.

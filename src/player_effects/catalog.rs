@@ -170,7 +170,7 @@ mod tests {
             let scene = crate::scene::Scene::load(class, anim, steps, held, fired, &mut loader);
             if let Some(fired) = fired {
                 let moved = scene.object.as_ref().and_then(|o| o.effects.as_ref()).map_or(0, |e| e.emitters.iter().map(|e| &e.anchor).chain(e.trails.iter().map(|t| &t.anchor)).filter(|a| a.bones.iter().any(|b| scene.object.as_ref().and_then(|o| o.skeleton.as_ref()).is_some_and(|s| s.names[b.0] == "projectile"))).count());
-                println!("     fires {} ({}), {} flights {:?}, {} effects fly", fired.id, fired.object, scene.flights.len(), scene.flights.iter().take(2).map(|f| (&f.clip, f.start, f.guessed)).collect::<Vec<_>>(), moved);
+                println!("     fires {} ({}), {} flights {:?}, {} effects fly, model {}", fired.id, fired.object, scene.flights.len(), scene.flights.iter().take(2).map(|f| (&f.clip, f.start, f.guessed)).collect::<Vec<_>>(), moved, scene.object.as_ref().and_then(|o| o.skeleton.as_ref()).is_some_and(|s| s.names.iter().any(|n| n == "projectile model")));
             }
             for s in scene.object.iter().flat_map(|o| o.sources.iter()).filter(|s| matches!(s.role, "main hand" | "off hand")) {
                 println!("     {} {} {:?}", s.role, s.path, s.problem);
@@ -192,5 +192,46 @@ mod tests {
         }
         println!("{} of {} actions play a clip; {} of {} timed effect files drawn; {:.1} s", played, picked.len(), drawn, timed, started.elapsed().as_secs_f64());
         assert!(played * 2 >= picked.len(), "only {} of {} actions play", played, picked.len());
+    }
+
+    /// `cargo test --release --bin player-effects a_projectile_model_flies_real_data -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_projectile_model_flies_real_data() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let fetch = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let mut loader = |p: &str| fetch(p);
+        let schema: Schema = serde_json::from_str(&std::fs::read_to_string(crate::settings::AppSettings::get_app_data_dir().join("schema.min.json")).unwrap()).unwrap();
+        let catalog = Catalog::read(&fetch, &schema, true);
+        let class = catalog.classes.iter().find(|c| c.name == "Sorceress").unwrap();
+        let actions = crate::actions::Actions::read(&class.actions, &mut loader);
+        let steps: Vec<_> = actions.resolve("GreaterFrostbolt").into_iter().filter(|a| a.stance.is_empty() && a.timeline.is_some()).collect();
+        let fired = catalog.projectiles.iter().find(|p| p.id == "Metadata/Projectiles/FrostBolt").unwrap();
+        let scene = crate::scene::Scene::load(class, "GreaterFrostbolt", steps, Vec::new(), Some(fired), &mut loader);
+        let object = scene.object.as_ref().unwrap();
+        let (skeleton, mesh) = (object.skeleton.as_ref().unwrap(), object.mesh.as_ref().unwrap());
+        let socket = skeleton.names.iter().position(|n| n == "projectile model").expect("the model is hung");
+        let flight = &scene.flights[0];
+        let clip = skeleton.clips.iter().position(|c| c.name.eq_ignore_ascii_case(&flight.clip)).unwrap();
+        let fps = skeleton.clips[clip].fps;
+        // The model's vertices, where the pose at `seconds` puts them.
+        let place = |seconds: f32| {
+            let posed = mesh.posed(&skeleton.skinning(&skeleton.pose(Some(clip), seconds * fps)));
+            let own: Vec<[f32; 3]> = posed.positions.iter().zip(&mesh.skin).filter(|(_, (b, w))| b.iter().zip(w).any(|(b, w)| *w > 0 && *b as usize > socket)).map(|(p, _)| *p).collect();
+            let low: [f32; 3] = std::array::from_fn(|k| own.iter().map(|p| p[k]).fold(f32::INFINITY, f32::min));
+            let high: [f32; 3] = std::array::from_fn(|k| own.iter().map(|p| p[k]).fold(f32::NEG_INFINITY, f32::max));
+            (own.len(), low, high)
+        };
+        for t in [0.1, flight.start + 0.1, flight.start + flight.seconds * 0.5, flight.start + flight.seconds + 0.3] {
+            let (n, low, high) = place(t);
+            println!("{:.2} s: {} vertices from {:?} to {:?}", t, n, low, high);
+        }
+        let (_, low, high) = place(flight.start + flight.seconds * 0.5);
+        let middle = [(low[0] + high[0]) / 2.0, (low[1] + high[1]) / 2.0, (low[2] + high[2]) / 2.0];
+        let expected = [(flight.from[0] + flight.to[0]) / 2.0, (flight.from[1] + flight.to[1]) / 2.0, (flight.from[2] + flight.to[2]) / 2.0];
+        println!("middle of flight: model at {:?}, the flight at {:?}", middle, expected);
+        assert!((0..3).all(|k| (middle[k] - expected[k]).abs() < 80.0));
+        let (_, low, high) = place(0.1);
+        assert!((0..3).all(|k| high[k] - low[k] < 1.0), "out of sight before it is let go");
     }
 }

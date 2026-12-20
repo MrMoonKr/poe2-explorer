@@ -7,9 +7,12 @@
 //!
 //! The flight is drawn by the viewer's own means: the timeline is served with events that put the projectile's
 //! object on the body at the place it is let go, playing its flight animation and then its impact one, and
-//! once the body is put together those effects are moved onto a bone that runs along the flight.
+//! once the body is put together those effects are moved onto a bone that runs along the flight. The
+//! projectile's own model, an arrow's shaft or a bolt's head, hangs from that bone too, seen only in flight.
 
+use crate::parsers::model::pose::Skeleton;
 use crate::ui::effects::Effects;
+use crate::ui::mesh_preview::MeshData;
 use crate::ui::links;
 use crate::ui::object_viewer::Loader;
 use serde_json::{json, Map, Value};
@@ -247,8 +250,29 @@ pub fn served_timeline(timeline: &Timeline, flights: &[Flight], projectile: &Pro
     Some(format!("{}\n{}", version, doc).into_bytes())
 }
 
-/// Moves the effects the flights' events put on the body onto a bone that runs each flight, and lengthens each clip for its impact; returns how many effects moved.
-pub fn fly(skeleton: &mut crate::parsers::model::pose::Skeleton, effects: Option<&mut Effects>, flights: &[Flight]) -> usize {
+/// A projectile's own model, with its skeleton and the clip it plays in flight.
+pub struct Model {
+    pub skeleton: Skeleton,
+    pub mesh: MeshData,
+    pub flight: Option<usize>,
+}
+
+impl Model {
+    /// The model of the projectile's object, as the viewer puts it together; `None` when it has none, as a projectile all of light does not.
+    pub fn load(projectile: &Projectile, loader: &mut Loader<'_>) -> Option<Self> {
+        let object = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(&links::normalize(&projectile.object), None, loader)?;
+        let mesh = object.mesh.filter(|m| !m.positions.is_empty())?;
+        let skeleton = object.skeleton.unwrap_or_default();
+        if mesh.is_skinned() && mesh.highest_bone().is_some_and(|b| b as usize >= skeleton.len()) {
+            return None;
+        }
+        let flight = projectile.flight.as_deref().and_then(|f| skeleton.clips.iter().position(|c| c.name.eq_ignore_ascii_case(f)));
+        Some(Self { skeleton, mesh, flight })
+    }
+}
+
+/// Moves the effects the flights' events put on the body onto a bone that runs each flight, hangs the projectile's model from it in flight, and lengthens each clip for its impact; returns how many effects moved.
+pub fn fly(skeleton: &mut Skeleton, effects: Option<&mut Effects>, mesh: &mut Option<MeshData>, model: Option<Model>, flights: &[Flight]) -> usize {
     let mut legs = Vec::new();
     for flight in flights {
         let Some(clip) = skeleton.clips.iter().position(|c| c.name.eq_ignore_ascii_case(&flight.clip)) else { continue };
@@ -259,6 +283,16 @@ pub fn fly(skeleton: &mut crate::parsers::model::pose::Skeleton, effects: Option
         return 0;
     }
     let bone = skeleton.add_mover("projectile", &legs);
+    if let Some(model) = model {
+        let shows: Vec<(usize, f32, f32, Option<usize>)> = legs.iter().map(|&(clip, start, end, _, _)| (clip, start, end, model.flight)).collect();
+        let socket = skeleton.add_shown("projectile model", bone, &model.skeleton, &shows);
+        let mut part = model.mesh;
+        part.ride(socket + 1, socket);
+        match mesh {
+            Some(whole) => whole.append(part),
+            None => *mesh = Some(part),
+        }
+    }
     for &(clip, _, end, _, _) in &legs {
         let fps = skeleton.clips[clip].fps;
         skeleton.clips[clip].frames = skeleton.clips[clip].frames.max(end + IMPACT_SECONDS * fps);
