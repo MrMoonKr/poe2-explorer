@@ -35,6 +35,15 @@
             "options": { "cwd": "${workspaceFolder}" },
             "problemMatcher": ["$rustc"],
             "group": "build"
+        },
+        {
+            "label": "cargo test build player-effects (debug)",
+            "type": "shell",
+            "command": "powershell",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/.vscode/build-tests.ps1", "-Bin", "player-effects"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"],
+            "group": "build"
         }
     ]
 }

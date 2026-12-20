@@ -87,6 +87,39 @@
             "preLaunchTask": "cargo build (debug)"
         },
         {
+            "name": "Rust: Player Effects (debug)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/player-effects.exe",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "RUST_BACKTRACE", "value": "1" }],
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo build (debug)"
+        },
+        {
+            "name": "Rust: Player Effects (release)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/release/player-effects.exe",
+            "args": [],
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "RUST_BACKTRACE", "value": "1" }],
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo build (release)"
+        },
+        {
+            "name": "Rust: test Player Effects (debug)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/player-effects-tests.exe",
+            "args": ["${input:playerEffectsTest}", "--include-ignored", "--nocapture", "--test-threads=1"],
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "RUST_BACKTRACE", "value": "1" }],
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo test build player-effects (debug)"
+        },
+        {
             "name": "Rust: test wgpu_view on the GPU (debug)",
             "type": "cppvsdbg",
             "request": "launch",
@@ -142,6 +175,13 @@
             "description": "Tutorial week",
             "options": ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32"],
             "default": "01"
+        },
+        {
+            "id": "playerEffectsTest",
+            "type": "pickString",
+            "description": "Player Effects test (a name filter; the real_data ones read the installed game)",
+            "options": ["scenes_real_data", "a_projectile_model_flies_real_data", "projectile_models_point_along_minus_y_real_data", "projectile::", "actions::", "weapons::", "marks::"],
+            "default": "scenes_real_data"
         },
         {
             "id": "lsPrefix",
