@@ -83,6 +83,34 @@ fn compose(b: [f32; 4], a: [f32; 4]) -> [f32; 4] {
     [bw * ax + bx * aw + by * az - bz * ay, bw * ay - bx * az + by * aw + bz * ax, bw * az + bx * ay - by * ax + bz * aw, bw * aw - bx * ax - by * ay - bz * az]
 }
 
+/// The shortest rotation that turns direction `from` to direction `to`.
+pub fn turning(from: [f32; 3], to: [f32; 3]) -> [f32; 4] {
+    let length = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let (lf, lt) = (length(from), length(to));
+    if lf < 1e-6 || lt < 1e-6 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let (a, b) = (from.map(|x| x / lf), to.map(|x| x / lt));
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if dot < -0.9999 {
+        // Opposite ways: half a turn about any line across `from`.
+        let across = if a[0].abs() < 0.9 { [0.0, -a[2], a[1]] } else { [a[2], 0.0, -a[0]] };
+        let l = length(across);
+        return [across[0] / l, across[1] / l, across[2] / l, 0.0];
+    }
+    unit([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0], 1.0 + dot])
+}
+
+/// One stretch of a clip in which `Skeleton::add_shown` shows what it hangs: from frame `start` to `end`, playing its own clip `plays` from `start` on, turned by `turn`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Showing {
+    pub clip: usize,
+    pub start: f32,
+    pub end: f32,
+    pub plays: Option<usize>,
+    pub turn: [f32; 4],
+}
+
 /// Scale, rotation and translation: what a track keys for one bone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Parts {
@@ -377,8 +405,8 @@ impl Skeleton {
         bone
     }
 
-    /// Hangs `other` from bone `at` through a new bone `name`, and returns it: `other` is out of sight but in `shows`, as `(clip, start, end, other's clip)` in frames, from `start` to `end` of the clip, where it plays its own clip from `start` on. A clip shorter than a showing is lengthened to its end.
-    pub fn add_shown(&mut self, name: &str, at: usize, other: &Skeleton, shows: &[(usize, f32, f32, Option<usize>)]) -> usize {
+    /// Hangs `other` from bone `at` through a new bone `name`, and returns it: `other` is out of sight but in its `shows`. A clip shorter than a showing is lengthened to its end.
+    pub fn add_shown(&mut self, name: &str, at: usize, other: &Skeleton, shows: &[Showing]) -> usize {
         /// Small enough to be out of sight, and not nothing, so nothing divides by it.
         const HIDDEN: f32 = 1e-4;
         let socket = self.attach(name, other, Some(at), IDENTITY, &[]);
@@ -391,14 +419,15 @@ impl Skeleton {
             };
         }
         let first = socket + 1;
-        for &(clip, start, end, theirs) in shows {
+        for &Showing { clip, start, end, plays: theirs, turn } in shows {
             let Some(c) = self.clips.get_mut(clip) else { continue };
             let end = end.max(start + 2e-3);
             let scale = |frame: f32, s: f32| [frame, s, s, s];
             // A clip keyed as offsets from a base clip scales the base's rest, which keeps it out of sight.
             let (hidden, seen) = if c.base.is_some() { (1.0, 1.0 / HIDDEN) } else { (HIDDEN, 1.0) };
             let shown = vec![scale(start - 1e-3, hidden), scale(start, seen), scale(end, seen), scale(end + 1e-3, hidden)];
-            c.tracks.push(Track { bone: socket, scales: shown, rotations: Vec::new(), positions: Vec::new() });
+            let turn = unit(turn);
+            c.tracks.push(Track { bone: socket, scales: shown, rotations: vec![[start, turn[0], turn[1], turn[2], turn[3]]], positions: Vec::new() });
             // Its own clip's keys are no offsets, so a clip of offsets leaves it in its rest pose.
             if let Some(own) = theirs.and_then(|t| other.clips.get(t)).filter(|t| t.base.is_none() && c.base.is_none()) {
                 let k = c.fps / own.fps;
@@ -582,7 +611,7 @@ mod tests {
         let other = Skeleton::from_ast(&leg(Vec::new()));
         let frames = skeleton.clips[0].frames;
         let mover = skeleton.add_mover("flight", &[(0, 0.0, frames + 20.0, [0.0, -90.0, 0.0], [0.0, -1090.0, 0.0])]);
-        let socket = skeleton.add_shown("model", mover, &other, &[(0, 5.0, frames + 20.0, None)]);
+        let socket = skeleton.add_shown("model", mover, &other, &[Showing { clip: 0, start: 5.0, end: frames + 20.0, plays: None, turn: [0.0, 0.0, 0.0, 1.0] }]);
         assert_eq!(skeleton.len(), socket + 1 + other.len());
         let size = |frame: f32| {
             let m = skeleton.pose(Some(0), frame)[socket + 1];
@@ -600,9 +629,23 @@ mod tests {
         let mut skeleton = Skeleton::from_ast(&leg(vec![animation("base", "", Vec::new()), animation("cast", "base", Vec::new())]));
         assert_eq!(skeleton.clips[1].base, Some(0), "the clip is keyed as offsets");
         let other = Skeleton::from_ast(&leg(Vec::new()));
-        let socket = skeleton.add_shown("model", 0, &other, &[(1, 0.0, 10.0, None)]);
+        let socket = skeleton.add_shown("model", 0, &other, &[Showing { clip: 1, start: 0.0, end: 10.0, plays: None, turn: [0.0, 0.0, 0.0, 1.0] }]);
         let size = |frame: f32| skeleton.pose(Some(1), frame)[socket + 1][0][..3].iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((size(5.0) - 1.0).abs() < 1e-3, "{}", size(5.0));
         assert!(size(20.0) < 1e-3);
+    }
+
+    #[test]
+    fn a_shown_skeleton_turned_to_a_way_points_its_own_way_there() {
+        let mut skeleton = Skeleton::from_ast(&leg(vec![animation("cast", "", Vec::new())]));
+        let other = Skeleton::from_ast(&leg(Vec::new()));
+        for to in [[1.0, -1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [0.3, 0.2, -0.9]] {
+            let socket = skeleton.add_shown("model", 0, &other, &[Showing { clip: 0, start: 0.0, end: 10.0, plays: None, turn: turning([0.0, -1.0, 0.0], to) }]);
+            let m = skeleton.pose(Some(0), 5.0)[socket];
+            // With row vectors, the second row is where the model's own +Y goes.
+            let ahead = [-m[1][0], -m[1][1], -m[1][2]];
+            let length = to.iter().map(|v| v * v).sum::<f32>().sqrt();
+            assert!(close(&ahead, &to.map(|v| v / length)), "{:?} for {:?}", ahead, to);
+        }
     }
 }

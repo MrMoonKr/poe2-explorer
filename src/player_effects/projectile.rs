@@ -10,7 +10,7 @@
 //! once the body is put together those effects are moved onto a bone that runs along the flight. The
 //! projectile's own model, an arrow's shaft or a bolt's head, hangs from that bone too, seen only in flight.
 
-use crate::parsers::model::pose::Skeleton;
+use crate::parsers::model::pose::{turning, Showing, Skeleton};
 use crate::ui::effects::Effects;
 use crate::ui::mesh_preview::MeshData;
 use crate::ui::links;
@@ -28,6 +28,8 @@ const GUESSED_TIME: f32 = 0.5;
 const GUESSED_PLACE: [f32; 3] = [0.0, -60.0, -120.0];
 /// The way the body faces.
 const AHEAD: [f32; 3] = [0.0, -1.0, 0.0];
+/// The way a projectile's model points in its own space.
+const MODEL_AHEAD: [f32; 3] = [0.0, -1.0, 0.0];
 /// How many timelines one timeline may extend through, and views one animation may be followed through.
 const MAX_DEPTH: usize = 8;
 
@@ -284,7 +286,8 @@ pub fn fly(skeleton: &mut Skeleton, effects: Option<&mut Effects>, mesh: &mut Op
     }
     let bone = skeleton.add_mover("projectile", &legs);
     if let Some(model) = model {
-        let shows: Vec<(usize, f32, f32, Option<usize>)> = legs.iter().map(|&(clip, start, end, _, _)| (clip, start, end, model.flight)).collect();
+        // A projectile's model points its tip along its own -Y, as arrows and bolts are made: it is turned to point where it flies.
+        let shows: Vec<Showing> = legs.iter().map(|&(clip, start, end, from, to)| Showing { clip, start, end, plays: model.flight, turn: turning(MODEL_AHEAD, std::array::from_fn(|i| to[i] - from[i])) }).collect();
         let socket = skeleton.add_shown("projectile model", bone, &model.skeleton, &shows);
         let mut part = model.mesh;
         part.ride(socket + 1, socket);

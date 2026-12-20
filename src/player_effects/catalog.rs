@@ -234,4 +234,28 @@ mod tests {
         let (_, low, high) = place(0.1);
         assert!((0..3).all(|k| high[k] - low[k] < 1.0), "out of sight before it is let go");
     }
+
+    /// Arrows, bolts and spears point their tip along their own -Y, which the app turns to where they fly.
+    /// `cargo test --release --bin player-effects projectile_models_point_along_minus_y_real_data -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn projectile_models_point_along_minus_y_real_data() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let fetch = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let mut loader = |p: &str| fetch(p);
+        let schema: Schema = serde_json::from_str(&std::fs::read_to_string(crate::settings::AppSettings::get_app_data_dir().join("schema.min.json")).unwrap()).unwrap();
+        let catalog = Catalog::read(&fetch, &schema, true);
+        for id in ["BurningArrow", "CausticArrow", "SplitArrowDefault", "FrenzyArrow", "IceArrow", "LargeArrow", "TetheringArrow", "StatueSpearGold"] {
+            let p = catalog.projectiles.iter().find(|p| p.id.ends_with(&format!("/{}", id))).unwrap();
+            let m = crate::projectile::Model::load(p, &mut loader).unwrap();
+            let ys = || m.mesh.positions.iter().map(|p| p[1]);
+            let (low, high) = (ys().fold(f32::INFINITY, f32::min), ys().fold(f32::NEG_INFINITY, f32::max));
+            // How far across the model is within a few units of one end: a tip comes to a point, fletching does not.
+            let across = |end: f32| m.mesh.positions.iter().filter(|p| (p[1] - end).abs() < 4.0).map(|p| p[0].abs().max(p[2].abs())).fold(0.0f32, f32::max);
+            println!("{id}: along Y {:.0}..{:.0}, {:.1} across at -Y, {:.1} at +Y", low, high, across(low), across(high));
+            // The model is placed by its head, so the shaft runs out behind, along +Y; an arrow's head also comes to a point, where a spear's is a blade.
+            assert!(low.abs() < high.abs(), "{id} trails along -Y");
+            assert!(id.contains("Spear") || across(low) < across(high), "{id} comes to a point along +Y");
+        }
+    }
 }
