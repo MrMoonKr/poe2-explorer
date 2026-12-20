@@ -7,19 +7,27 @@
 //!
 //! A clock that goes back, jumps ahead or changes clip starts the pool again from the particles alive at that moment,
 //! each worked out from its birth as `sim::frame` would, and the card flies each from its birth to now once.
-//! A model particle, one that moves with its bone, and the trails stay with `sim::frame`.
+//! A particle that moves with its bones is placed again every frame: the processor keeps only what its dice gave
+//! (`sim::Recipe`), sends where the bones are now (`Frame::holds`), and the card places it on them and flies it from its
+//! birth. A model particle is laid out as an instance of its model once the slots are sorted. The trails stay with
+//! `sim::frame`.
 
 use super::look::{Blend, Look};
 use super::sim::{self, Clock, Dice, Poses};
-use super::spec::{Emitter, Face};
+use super::spec::{Emitter, Face, Shape};
 use super::Effects;
-use crate::parsers::model::pose::Skeleton;
+use crate::parsers::model::pose::{Mat4, Skeleton};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Floats a slot takes: where it starts and when it was born, how it was sent and its emitter, its life, size, roll
-/// and spin, its tint, its table, size variance, seed and facing, its atlas, cells and run, then its generation and stretch.
-pub const RECORD: usize = 28;
+/// Floats a slot takes, fifteen groups of four: where it starts and when it was born, how it was sent and its emitter,
+/// its life, size, roll and spin, its tint, its table, size variance, seed and facing, its atlas cells, card size and run,
+/// its generation, stretch and bones; the three rows its model is turned by; then, for one that moves with its bones,
+/// what its dice gave (`sim::Recipe`).
+pub const RECORD: usize = 60;
+/// Floats each emitter takes at the start of `Frame::holds`: the rows its first bone turns by, then where its points
+/// start among the points that follow, how many there are and how it is placed on them.
+pub const HOLD: usize = 16;
 /// Samples of each table, from birth to death.
 pub const SAMPLES: usize = 64;
 /// Floats a sample takes: life size, width, height and stretch; colour; fade.
@@ -35,6 +43,8 @@ pub struct Run {
     pub look: usize,
     pub blend: Blend,
     pub cells: [f32; 2],
+    /// The particle model each is drawn as, or `None` for cards.
+    pub model: Option<usize>,
     pub first: usize,
     pub count: usize,
 }
@@ -51,6 +61,10 @@ pub struct Frame {
     pub dirty: Vec<u32>,
     pub tables: Arc<Vec<f32>>,
     pub physics: Arc<Vec<f32>>,
+    /// Where the bones are now, for particles that move with them: `HOLD` floats an emitter, then its points, four floats each.
+    pub holds: Vec<f32>,
+    /// Whether any run is of particle models.
+    pub models: bool,
     pub slots: usize,
     pub runs: Vec<Run>,
     pub time: f32,
@@ -66,7 +80,7 @@ pub struct Pool {
     free: Vec<u32>,
     generation: u32,
     last: Option<(Option<usize>, f64)>,
-    runs: Vec<(usize, Blend, [f32; 2])>,
+    runs: Vec<(usize, Blend, [f32; 2], Option<usize>)>,
     alive: Vec<usize>,
     /// Each drawn look of each kept emitter, by its table.
     tables_of: HashMap<(usize, usize), u32>,
@@ -83,9 +97,18 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Whether the pool keeps emitter `e`: a card emitter whose particles leave their bone once born.
+/// Whether the pool keeps emitter `e`: one with a look that is drawn.
 fn keeps(e: &Emitter, effects: &Effects) -> bool {
-    !e.locked && e.mesh.is_none() && e.looks.iter().any(|&l| effects.looks[l].left_out.is_none())
+    e.looks.iter().any(|&l| effects.looks[l].left_out.is_none())
+}
+
+/// How a particle is placed on its points, as `particle_pool` reads it.
+fn placing(e: &Emitter) -> f32 {
+    match e.shape {
+        Shape::Point { .. } => 0.0,
+        Shape::Line { .. } => 1.0,
+        Shape::Sphere { .. } | Shape::Circle { .. } => 2.0,
+    }
 }
 
 /// One emitter's look through a life: `SAMPLES` rows of `ROW` floats.
@@ -104,7 +127,8 @@ fn table(e: &Emitter, look: &Look) -> Vec<f32> {
         let colour = sim::times(e.life_colour.as_ref().map_or([1.0; 4], |c| c.at(f)), colour);
         out.extend_from_slice(&[life_size, x, y, stretch]);
         out.extend_from_slice(&colour);
-        out.extend_from_slice(&[fade, 0.0, 0.0, 0.0]);
+        let z = look.size_xyz.as_ref().map_or(size, |xyz| size * xyz[2].at(f));
+        out.extend_from_slice(&[fade, z, 0.0, 0.0]);
     }
     out
 }
@@ -150,8 +174,8 @@ impl Pool {
         !self.kept.iter().any(|k| *k)
     }
 
-    fn run(&mut self, look: usize, blend: Blend, cells: [f32; 2]) -> u32 {
-        let key = (look, blend, cells);
+    fn run(&mut self, look: usize, blend: Blend, cells: [f32; 2], model: Option<usize>) -> u32 {
+        let key = (look, blend, cells, model);
         match self.runs.iter().position(|r| *r == key) {
             Some(at) => at as u32,
             None => {
@@ -213,11 +237,18 @@ impl Pool {
                 continue;
             }
             let longest = e.life[1].max(e.life[0]) as f64;
+            // Births are asked for a step at a time, as frame by frame, so a busy emitter is not cut short when the
+            // pool starts again.
             let from = if again { now - longest } else { since.unwrap_or(now) };
-            for (t, id, phase) in sim::births_between(e, ei, clock, clip_name, from, now) {
-                if !again && since.is_some_and(|then| t <= then) {
-                    continue;
-                }
+            let steps = ((now - from) / LONGEST_STEP).ceil().max(1.0) as usize;
+            let born: Vec<(f64, u64, f32)> = (0..steps)
+                .flat_map(|k| {
+                    let (a, b) = (from + (now - from) * k as f64 / steps as f64, if k + 1 == steps { now } else { from + (now - from) * (k + 1) as f64 / steps as f64 });
+                    let first = again && k == 0;
+                    sim::births_between(e, ei, clock, clip_name, a, b).into_iter().filter(move |&(t, ..)| first || t > a)
+                })
+                .collect();
+            for (t, id, phase) in born {
                 let mut dice = Dice::new(&[id]);
                 let life = sim::life_of(e, &mut dice);
                 let age = (now - t) as f32;
@@ -228,11 +259,12 @@ impl Pool {
                 let b = sim::born(e, &mut dice, phase, &pose, &mut pts);
                 for &l in e.looks.iter().filter(|&&l| effects.looks[l].left_out.is_none()) {
                     let look = &effects.looks[l];
-                    let run = self.run(l, e.blend.unwrap_or(look.blend), e.frames);
+                    let run = self.run(l, e.blend.unwrap_or(look.blend), e.frames, e.mesh);
                     let Some(slot) = self.slot() else { break };
                     self.generation = self.generation.wrapping_add(1).max(1);
                     let table = self.tables_of[&(ei, l)];
-                    let start = sim::add(b.at, look.lift);
+                    // One that moves with its bones keeps its lift where it starts, and its world velocity where it is sent.
+                    let (start, sent) = if e.locked { (look.lift, b.recipe.world) } else { (sim::add(b.at, look.lift), b.v0) };
                     let size = e.card * b.size * (look.size_range[0] + (look.size_range[1] - look.size_range[0]) * b.size_luck);
                     let roll = b.roll + look.roll[0] + (look.roll[1] - look.roll[0]) * b.look_roll;
                     let variance = e.life_size.as_ref().map_or(0.0, |c| c.variance * b.size_luck_signed);
@@ -244,14 +276,26 @@ impl Pool {
                     let rate = if e.frame_rate > 0.0 { e.frames[0] * e.frames[1] * e.frame_rate } else { 0.0 };
                     let flipbook = look.flipbook.map_or(0.0, |fl| fl[0] * fl[1]);
                     let stretches = (e.face == Face::Motion && e.stretch.is_none()) as u8 as f32;
+                    let [x, y, z] = b.turned.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                    let r = &b.recipe;
+                    let ([lx, ly, lz], [lc, la]) = r.local.map_or(([0.0; 3], [2.0, 0.0]), |(v, sent)| (v, sent.unwrap_or([2.0, 0.0])));
+                    let [sc, sa] = r.sent.unwrap_or([2.0, 0.0]);
                     let record: [f32; RECORD] = [
                         start[0], start[1], start[2], t as f32,
-                        b.v0[0], b.v0[1], b.v0[2], ei as f32,
+                        sent[0], sent[1], sent[2], ei as f32,
                         life, size, roll, b.spin,
                         b.tint[0], b.tint[1], b.tint[2], b.tint[3],
                         table as f32, variance, b.seed, face,
-                        rate, flipbook, 0.0, run as f32,
-                        f32::from_bits(self.generation), stretches, 0.0, 0.0,
+                        rate, flipbook, e.card, run as f32,
+                        f32::from_bits(self.generation), stretches, e.locked as u8 as f32, 0.0,
+                        x[0], x[1], x[2], 0.0,
+                        y[0], y[1], y[2], 0.0,
+                        z[0], z[1], z[2], 0.0,
+                        r.along, r.radius, r.speed, r.local.is_some() as u8 as f32,
+                        r.side[0], r.side[1], r.side[2], 0.0,
+                        r.offset[0], r.offset[1], r.offset[2], 0.0,
+                        sc, sa, lc, la,
+                        lx, ly, lz, 0.0,
                     ];
                     Arc::make_mut(&mut self.records)[slot * RECORD..(slot + 1) * RECORD].copy_from_slice(&record);
                     self.deaths[slot] = t + life as f64;
@@ -268,16 +312,40 @@ impl Pool {
             .runs
             .iter()
             .zip(&self.alive)
-            .map(|(&(look, blend, cells), &count)| {
-                let run = Run { look, blend, cells, first, count };
+            .map(|(&(look, blend, cells, model), &count)| {
+                let run = Run { look, blend, cells, model, first, count };
                 first += count;
                 run
             })
             .collect();
         dirty.sort_unstable();
         dirty.dedup();
-        Frame { id: self.id, version: self.version, full: again, records: self.records.clone(), dirty, tables: self.tables.clone(), physics: self.physics.clone(), slots: self.deaths.len(), runs, time: now as f32 }
+        let holds = holds(effects, &self.kept, &present, &mut pts);
+        let models = self.runs.iter().zip(&self.alive).any(|(r, &n)| r.3.is_some() && n > 0);
+        Frame { id: self.id, version: self.version, full: again, records: self.records.clone(), dirty, tables: self.tables.clone(), physics: self.physics.clone(), holds, models, slots: self.deaths.len(), runs, time: now as f32 }
     }
+}
+
+/// Where the bones of each kept emitter that moves with them are in `pose`: `HOLD` floats an emitter, then the points.
+fn holds(effects: &Effects, kept: &[bool], pose: &[Mat4], pts: &mut Vec<[f32; 3]>) -> Vec<f32> {
+    let n = effects.emitters.len();
+    let mut out = vec![0.0; n * HOLD];
+    let mut points = Vec::new();
+    for (ei, e) in effects.emitters.iter().enumerate().filter(|(ei, e)| kept[*ei] && e.locked) {
+        sim::points_into(&e.anchor, pose, pts);
+        let first = e.anchor.bones.first().and_then(|(b, _)| pose.get(*b));
+        let rows = first.map_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], |m| [[m[0][0], m[0][1], m[0][2]], [m[1][0], m[1][1], m[1][2]], [m[2][0], m[2][1], m[2][2]]]);
+        let hold = &mut out[ei * HOLD..(ei + 1) * HOLD];
+        for (i, row) in rows.iter().enumerate() {
+            hold[i * 4..i * 4 + 3].copy_from_slice(row);
+        }
+        hold[12..16].copy_from_slice(&[(points.len() / 4) as f32, pts.len() as f32, placing(e), 0.0]);
+        for p in pts.iter() {
+            points.extend_from_slice(&[p[0], p[1], p[2], 0.0]);
+        }
+    }
+    out.extend(points);
+    out
 }
 
 #[cfg(test)]
@@ -330,6 +398,27 @@ mod tests {
         let drawn = sim::frame(&effects, &skeleton, &clock(7.0), &mut Poses::default()).particles;
         assert_eq!(kept.len(), drawn);
         assert_eq!(last.runs.iter().map(|r| r.count).sum::<usize>(), drawn);
+    }
+
+    #[test]
+    fn a_busy_emitter_started_afresh_keeps_what_stepping_keeps() {
+        let mut effects = effects();
+        effects.emitters[0].count = Count::Rate(Curve::constant(5000.0));
+        let skeleton = skeleton();
+        let clock = |now: f64| Clock { clip: None, length: 0.0, looping: false, now };
+        let mut stepped = Pool::new(&effects);
+        let mut poses = Poses::default();
+        let mut last = stepped.update(&effects, &skeleton, &clock(5.0), &mut poses);
+        for step in 1..=60 {
+            last = stepped.update(&effects, &skeleton, &clock(5.0 + step as f64 / 60.0), &mut poses);
+        }
+        let mut kept = births_in(&last);
+        kept.sort_unstable();
+        let mut again = births_in(&Pool::new(&effects).update(&effects, &skeleton, &clock(6.0), &mut Poses::default()));
+        again.sort_unstable();
+        // More than the processor's cap on one emitter's births, and the same either way.
+        assert!(kept.len() > 3000, "{} kept", kept.len());
+        assert_eq!(kept, again);
     }
 
     #[test]

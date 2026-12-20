@@ -466,6 +466,17 @@ struct FlightSettings {
     count: [u32; 4],
 }
 
+/// The kept particles' settings, as `particle_pool.wgsl` reads them: the flight's, then the way the camera looks.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PoolSettings {
+    eye: [f32; 4],
+    count: [u32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    ahead: [f32; 4],
+}
+
 /// Bytes per particle's flight, and between one sort step's settings and the next.
 const FLIGHT_STRIDE: u64 = 32;
 
@@ -505,6 +516,9 @@ struct FlightPipelines {
     /// Flies the particles the card keeps on from the last frame and gives them their looks for their age.
     advance: wgpu::ComputePipeline,
     pool_layout: wgpu::BindGroupLayout,
+    /// Lays the kept particles out in drawing order as instances of their models.
+    lay: wgpu::ComputePipeline,
+    lay_layout: wgpu::BindGroupLayout,
     begin: wgpu::ComputePipeline,
     sort: wgpu::ComputePipeline,
     flight_layout: wgpu::BindGroupLayout,
@@ -522,7 +536,20 @@ impl FlightPipelines {
         let flight_layout = layout("preview particle flight", &[uniform_entry(0, compute, false), storage_entry(1, compute, true), storage_entry(2, compute, true), storage_entry(3, compute, false)]);
         let pool_layout = layout(
             "preview particle pool",
-            &[uniform_entry(0, compute, false), storage_entry(1, compute, true), storage_entry(2, compute, true), storage_entry(3, compute, false), storage_entry(4, compute, true), storage_entry(5, compute, false), storage_entry(6, compute, false)],
+            &[
+                uniform_entry(0, compute, false),
+                storage_entry(1, compute, true),
+                storage_entry(2, compute, true),
+                storage_entry(3, compute, false),
+                storage_entry(4, compute, true),
+                storage_entry(5, compute, false),
+                storage_entry(6, compute, false),
+                storage_entry(7, compute, true),
+            ],
+        );
+        let lay_layout = layout(
+            "preview particle models",
+            &[uniform_entry(0, compute, false), storage_entry(2, compute, true), storage_entry(4, compute, true), storage_entry(5, compute, false), storage_entry(6, compute, false), storage_entry(8, compute, true), storage_entry(9, compute, false)],
         );
         let order_layout = layout("preview particle order", &[uniform_entry(0, compute, true), storage_entry(1, compute, true), storage_entry(2, compute, true), storage_entry(3, compute, false)]);
         let cards_layout = layout("preview flown cards", &[uniform_entry(0, fragment, true), storage_entry(1, vertex, true), storage_entry(2, vertex, true), storage_entry(3, vertex, true)]);
@@ -542,6 +569,7 @@ impl FlightPipelines {
         let simulate = compute_pipeline(&flight_module, &flight_pipeline_layout, "simulate")?;
         let pool_module = render::module(device, "particle_pool", &[])?;
         let advance = compute_pipeline(&pool_module, &pipeline_layout("preview particle pool", &[&pool_layout]), "advance")?;
+        let lay = compute_pipeline(&pool_module, &pipeline_layout("preview particle models", &[&lay_layout]), "lay")?;
         let begin = compute_pipeline(&order_module, &order_pipeline_layout, "begin")?;
         let sort = compute_pipeline(&order_module, &order_pipeline_layout, "sort")?;
         let cards_pipeline_layout = pipeline_layout("preview flown cards", &[frame_layout, material_layout, &cards_layout, inputs_layout]);
@@ -569,7 +597,7 @@ impl FlightPipelines {
             })
             .collect();
         let cards = made?.try_into().map_err(|_| "three blends make three pipelines".to_string())?;
-        Ok(Self { simulate, advance, pool_layout, begin, sort, flight_layout, order_layout, cards_layout, cards })
+        Ok(Self { simulate, advance, pool_layout, lay, lay_layout, begin, sort, flight_layout, order_layout, cards_layout, cards })
     }
 }
 
@@ -626,6 +654,8 @@ struct Slot {
     pool_flights: Stream,
     pool_order: Stream,
     pool_steps: Stream,
+    pool_holds: Stream,
+    pool_instances: Stream,
     pool_settings: wgpu::Buffer,
     pool_known: Option<(u64, u64)>,
 }
@@ -1317,7 +1347,9 @@ impl Slot {
             pool_flights: Stream::new("preview kept flights", wgpu::BufferUsages::STORAGE),
             pool_order: Stream::new("preview kept order", wgpu::BufferUsages::STORAGE),
             pool_steps: Stream::new("preview kept sort", wgpu::BufferUsages::UNIFORM),
-            pool_settings: uniform_buffer(device, "preview particle pool", std::mem::size_of::<FlightSettings>() as u64),
+            pool_holds: Stream::new("preview kept bones", wgpu::BufferUsages::STORAGE),
+            pool_instances: Stream::new("preview kept models", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX),
+            pool_settings: uniform_buffer(device, "preview particle pool", std::mem::size_of::<PoolSettings>() as u64),
             pool_known: None,
         }
     }
@@ -1735,7 +1767,8 @@ impl Preview {
             };
             let cards = picture.cards.write(device, queue, bytemuck::cast_slice(&effects.vertices)).cloned();
             let instances = picture.instances.write(device, queue, bytemuck::cast_slice(&effects.instances)).cloned();
-            if !effects.instances.is_empty() && picture.models.as_ref().is_none_or(|m| !Arc::ptr_eq(&m.source, &effects.models)) {
+            let kept_models = effects.pool.as_ref().is_some_and(|p| p.models);
+            if (!effects.instances.is_empty() || kept_models) && picture.models.as_ref().is_none_or(|m| !Arc::ptr_eq(&m.source, &effects.models)) {
                 let mut data: Vec<f32> = Vec::new();
                 let mut ranges = Vec::with_capacity(effects.models.len());
                 for model in effects.models.iter() {
@@ -1836,8 +1869,17 @@ impl Preview {
                     let flights = picture.pool_flights.reserve(device, n * FLIGHT_STRIDE).clone();
                     let order = picture.pool_order.reserve(device, padded_bytes).clone();
                     let step_buffer = picture.pool_steps.write(device, queue, &step_bytes).cloned().expect("at least one step");
-                    let settings = FlightSettings { eye: with(scene.eye, pool.time), count: [pool.slots as u32, 0, 0, 0] };
+                    let ground = &scene.ground;
+                    let unit = |v: [f32; 3]| {
+                        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+                        [v[0] / l, v[1] / l, v[2] / l, 0.0]
+                    };
+                    let emitters = (pool.physics.len() / PHYSICS) as u32;
+                    let settings = PoolSettings { eye: with(scene.eye, pool.time), count: [pool.slots as u32, emitters, 0, 0], right: unit(ground.across), up: unit(ground.rise), ahead: unit(ground.ray) };
                     queue.write_buffer(&picture.pool_settings, 0, bytemuck::bytes_of(&settings));
+                    let holds = picture.pool_holds.write(device, queue, bytemuck::cast_slice(&pool.holds)).cloned().expect("an emitter at least");
+                    let instance_bytes = n * INSTANCE as u64 * 4;
+                    let instances = pool.models.then(|| picture.pool_instances.reserve(device, instance_bytes).clone());
                     let entries = [
                         picture.pool_settings.as_entire_binding(),
                         bound(&physics, (pool.physics.len() * 4) as u64),
@@ -1846,8 +1888,22 @@ impl Preview {
                         bound(&tables, (pool.tables.len() * 4) as u64),
                         bound(&particles, n * PARTICLE as u64 * 4),
                         bound(&flights, n * FLIGHT_STRIDE),
+                        bound(&holds, (pool.holds.len() * 4) as u64),
                     ];
                     let entries: Vec<wgpu::BindGroupEntry> = entries.into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect();
+                    let lay_group = instances.as_ref().map(|instances| {
+                        let entries = [
+                            (0, picture.pool_settings.as_entire_binding()),
+                            (2, bound(&records, record_bytes)),
+                            (4, bound(&tables, (pool.tables.len() * 4) as u64)),
+                            (5, bound(&particles, n * PARTICLE as u64 * 4)),
+                            (6, bound(&flights, n * FLIGHT_STRIDE)),
+                            (8, bound(&order, padded_bytes)),
+                            (9, bound(instances, instance_bytes)),
+                        ];
+                        let entries: Vec<wgpu::BindGroupEntry> = entries.into_iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource }).collect();
+                        device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview particle models"), layout: &flight.lay_layout, entries: &entries })
+                    });
                     let pool_group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview particle pool"), layout: &flight.pool_layout, entries: &entries });
                     let order_entries = [bound(&step_buffer, 16), bound(&particles, n * PARTICLE as u64 * 4), bound(&flights, n * FLIGHT_STRIDE), bound(&order, padded_bytes)];
                     let order_entries: Vec<wgpu::BindGroupEntry> = order_entries.into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect();
@@ -1866,8 +1922,13 @@ impl Preview {
                             pass.set_bind_group(0, &order_group, &[(i as u64 * SORT_STRIDE) as u32]);
                             pass.dispatch_workgroups(workgroups(padded), 1, 1);
                         }
+                        if let Some(lay_group) = &lay_group {
+                            pass.set_pipeline(&flight.lay);
+                            pass.set_bind_group(0, lay_group, &[]);
+                            pass.dispatch_workgroups(workgroups(pool.slots), 1, 1);
+                        }
                     }
-                    Some((flight, particles, flights, order, n, padded_bytes))
+                    Some((flight, particles, flights, order, n, padded_bytes, instances))
                 }
                 _ => None,
             };
@@ -1879,7 +1940,13 @@ impl Preview {
             for (draw, units) in effects.draws.iter().zip(&effect_units) {
                 let what = match draw.model {
                     _ if draw.flown => flown.as_ref().filter(|_| draw.count > 0 && draw.first + draw.count <= particle_count).map(|_| None),
-                    _ if draw.pooled => kept.as_ref().filter(|k| draw.count > 0 && (draw.first + draw.count) as u64 <= k.4).map(|_| None),
+                    _ if draw.pooled => kept.as_ref().filter(|k| draw.count > 0 && (draw.first + draw.count) as u64 <= k.4).and_then(|k| match draw.model {
+                        None => Some(None),
+                        Some(model) => {
+                            let models = picture.models.as_ref().filter(|m| m.corners.is_some() && k.6.is_some());
+                            models.and_then(|m| m.ranges.get(model)).filter(|r| !r.is_empty()).map(|r| Some(r.clone()))
+                        }
+                    }),
                     None if cards.is_some() && draw.count > 0 && draw.first + draw.count <= card_count => Some(None),
                     Some(model) if instances.is_some() && draw.count > 0 && draw.first + draw.count <= instance_count => {
                         let models = picture.models.as_ref();
@@ -1909,17 +1976,18 @@ impl Preview {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &settings_buffer, offset: 0, size: wgpu::BufferSize::new(std::mem::size_of::<EffectUniform>() as u64) }),
                 }],
             });
-            let cards_group = |(flight, particles, flights, order, n, padded_bytes): &(&FlightPipelines, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer, u64, u64)| {
+            let cards_group = |flight: &FlightPipelines, particles: &wgpu::Buffer, flights: &wgpu::Buffer, order: &wgpu::Buffer, n: u64, padded_bytes: u64| {
                 let entries = [
                     wgpu::BindGroupEntry { binding: 0, resource: bound(&settings_buffer, std::mem::size_of::<EffectUniform>() as u64) },
                     wgpu::BindGroupEntry { binding: 1, resource: bound(particles, n * PARTICLE as u64 * 4) },
                     wgpu::BindGroupEntry { binding: 2, resource: bound(flights, n * FLIGHT_STRIDE) },
-                    wgpu::BindGroupEntry { binding: 3, resource: bound(order, *padded_bytes) },
+                    wgpu::BindGroupEntry { binding: 3, resource: bound(order, padded_bytes) },
                 ];
                 device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview flown cards"), layout: &flight.cards_layout, entries: &entries })
             };
-            let flown_group = flown.as_ref().map(|t| (t.0, cards_group(t)));
-            let kept_group = kept.as_ref().map(|t| (t.0, cards_group(t)));
+            let flown_group = flown.as_ref().map(|t| (t.0, cards_group(t.0, &t.1, &t.2, &t.3, t.4, t.5)));
+            let kept_group = kept.as_ref().map(|t| (t.0, cards_group(t.0, &t.1, &t.2, &t.3, t.4, t.5)));
+            let kept_instances = kept.as_ref().and_then(|t| t.6.as_ref());
             let inputs = picture.inputs.as_ref().expect("made with the targets");
             let corners = picture.models.as_ref().and_then(|m| m.corners.as_ref());
 
@@ -1944,6 +2012,16 @@ impl Preview {
                 pass.set_bind_group(0, &picture.frame_group, &[]);
                 pass.set_bind_group(3, inputs, &[]);
                 for (draw, range, group, at) in these {
+                    if draw.pooled && draw.model.is_some() {
+                        let (Some(range), Some(instances), Some(corners)) = (range, kept_instances, corners) else { continue };
+                        pass.set_pipeline(&pipelines.effects[1][blend_mode(draw)]);
+                        pass.set_bind_group(1, group, &[]);
+                        pass.set_bind_group(2, &settings_group, &[*at]);
+                        pass.set_vertex_buffer(0, corners.slice(..));
+                        pass.set_vertex_buffer(1, instances.slice((draw.first * INSTANCE * 4) as u64..));
+                        pass.draw(range.clone(), 0..draw.count as u32);
+                        continue;
+                    }
                     if draw.flown || draw.pooled {
                         let Some((flight, cards_group)) = (if draw.pooled { &kept_group } else { &flown_group }) else { continue };
                         pass.set_pipeline(&flight.cards[blend_mode(draw)]);
@@ -2891,6 +2969,15 @@ mod tests {
     }
 
     /// The effects of `effects` at `now` as the window draws them, the card keeping what it can in `pool` when given.
+    /// `effects` at `now` with every particle made by the processor, cards and models alike.
+    fn processor_effects(effects: &crate::ui::effects::Effects, skeleton: &crate::parsers::model::pose::Skeleton, cam: &Camera, now: f64) -> EffectScene {
+        use crate::ui::effects::{sim, Shown};
+        let clock = sim::Clock { clip: None, length: 0.0, looping: false, now };
+        let frame = sim::frame(effects, skeleton, &clock, &mut sim::Poses::default());
+        let shown = Shown { frame: &frame, looks: &effects.looks, meshes: &effects.meshes, pool: None };
+        crate::ui::mesh_preview::MeshPreview::effect_scene(&shown, cam, false, &crate::ui::mesh_preview::Materials::new(), &mut Vec::new())
+    }
+
     fn kept_effects(effects: &crate::ui::effects::Effects, skeleton: &crate::parsers::model::pose::Skeleton, cam: &Camera, now: f64, pool: Option<&mut crate::ui::effects::pool::Pool>) -> EffectScene {
         use crate::ui::effects::{sim, Shown};
         let clock = sim::Clock { clip: None, length: 0.0, looping: false, now };
@@ -3010,5 +3097,110 @@ mod tests {
         assert!(lit > 60, "the particles cover only {} pixels", lit);
         assert!(differ(&stepped, &fresh, 12) * 50 < lit, "flown on frame by frame, {} of {} pixels differ from starting afresh", differ(&stepped, &fresh, 12), lit);
         assert!(differ(&stepped, &flown, 24) * 10 < lit, "{} of {} pixels differ from the particles flown from birth", differ(&stepped, &flown, 24), lit);
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn kept_particles_on_their_bones_and_as_models_land_where_the_processor_puts_them() {
+        use crate::parsers::effects::curve::Curve;
+        use crate::ui::effects::pool::Pool;
+        use crate::ui::effects::spec::{Count, Emitter, Face, Shape};
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        if !device_flies(&state) {
+            return;
+        }
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        let toward = |a: f32, b: f32, c: f32| [0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b + cam.fwd[k] * c);
+        // A bone turned a third of a right angle about the camera's axis and moved a little, so its frame is not the world's.
+        let (c, s) = (0.5f32.cos(), 0.5f32.sin());
+        let [x, y, z] = [toward(c, s, 0.0), toward(-s, c, 0.0), toward(0.0, 0.0, 1.0)];
+        let t = toward(0.2, -0.1, -1.0);
+        let transform = [[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [t[0], t[1], t[2], 1.0]];
+        let ast = crate::parsers::model::ast::AstFile {
+            header: crate::parsers::model::ast::Header { version: 12, num_bones: 1, unk1: 0, num_animations: 0, unk3: 0, unk4: 0, num_lights: 0 },
+            bones: vec![crate::parsers::model::ast::Bone { sibling: None, child: None, transform, unk1: Some(0), name: "root".into() }],
+            lights: Vec::new(),
+            animations: Vec::new(),
+            bundle: None,
+        };
+        let skeleton = crate::parsers::model::pose::Skeleton::from_ast(&ast);
+        let constant = |v: [f32; 3]| v.map(Curve::constant);
+        // Cards along a line between two points of the bone, sent out from it, in its frame and in the world's.
+        let along_bone = Emitter {
+            count: Count::Rate(Curve::constant(30.0)),
+            continuous: true,
+            cycle: 1.0,
+            life: [1.0, 2.0],
+            looks: vec![0],
+            card: 0.15,
+            size: Curve::constant(1.0),
+            shape: Shape::Line { from: [0.0, 0.3], to: [0.7, 1.0], radius: 0.2 },
+            along: Curve::constant(0.3),
+            cone: 0.4,
+            local: Some(constant([0.3, 0.2, 0.0])),
+            world: Some(constant(toward(0.1, -0.2, 0.0))),
+            offset: [[-0.1, 0.1], [0.0, 0.2], [0.0, 0.0]],
+            accel: cam.up.map(|v| v * 0.3),
+            locked: true,
+            when: crate::ui::effects::When::Always,
+            anchor: crate::ui::effects::Anchor { bones: vec![(0, [-1.2, -0.6, 0.0]), (0, [0.0, 0.3, 0.0]), (0, [1.0, -0.4, 0.0])] },
+            ..Emitter::default()
+        };
+        // Tumbling triangles from a sphere about the bone, one emitter on it and one that leaves it.
+        let models = |locked: bool, face: Face| Emitter {
+            count: Count::Rate(Curve::constant(12.0)),
+            continuous: true,
+            cycle: 1.0,
+            life: [1.0, 2.0],
+            looks: vec![1],
+            card: 1.0,
+            size: Curve::constant(0.25),
+            shape: Shape::Sphere { radius: 0.8, filled: 1.0 },
+            along: Curve::constant(0.4),
+            mesh: Some(0),
+            tumble: true,
+            face,
+            locked,
+            when: crate::ui::effects::When::Always,
+            anchor: crate::ui::effects::Anchor { bones: vec![(0, if locked { [1.2, 1.0, 0.0] } else { [-1.4, 1.0, 0.0] })] },
+            ..Emitter::default()
+        };
+        let mut look = Look { lit: false, blend: Blend::Additive, ..Look::default() };
+        look.alpha_life = Some(Curve::constant(1.0));
+        let mut solid = Look { lit: false, blend: Blend::Alpha, ..Look::default() };
+        solid.alpha_life = Some(Curve::constant(1.0));
+        let triangle = crate::ui::effects::ParticleMesh {
+            corners: vec![([-1.0, -1.0, 0.0], [0.0, 1.0]), ([1.0, -1.0, 0.0], [1.0, 1.0]), ([0.0, 1.0, 0.0], [0.5, 0.0])],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+        };
+        let effects = crate::ui::effects::Effects {
+            looks: vec![look, solid],
+            emitters: vec![along_bone, models(true, Face::Camera), models(false, Face::Ground)],
+            meshes: Arc::from(vec![triangle]),
+            ..crate::ui::effects::Effects::default()
+        };
+        let end = 4.0;
+        let mut pool = Pool::new(&effects);
+        let mut preview = Preview::new(&state, Status::default());
+        let mut kept = None;
+        for step in 0..=30 {
+            let now = end - 0.5 + step as f64 / 60.0;
+            let scene = kept_effects(&effects, &skeleton, &cam, now, Some(&mut pool));
+            assert!(scene.draws.iter().all(|d| d.pooled), "everything is kept");
+            kept = Some(shoot_on(&state, &mut preview, &cam, scene, "kept_bones"));
+        }
+        let kept = kept.unwrap();
+        let processor = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, processor_effects(&effects, &skeleton, &cam, end), "kept_bones_processor");
+        let plain = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, EffectScene { vertices: Vec::new(), instances: Vec::new(), particles: Vec::new(), physics: Vec::new(), models: Arc::from(Vec::new()), draws: Vec::new(), time: 0.0, pool: None }, "kept_bones_plain");
+        let differ = |a: &Shot, b: &Shot, by: u8| a.0.chunks(4).zip(b.0.chunks(4)).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > by)).count();
+        let (lit, drawn) = (differ(&kept, &plain, 10), differ(&processor, &plain, 10));
+        let apart = differ(&kept, &processor, 24);
+        println!("kept lit {lit}, processor lit {drawn}, apart {apart}");
+        assert!(drawn > 300, "the processor's particles cover only {} pixels", drawn);
+        assert!(apart * 20 < drawn, "{} of {} pixels differ from the processor's particles", apart, drawn);
     }
 }

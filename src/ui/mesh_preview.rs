@@ -1257,7 +1257,13 @@ impl MeshPreview {
                 let batch = &shown.frame.batches[run.batch];
                 (run.first, run.count, run.model, flown, false, batch.look, batch.blend, batch.cells)
             })
-            .chain(pool.into_iter().flat_map(|p| p.runs.iter().filter(|r| r.count > 0).map(|r| (r.first, r.count, None, false, true, r.look, r.blend, r.cells))));
+            .chain(pool.into_iter().flat_map(|p| p.runs.iter().filter(|r| r.count > 0)).scan(0usize, |corners, r| {
+                // As many models as the processor would draw at most, the farthest first.
+                let each = r.model.and_then(|m| shown.meshes.get(m)).map_or(0, |m| m.corners.len().max(1));
+                let count = sim::MAX_MODEL_VERTICES.saturating_sub(*corners).checked_div(each).map_or(r.count, |room| r.count.min(room));
+                *corners += count * each;
+                Some((r.first, count, r.model, false, true, r.look, r.blend, r.cells))
+            }).filter(|run| run.1 > 0));
         let draws = runs
             .map(|(first, count, model, flown, pooled, look_at, blend, cells)| {
                 let look = &shown.looks[look_at];

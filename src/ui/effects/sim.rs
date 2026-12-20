@@ -12,7 +12,7 @@ const TICKS: f64 = 60.0;
 const MAX_BIRTHS: usize = 3000;
 const MAX_SPRITES: usize = 30_000;
 /// Model particles stop being added once the card would draw this many of their vertices in a frame.
-const MAX_MODEL_VERTICES: usize = 3_000_000;
+pub const MAX_MODEL_VERTICES: usize = 3_000_000;
 const STILL: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 /// Floats per vertex: position, texture coordinates, colour, then life, seed and atlas cell.
 pub const VERTEX: usize = 12;
@@ -201,24 +201,8 @@ fn unit(a: [f32; 3]) -> [f32; 3] {
     if l < 1e-6 { [0.0, 0.0, -1.0] } else { scale(a, 1.0 / l) }
 }
 
-/// A vector strayed at random by up to `cone` radians while preserving its length.
-fn spread(dir: [f32; 3], cone: f32, dice: &mut Dice) -> [f32; 3] {
-    let len = length(dir);
-    if cone <= 1e-4 || len <= 1e-6 {
-        return dir;
-    }
-    let dir = scale(dir, 1.0 / len);
-    let hint = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-    let u = unit(cross(dir, hint));
-    let v = cross(dir, u);
-    let cos = 1.0 - dice.roll() * (1.0 - cone.min(std::f32::consts::PI).cos());
-    let sin = (1.0 - cos * cos).max(0.0).sqrt();
-    let a = dice.roll() * std::f32::consts::TAU;
-    scale(add(add(scale(dir, cos), scale(u, sin * a.cos())), scale(v, sin * a.sin())), len)
-}
-
 /// The anchor's points in a pose, written into `out` to avoid per-particle heap allocations.
-fn points_into(anchor: &Anchor, pose: &[Mat4], out: &mut Vec<[f32; 3]>) {
+pub(super) fn points_into(anchor: &Anchor, pose: &[Mat4], out: &mut Vec<[f32; 3]>) {
     out.clear();
     out.extend(anchor.bones.iter().filter_map(|(bone, offset)| pose.get(*bone).map(|m| apply(m, *offset))));
 }
@@ -242,37 +226,100 @@ fn along(points: &[[f32; 3]], s: f32) -> ([f32; 3], [f32; 3]) {
     (points[0], [0.0, 0.0, -1.0])
 }
 
-/// Where a particle starts and the way it is sent.
-fn spawn(e: &Emitter, pose: &[Mat4], dice: &mut Dice, pts: &mut Vec<[f32; 3]>) -> ([f32; 3], [f32; 3]) {
-    points_into(&e.anchor, pose, pts);
-    let up = [0.0, 0.0, -1.0];
-    let (mut at, dir) = match &e.shape {
-        Shape::Point { lerp } => (along(pts, dice.between(*lerp)).0, up),
+/// A turn by the dice of up to an emitter's cone: the cosine of the angle and the way round, or `None` for no turn.
+pub(super) type Stray = Option<[f32; 2]>;
+
+/// No dice are rolled for a vector too short to turn, as none ever were.
+fn stray(v: [f32; 3], cone: f32, dice: &mut Dice) -> Stray {
+    (cone > 1e-4 && length(v) > 1e-6).then(|| [1.0 - dice.roll() * (1.0 - cone.min(std::f32::consts::PI).cos()), dice.roll() * std::f32::consts::TAU])
+}
+
+/// A vector turned by `stray`, keeping its length.
+fn strayed(dir: [f32; 3], turn: Stray) -> [f32; 3] {
+    let len = length(dir);
+    let Some([cos, a]) = turn.filter(|_| len > 1e-6) else { return dir };
+    let dir = scale(dir, 1.0 / len);
+    let hint = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+    let u = unit(cross(dir, hint));
+    let v = cross(dir, u);
+    let sin = (1.0 - cos * cos).max(0.0).sqrt();
+    scale(add(add(scale(dir, cos), scale(u, sin * a.cos())), scale(v, sin * a.sin())), len)
+}
+
+/// How a particle is placed and sent, as far as its dice say, before any pose: what `placed` turns into where it
+/// starts and how it goes once the bones are known.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Recipe {
+    /// How far along the bones it starts (a point or a line).
+    pub along: f32,
+    /// A line's way out from the bones, or a sphere's or ring's way out from the first bone.
+    pub side: [f32; 3],
+    pub radius: f32,
+    /// The emitter's offset, in the first bone's frame.
+    pub offset: [f32; 3],
+    /// The turn of the way it is sent, and its speed that way.
+    pub sent: Stray,
+    pub speed: f32,
+    /// A velocity in the first bone's frame, and its turn.
+    pub local: Option<([f32; 3], Stray)>,
+    /// A velocity in the world, already turned.
+    pub world: [f32; 3],
+}
+
+/// The dice of a particle's place and launch, in the order they have always been rolled.
+fn rolled(e: &Emitter, dice: &mut Dice, phase: f32) -> Recipe {
+    let (along, side, radius) = match &e.shape {
+        Shape::Point { lerp } => (dice.between(*lerp), [0.0; 3], 0.0),
         Shape::Line { from, to, radius } => {
             let ends = [dice.between(*from), dice.between(*to)];
             let s = dice.between(ends);
-            let (p, d) = along(pts, s);
-            let out = unit(cross(d, dice.direction()));
-            (add(p, scale(out, radius * dice.roll().sqrt())), out)
+            let side = dice.direction();
+            (s, side, radius * dice.roll().sqrt())
         }
         Shape::Sphere { radius, filled } => {
             let d = dice.direction();
-            let r = if *filled > 0.5 { radius * dice.roll().cbrt() } else { *radius };
-            (add(pts.first().copied().unwrap_or_default(), scale(d, r)), d)
+            (0.0, d, if *filled > 0.5 { radius * dice.roll().cbrt() } else { *radius })
         }
         Shape::Circle { radius, filled } => {
             let a = dice.roll() * std::f32::consts::TAU;
-            let d = [a.cos(), a.sin(), 0.0];
-            let r = if *filled > 0.5 { radius * dice.roll().sqrt() } else { *radius };
-            (add(pts.first().copied().unwrap_or_default(), scale(d, r)), d)
+            (0.0, [a.cos(), a.sin(), 0.0], if *filled > 0.5 { radius * dice.roll().sqrt() } else { *radius })
         }
     };
     let offset = e.offset.map(|r| dice.between(r));
-    if offset != [0.0; 3] {
-        let first = e.anchor.bones.first().and_then(|(b, _)| pose.get(*b));
-        at = add(at, first.map_or(offset, |m| turn(m, offset)));
+    let sent = stray([0.0, 0.0, -1.0], e.cone, dice);
+    let speed = e.along.varied(phase, dice.signed());
+    let local = e.local.as_ref().map(|local| {
+        let v: [f32; 3] = std::array::from_fn(|i| local[i].varied(phase, dice.signed()));
+        (v, stray(v, e.cone, dice))
+    });
+    let world = e.world.as_ref().map_or([0.0; 3], |world| {
+        let v = std::array::from_fn(|i| world[i].varied(phase, dice.signed()));
+        strayed(v, stray(v, e.cone, dice))
+    });
+    Recipe { along, side, radius, offset, sent, speed, local, world }
+}
+
+/// Where a particle starts and how it is sent, from its dice and the bones it is born on.
+pub(super) fn placed(e: &Emitter, r: &Recipe, pose: &[Mat4], pts: &mut Vec<[f32; 3]>) -> ([f32; 3], [f32; 3]) {
+    points_into(&e.anchor, pose, pts);
+    let (mut at, dir) = match &e.shape {
+        Shape::Point { .. } => (along(pts, r.along).0, [0.0, 0.0, -1.0]),
+        Shape::Line { .. } => {
+            let (p, d) = along(pts, r.along);
+            let out = unit(cross(d, r.side));
+            (add(p, scale(out, r.radius)), out)
+        }
+        Shape::Sphere { .. } | Shape::Circle { .. } => (add(pts.first().copied().unwrap_or_default(), scale(r.side, r.radius)), r.side),
+    };
+    let first = e.anchor.bones.first().and_then(|(b, _)| pose.get(*b));
+    if r.offset != [0.0; 3] {
+        at = add(at, first.map_or(r.offset, |m| turn(m, r.offset)));
     }
-    (at, dir)
+    let mut v0 = scale(strayed(dir, r.sent), r.speed);
+    if let Some((v, sent)) = r.local {
+        v0 = add(v0, strayed(first.map_or(v, |m| turn(m, v)), sent));
+    }
+    (at, add(v0, r.world))
 }
 
 /// The cycles that are running, as `(index, start)`, for births between `from` and `to`.
@@ -403,6 +450,8 @@ pub(super) fn times(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
 pub(super) struct Born {
     pub at: [f32; 3],
     pub v0: [f32; 3],
+    /// What `at` and `v0` came from, to place it again on other bones.
+    pub recipe: Recipe,
     /// Its size from the emitter's size over the cycle.
     pub size: f32,
     /// Where in the life size's variance it falls, in `[-1, 1]`; 0 with no life size.
@@ -421,17 +470,8 @@ pub(super) struct Born {
 
 /// The rest of a particle's dice after its life, in the order they have always been rolled, so every path draws the same particle.
 pub(super) fn born(e: &Emitter, dice: &mut Dice, phase: f32, pose: &[Mat4], pts: &mut Vec<[f32; 3]>) -> Born {
-    let (at, dir) = spawn(e, pose, dice, pts);
-    let mut v0 = scale(spread(dir, e.cone, dice), e.along.varied(phase, dice.signed()));
-    if let Some(local) = &e.local {
-        let v = std::array::from_fn(|i| local[i].varied(phase, dice.signed()));
-        let first = e.anchor.bones.first().and_then(|(bone, _)| pose.get(*bone));
-        v0 = add(v0, spread(first.map_or(v, |m| turn(m, v)), e.cone, dice));
-    }
-    if let Some(world) = &e.world {
-        let v = std::array::from_fn(|i| world[i].varied(phase, dice.signed()));
-        v0 = add(v0, spread(v, e.cone, dice));
-    }
+    let recipe = rolled(e, dice, phase);
+    let (at, v0) = placed(e, &recipe, pose, pts);
     let wobble = if e.turbulence > 0.0 { dice.roll() * 100.0 } else { 0.0 };
     let size = e.size.varied(phase, dice.signed()).max(0.0);
     let size_luck_signed = if e.life_size.is_some() { dice.signed() } else { 0.0 };
@@ -442,7 +482,7 @@ pub(super) fn born(e: &Emitter, dice: &mut Dice, phase: f32, pose: &[Mat4], pts:
     let size_luck = dice.roll();
     let look_roll = dice.roll();
     let turned = e.mesh.map(|_| if e.tumble { dice.turning() } else { STILL });
-    Born { at, v0, size, size_luck_signed, tint, roll, spin, seed, size_luck, look_roll, wobble, turned }
+    Born { at, v0, recipe, size, size_luck_signed, tint, roll, spin, seed, size_luck, look_roll, wobble, turned }
 }
 
 /// Births between `from` and `to` (both included) of emitter `ei`, as `(time, id, phase in the cycle)`.
@@ -509,7 +549,7 @@ pub fn frame_without(effects: &Effects, skeleton: &Skeleton, clock: &Clock, pose
             }
             let f = age / life;
             let pose = if e.locked { present.clone() } else { poses.at(skeleton, clock, t) };
-            let Born { at, v0, size, size_luck_signed, tint, roll, spin, seed, size_luck, look_roll, wobble, turned } = born(e, &mut dice, phase, &pose, &mut pts_buf);
+            let Born { at, v0, recipe: _, size, size_luck_signed, tint, roll, spin, seed, size_luck, look_roll, wobble, turned } = born(e, &mut dice, phase, &pose, &mut pts_buf);
             let (moved, velocity) = flight(e, v0, age);
             let mut centre = add(at, moved);
             if e.turbulence > 0.0 {

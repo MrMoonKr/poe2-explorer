@@ -174,14 +174,18 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - `effect.wgsl`의 `FLOWN` 변형이 정점 번호로 정렬된 입자를 읽어 카드 모서리 여섯 개를 만듭니다(카메라를 향함, 지면에 누움, 움직임 방향으로 늘어남). 그룹 2에 이펙트 설정과 입자·비행·순서 스토리지 버퍼를 함께 둡니다(바인드 그룹이 4개까지라서).
   - 컴퓨트나 정점 셰이더의 스토리지 버퍼가 없는 장치(`DownlevelFlags::COMPUTE_SHADERS`, `VERTEX_STORAGE`)에서는 예전처럼 CPU가 카드 정점을 만들고 정렬합니다(`gpu::flies`).
   - 아직 CPU 경로: 모델 파티클과 트레일(리본)은 CPU 닫힌 식 위치를 씁니다. 움직임 방향 카드의 늘어남 길이도 CPU 속도로 정합니다.
-  - 상태를 가진 GPU 파티클(2026-12-20, [effects/pool.rs](src/ui/effects/pool.rs), [particle_pool.wgsl](src/render/shaders/particle_pool.wgsl)): 카드를 그리고 뼈에 묶이지 않은 이미터(`!locked`, 모델 파티클이 아님)의 입자는 그래픽 카드가 프레임마다 이어서 적분합니다.
+  - 상태를 가진 GPU 파티클(2026-12-20, [effects/pool.rs](src/ui/effects/pool.rs), [particle_pool.wgsl](src/render/shaders/particle_pool.wgsl)): 그려지는 모양이 있는 이미터의 입자는 모두 그래픽 카드가 맡습니다. 트레일만 CPU에 남습니다.
     - CPU `Pool`은 이번 프레임에 새로 태어난 입자만 계산합니다(`sim::births_between`, `sim::born`: 예전과 같은 주사위 순서). 칸마다 28 float 기록(태어난 자리와 때, 발사 속도, 수명, 크기·회전·색의 주사위, 표 번호, 플립북, 런, 세대)을 쓰고, 죽은 칸은 빈 칸 목록으로 돌려씁니다. 바뀐 칸만 이어진 구간으로 올립니다.
     - 수명 곡선은 `Curve::varied(t, luck) = at(t) + variance·luck`로 나뉘므로 (이미터, 모양)마다 64표본 표(행당 12 float: 크기, 늘어남, 색, 페이드)로 굽고, 셰이더가 선형 보간으로 읽습니다.
     - 컴퓨트 `advance`: 상태의 세대가 기록과 다르면 태어난 자리에서 다시 시작하고, 상태의 시각부터 지금까지 [particle_flight.wgsl](src/render/shaders/particle_flight.wgsl)의 `fly`(태어난 때부터 적분하는 `particle_sim`과 같은 함수)로 날립니다. 표를 읽어 `Particle`과 `Flight`를 써서 기존 정렬과 `FLOWN` 카드를 그대로 씁니다. 빈 칸은 런 1e9로 맨 뒤에 정렬됩니다.
-    - 첫 프레임, 클립이 바뀔 때, 시간이 뒤로 가거나 0.25초 넘게 건너뛸 때는 처음부터 다시 만듭니다.
+    - 뼈에 묶인 이미터(`locked`, 2026-12-20): 입자가 지금 뼈를 따라 움직이므로, 태어날 때는 주사위 값만 기록에 남깁니다(`sim::Recipe`: 뼈를 따라간 비율, 바깥 방향과 반지름, 첫 뼈 좌표의 오프셋과 속도, 원뿔 안 흔들림의 코사인과 각). `sim::born`은 이제 `rolled`(주사위, 예전 순서 그대로)와 `placed`(포즈) 두 단계라 CPU와 GPU가 같은 식을 씁니다. 매 프레임 `Frame::holds`로 이미터마다 첫 뼈의 회전 행 셋과 앵커 점들을 보내고, `advance`가 그 위에 입자를 놓은 뒤(`placed`) 태어난 때부터 날립니다.
+    - 모델 파티클(2026-12-20): 기록에 모델의 회전 행 셋(`tumble`)과 카드 크기를 두고, 런을 (모양, 블렌드, 칸, 모델)로 나눕니다. 정렬 뒤 컴퓨트 `lay`가 그리기 순서대로 입자마다 `sim::INSTANCE` 19 float 인스턴스(색, 페이드·시드·칸, 가운데, 축 셋: 면 방향 × 회전 × 크기)를 `STORAGE | VERTEX` 버퍼에 쓰고, 기존 `MODEL` 파이프라인이 그 버퍼를 인스턴스로 그립니다. 정점 상한(`sim::MAX_MODEL_VERTICES`)은 CPU와 같습니다.
+    - 확인: `kept_particles_on_their_bones_and_as_models_land_where_the_processor_puts_them`(돌아간 뼈 위 선 모양 카드, 뼈에 묶인 모델과 떠나는 모델: 프로세서 그림과 다른 픽셀 0개).
+    - 첫 프레임, 클립이 바뀔 때, 시간이 뒤로 가거나 0.25초 넘게 건너뛸 때는 처음부터 다시 만듭니다. 다시 만들 때도 탄생을 0.25초씩 나눠 물어서, 프레임마다 이어 온 풀과 같은 입자를 가집니다.
     - 확인: `kept_particles_flown_on_frame_by_frame_land_where_they_would_from_birth`(프레임마다 이어서 날린 그림 = 새로 만든 풀 = 태어난 때부터 날린 그림, 다른 픽셀 0개).
-    - 벤치(`kept`/`flown`/`processor`, CPU 시간): Atziri `fire_spear_01` 0.144 → 0.041 ms, Owl `tornado_start_01` 0.313 → 0.084 ms. Dredgefiend는 입자 대부분(13,500개)이 모델 파티클이고, CrazedCannibalPicts는 모두(3,620개) 뼈에 묶인 이미터라 그대로입니다.
-  - 아직 없는 것: 모델 파티클과 뼈에 묶인 이미터의 상태 풀, 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
+    - 벤치(`kept`/`processor`, CPU `simulate`): Dredgefiend `death_bwd_01` 3.34 → 0.05 ms(대부분 모델 파티클), CrazedCannibalPicts `teleport_01` 1.14 → 0.07 ms(모두 뼈에 묶인 이미터), Atziri `fire_spear_01` 0.138 → 0.045 ms, Owl `tornado_start_01` 0.354 → 0.038 ms. GPU 비행·정렬·인스턴스는 Dredgefiend에서 0.34 ms.
+    - CrazedCannibalPicts는 풀에서 입자가 더 많습니다(약 5,900개, 프로세서는 3,500개). 초당 1,583개에 수명 1–3초인 이미터라 동시에 4,000개가 넘게 살아 있는데, `sim::frame`은 이미터 하나의 탄생을 `MAX_BIRTHS`(3,000)에서 자르고 그때 가장 새로 태어난 것부터 버립니다. 풀은 프레임마다 조금씩 물으므로 자르지 않습니다.
+  - 아직 없는 것: 트레일의 GPU 경로, 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
   - 측정(2026-12-20): `cargo test --release effects_gpu_bench -- --ignored --nocapture`가 실제 몬스터 이펙트를 헤드리스로 1280x720에 120프레임 그리고, 단계마다 CPU 시간과 GPU 타임스탬프(`Profiler`, `TIMESTAMP_QUERY_INSIDE_ENCODERS`)를 냅니다. `BENCH_OBJECTS="경로@클립;…"`로 대상을, `BENCH_SCAN=n`으로 n번째 몬스터마다 입자가 가장 많은 클립을 찾습니다. 텍스처는 읽지 않습니다(흰색), 그래서 채우기 비용은 실제보다 낮게 나옵니다.
     - RTX 3060(Vulkan) 결과:
 
@@ -239,7 +243,7 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
 | 2. 스킨 메시 | `.sm`/`.smd`, `.ast` | GPU 스키닝(뼈 행렬 스토리지 버퍼, 정점별 뼈·가중치), 포즈마다 뼈 행렬만 업로드, CPU 포즈는 필요할 때만(2026-12-19) | 남음: 뼈별 UV·알파 팔레트, 실제 애니메이션으로 화면 확인 | `renderer/skinning.ffx` |
 | 3. 두대드 | `.ao`(애니메이션 오브젝트), `.ddt`, `.dlp` | 오브젝트 하나씩 미리보기, 사본 행렬 인스턴싱, 은신처 `.arm` 두대드를 지면 위에 배치(2026-12-19) | 남음: 움직이는 두대드(한 뼈 버퍼에 오프셋), 부착물·머티리얼 오버라이드, `floats`의 뜻, 은신처 장식, 실제 방으로 화면 확인 | `.ao`의 렌더 컴포넌트, 셰이더 캐시의 인스턴싱 정점 셰이더 |
 | 4. 이펙트 | `.epk`, `.pet`, `.trl` | 카드·모델 파티클, 블렌드 3종, 소프트 파티클, 아지랑이, 조명 받는 이펙트(키·필·하늘, 그림자), `DarkenTex`, 입자별 알베도, UV 스크롤, 선형 HDR 출력(2026-12-19) | 남음: `FXLit_Init`·서브서피스, `UV_Ctrls`·`FX_Ring_Ctrls`·`ChannelToChannel` 변형, 트레일 전용 모듈, 디졸브·왜곡, 실제 이펙트로 화면 확인 | `renderer/particles.ffx`, `trails.ffx` |
-| 5. 파티클 | GPU 파티클 | 탄생·수명 곡선은 CPU, 비행(1/60초 재적분, 컬 노이즈 난류, 지면 튕김)·비토닉 정렬·카드 만들기는 컴퓨트와 정점 셰이더(2026-12-19), 없는 장치는 CPU | 남음: 모델 파티클·트레일도 카드에서, 장면 충돌, 전역 바람장, 게임의 반발 계수 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |
+| 5. 파티클 | GPU 파티클 | 탄생은 CPU, 상태를 가진 풀(뼈에 묶인 이미터와 모델 파티클 포함)·수명 곡선 표·비행(1/60초 적분, 컬 노이즈 난류, 지면 튕김)·비토닉 정렬·카드와 모델 인스턴스는 컴퓨트와 정점 셰이더(2026-12-20), 없는 장치는 CPU | 남음: 트레일도 카드에서, 장면 충돌, 전역 바람장, 게임의 반발 계수 | `nodes/gpuparticles.ffx`, `gputrails.ffx`, `windeffects.ffx` |
 | 6. 레벨 | `.tdt`, `.tgt`, `.tgm`, `.gt`, `.arm` | 은신처 방 하나의 타일 지면과 두대드, `.arm` 데칼의 깊이 투영(2026-12-19) | 남음: 지면 머티리얼 블렌딩(엔진이 만드는 블렌드 아틀라스), 조각 타일(하위 타일 기록 해독), 물, 실제 방으로 화면 확인 | `renderer/ground.ffx`, `grass.ffx`, `water.ffx` |
 | 7. 씬 | 방 하나를 게임처럼 | 지역 `.env`의 방향광·환경 큐브·노출, 깊이로 구한 앰비언트 오클루전, HDR 블룸(2026-12-19) | 남음: 색 보정 표(`post_transform`), 화면 공간 안개, 타일 라이트(점광원), 화면 공간 그림자, DoF·SMAA, 큐브의 `vert_angle`, 노멀 버퍼 | `tiledlightassign`, `screenspace*`, `postprocessuber` |
 | 8. 월드 | `.dgr` 던전 그래프 → 여러 `.arm` 방 | 그래프의 선·높이로 방을 골라 레벨 전체 조립, 셀 메시 인스턴싱, CPU 컬링, 땅 그래프 월드 UV(2026-12-19) | 남음: GI 캐스케이드, 볼류메트릭, 땅 종류별 블렌딩, 레이캐스트 풀, 스트리밍 | `globalillumination*`, `volumetricfx`, `voxelgrid` |
