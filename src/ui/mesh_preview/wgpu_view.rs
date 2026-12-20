@@ -28,6 +28,8 @@ use eframe::egui_wgpu;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+mod graph_draw;
+
 const SHADOW_SIZE: u32 = 2048;
 const KEEP_MESHES: usize = 512;
 const KEEP_MATERIALS: usize = 128;
@@ -615,6 +617,7 @@ impl FlightPipelines {
                 storage_entry(5, compute, false),
                 storage_entry(6, compute, false),
                 storage_entry(7, compute, true),
+                storage_entry(10, compute, false),
             ],
         );
         let lay_layout = layout(
@@ -787,6 +790,10 @@ struct Slot {
     pool_steps: Stream,
     pool_holds: Stream,
     pool_instances: Stream,
+    /// The kept particles as the materials compiled from the game's graphs read them (`graph_draw::RENDER_BYTES` each),
+    /// and each such draw's settings.
+    pool_renders: Stream,
+    graph_settings: Stream,
     pool_settings: wgpu::Buffer,
     /// The full picture's size and the camera's near and far, for laying the half-size effects over it.
     composite_settings: wgpu::Buffer,
@@ -927,6 +934,8 @@ struct Preview {
     drawn: u64,
     materials: Vec<(Arc<Material>, GpuMaterial)>,
     effect_textures: Vec<(Arc<Material>, wgpu::TextureView)>,
+    /// The materials compiled from the game's graphs, made ready to draw as the effects first need them.
+    graphs: Option<graph_draw::Graphs>,
     /// The diffuse and specular cubes of the last areas drawn.
     cubes: Vec<(Arc<Lighting>, [wgpu::TextureView; 2])>,
     slots: Vec<Slot>,
@@ -1535,6 +1544,8 @@ impl Slot {
             pool_steps: Stream::new("preview kept sort", wgpu::BufferUsages::UNIFORM),
             pool_holds: Stream::new("preview kept bones", wgpu::BufferUsages::STORAGE),
             pool_instances: Stream::new("preview kept models", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX),
+            pool_renders: Stream::new("preview kept particles to draw", wgpu::BufferUsages::STORAGE),
+            graph_settings: Stream::new("preview compiled draws", wgpu::BufferUsages::UNIFORM),
             pool_settings: uniform_buffer(device, "preview particle pool", std::mem::size_of::<PoolSettings>() as u64),
             composite_settings: uniform_buffer(device, "preview effects composite", 16),
             pool_known: None,
@@ -1547,7 +1558,7 @@ impl Preview {
         let samples = render::samples(&state.adapter, &[SCENE_FORMAT, DEPTH_FORMAT], SAMPLES);
         let profiler = Profiler::new(&state.device, &state.queue);
         lock(&status).can_measure = profiler.is_some();
-        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0, profiler }
+        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), graphs: None, cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0, profiler }
     }
 
     /// The slot for the next picture of egui's pass `pass`; slots no picture of the last pass used are let go.
@@ -2076,6 +2087,7 @@ impl Preview {
                     let holds = picture.pool_holds.write(device, queue, bytemuck::cast_slice(&pool.holds)).cloned().expect("an emitter at least");
                     let instance_bytes = n * INSTANCE as u64 * 4;
                     let instances = pool.models.then(|| picture.pool_instances.reserve(device, instance_bytes).clone());
+                    let renders = picture.pool_renders.reserve(device, n * graph_draw::RENDER_BYTES).clone();
                     let entries = [
                         picture.pool_settings.as_entire_binding(),
                         bound(&physics, (pool.physics.len() * 4) as u64),
@@ -2086,7 +2098,8 @@ impl Preview {
                         bound(&flights, n * FLIGHT_STRIDE),
                         bound(&holds, (pool.holds.len() * 4) as u64),
                     ];
-                    let entries: Vec<wgpu::BindGroupEntry> = entries.into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect();
+                    let mut entries: Vec<wgpu::BindGroupEntry> = entries.into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect();
+                    entries.push(wgpu::BindGroupEntry { binding: 10, resource: bound(&renders, n * graph_draw::RENDER_BYTES) });
                     let lay_group = instances.as_ref().map(|instances| {
                         let entries = [
                             (0, picture.pool_settings.as_entire_binding()),
@@ -2124,7 +2137,7 @@ impl Preview {
                             pass.dispatch_workgroups(workgroups(pool.slots), 1, 1);
                         }
                     }
-                    Some((flight, particles, flights, order, n, padded_bytes, instances))
+                    Some((flight, particles, flights, order, n, padded_bytes, instances, renders))
                 }
                 _ => None,
             };
@@ -2184,11 +2197,40 @@ impl Preview {
             let flown_group = flown.as_ref().map(|t| (t.0, cards_group(t.0, &t.1, &t.2, &t.3, t.4, t.5)));
             let kept_group = kept.as_ref().map(|t| (t.0, cards_group(t.0, &t.1, &t.2, &t.3, t.4, t.5)));
             let kept_instances = kept.as_ref().and_then(|t| t.6.as_ref());
+            // The kept card runs whose material was compiled from the game's graphs, drawn by it rather than as cards:
+            // by their settings' offset, the material and its group, and where their own settings start.
+            let mut graph_draws: HashMap<u32, (Arc<crate::ui::effects::graph::Built>, wgpu::BindGroup, u32)> = HashMap::new();
+            let mut graph_particles = None;
+            if let Some(k) = kept.as_ref() {
+                let now = effects.pool.as_ref().map_or(effects.time, |p| p.time);
+                let mut bytes: Vec<u8> = Vec::new();
+                for (draw, _, _, at) in &planned {
+                    let Some(shader) = draw.look.shader.as_ref().filter(|_| draw.pooled) else { continue };
+                    let graphs = self.graphs.get_or_insert_with(|| graph_draw::Graphs::new(device, queue, self.samples));
+                    if graphs.material(device, &pipelines.frame_layout, &shader.0).is_err() {
+                        continue;
+                    }
+                    let Some(group) = graphs.group(device, queue, &shader.0, &draw.shader_textures) else { continue };
+                    let offset = bytes.len() as u32;
+                    bytes.resize(bytes.len() + graph_draw::DRAW_STRIDE as usize, 0);
+                    let values = [now, blend_mode(draw) as f32, graph_draw::debug(), draw.first as f32];
+                    bytes[offset as usize..offset as usize + 16].copy_from_slice(bytemuck::cast_slice(&values));
+                    graph_draws.insert(*at, (shader.0.clone(), group, offset));
+                }
+                if let (Some(graphs), Some(buffer)) = (self.graphs.as_ref(), picture.graph_settings.write(device, queue, &bytes).cloned()) {
+                    let entries = [
+                        wgpu::BindGroupEntry { binding: 0, resource: bound(&k.7, k.4 * graph_draw::RENDER_BYTES) },
+                        wgpu::BindGroupEntry { binding: 1, resource: bound(&k.3, k.5) },
+                        wgpu::BindGroupEntry { binding: 2, resource: bound(&buffer, 16) },
+                    ];
+                    graph_particles = Some(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview compiled particles"), layout: &graphs.particles_layout, entries: &entries }));
+                }
+            }
             let inputs = picture.inputs.as_ref().expect("made with the targets");
             let corners = picture.models.as_ref().and_then(|m| m.corners.as_ref());
 
             // The big kept cards first, at half size, to be laid over the picture once the rest are drawn.
-            let low = |d: &gpu::EffectDraw| d.low && d.pooled && d.model.is_none() && d.look.bend.is_none();
+            let low = |d: &gpu::EffectDraw| d.low && d.pooled && d.model.is_none() && d.look.bend.is_none() && d.look.shader.is_none();
             let composite = match &kept_group {
                 Some((flight, cards_group)) if planned.iter().any(|(d, ..)| low(d)) => {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("preview effects at half size"), color_attachments: &[Some(targets.low_attachment())], ..Default::default() });
@@ -2235,6 +2277,34 @@ impl Preview {
                 pass.set_bind_group(0, &picture.frame_group, &[]);
                 pass.set_bind_group(3, inputs, &[]);
                 for (draw, range, group, at) in these {
+                    // Drawn by the material's own compiled shader, when it could be made for this kind of particle.
+                    let compiled = (graph_draws.get(at), graph_particles.as_ref(), self.graphs.as_ref());
+                    if let (Some((built, material_group, offset)), Some(particles), Some(graphs)) = compiled {
+                        if let Some(pipeline) = graphs.pipeline(built, blend_mode(draw), draw.model.is_some()) {
+                            let drawn = match (draw.model, range, kept_instances, corners) {
+                                (None, ..) => true,
+                                (Some(_), Some(_), Some(_), Some(_)) => true,
+                                _ => false,
+                            };
+                            if drawn {
+                                pass.set_pipeline(pipeline);
+                                pass.set_bind_group(1, particles, &[*offset]);
+                                pass.set_bind_group(2, material_group, &[]);
+                                if let (Some(_), Some(range), Some(instances), Some(corners)) = (draw.model, range, kept_instances, corners) {
+                                    pass.set_vertex_buffer(0, corners.slice(..));
+                                    pass.set_vertex_buffer(1, instances.slice((draw.first * INSTANCE * 4) as u64..));
+                                    pass.draw(range.clone(), 0..draw.count as u32);
+                                } else {
+                                    let (first, count) = (draw.first as u32 * 6, draw.count as u32 * 6);
+                                    pass.draw(first..first + count, 0..1);
+                                }
+                                // The next draw's pipeline layout has the other draws' groups again.
+                                pass.set_bind_group(0, &picture.frame_group, &[]);
+                                pass.set_bind_group(3, inputs, &[]);
+                                continue;
+                            }
+                        }
+                    }
                     if draw.pooled && draw.model.is_some() {
                         let (Some(range), Some(instances), Some(corners)) = (range, kept_instances, corners) else { continue };
                         pass.set_pipeline(&pipelines.effects[1][blend_mode(draw)]);
@@ -2354,7 +2424,7 @@ mod tests {
             vertices.extend_from_slice(&[1.0, 0.0, -1.0]);
         }
         assert_eq!(vertices.len(), 6 * VERTEX);
-        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, flown: false, pooled: false, low: false, blend, look, cells: [1.0, 1.0], textures: Vec::new() };
+        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, flown: false, pooled: false, low: false, blend, look, cells: [1.0, 1.0], textures: Vec::new(), shader_textures: Vec::new() };
         EffectScene { vertices, instances: Vec::new(), particles: Vec::new(), physics: Vec::new(), models: Arc::from(Vec::new()), draws: vec![draw], time: 0.0, pool: None }
     }
 
@@ -2563,7 +2633,7 @@ mod tests {
     fn flown(particles: Vec<f32>, accel: [f32; 3], blend: Blend) -> EffectScene {
         let count = particles.len() / PARTICLE;
         let physics = vec![accel[0], accel[1], accel[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let draw = gpu::EffectDraw { first: 0, count, model: None, flown: true, pooled: false, low: false, blend, look: Look { lit: false, ..Look::default() }, cells: [1.0, 1.0], textures: Vec::new() };
+        let draw = gpu::EffectDraw { first: 0, count, model: None, flown: true, pooled: false, low: false, blend, look: Look { lit: false, ..Look::default() }, cells: [1.0, 1.0], textures: Vec::new(), shader_textures: Vec::new() };
         EffectScene { vertices: Vec::new(), instances: Vec::new(), particles, physics, models: Arc::from(Vec::new()), draws: vec![draw], time: 5.0, pool: None }
     }
 

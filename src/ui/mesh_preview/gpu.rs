@@ -44,6 +44,8 @@ pub(super) struct EffectDraw {
     pub look: Look,
     pub cells: [f32; 2],
     pub textures: Vec<Option<Arc<Material>>>,
+    /// The textures the look's compiled shader samples (`Look::shader`), in its order.
+    pub shader_textures: Vec<Option<Arc<Material>>>,
 }
 
 /// The effects for one picture: cards as `effects::sim::VERTEX` floats a vertex, model particles as `INSTANCE` floats each.

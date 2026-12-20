@@ -78,6 +78,23 @@ const INSTANCE: u32 = 19u;
 @group(0) @binding(7) var<storage, read> holds: array<vec4<f32>>;
 @group(0) @binding(8) var<storage, read> order: array<u32>;
 @group(0) @binding(9) var<storage, read_write> instances: array<f32>;
+// Each slot's particle as a material's own compiled shader reads it (`effects::graph::template`'s `RenderParticle`).
+@group(0) @binding(10) var<storage, read_write> renders: array<RenderParticle>;
+
+struct RenderParticle {
+    // xyz where it is, w its share of its life gone.
+    position_phase: vec4<f32>,
+    // xyz its card's half width, half height and depth, w its life in seconds.
+    scale_duration: vec4<f32>,
+    rotation: vec4<f32>,
+    // xyz how fast it goes, w its seed.
+    velocity_seed: vec4<f32>,
+    colour: vec4<f32>,
+    // x its roll, y how it faces, z its emitter's share of its life, w its run.
+    card: vec4<f32>,
+    // x its atlas cell, y its custom data, z its inverse mass, w its size.
+    extra: vec4<f32>,
+}
 
 fn unit_or_up(a: vec3<f32>) -> vec3<f32> {
     let l = length(a);
@@ -195,6 +212,7 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
     if (r.life.x <= 0.0) {
         particles[i] = Particle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, -1.0, EMPTY_RUN));
         flights[i] = Flight(vec4<f32>(0.0), vec4<f32>(0.0));
+        renders[i] = RenderParticle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, EMPTY_RUN), vec4<f32>(0.0));
         return;
     }
     let emitter = u32(r.launch.w + 0.5);
@@ -245,6 +263,16 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     particles[i] = Particle(start, launch, vec4<f32>(half, r.life.z + r.life.w * age, r.shape.w), colour, vec4<f32>(fade, r.shape.z, cell, r.cells.w));
     flights[i] = Flight(vec4<f32>(s.at.xyz, distance(s.at.xyz, settings.eye.xyz)), vec4<f32>(s.velocity.xyz, 0.0));
+    let roll = r.life.z + r.life.w * age;
+    renders[i] = RenderParticle(
+        vec4<f32>(s.at.xyz, f),
+        vec4<f32>(half, half.x, r.life.x),
+        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        vec4<f32>(s.velocity.xyz, r.shape.z),
+        vec4<f32>(colour.rgb, colour.a * fade),
+        vec4<f32>(roll, r.shape.w, 0.0, r.cells.w),
+        vec4<f32>(cell, 0.0, 1.0, size),
+    );
 }
 
 // The `k`th particle in drawing order as an instance of its model: colour, fade, seed and cell, where it is, and the

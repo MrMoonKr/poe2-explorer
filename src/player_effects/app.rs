@@ -602,6 +602,9 @@ impl eframe::App for PlayerEffects {
 }
 
 pub fn run() -> eframe::Result<()> {
+    // Effects are drawn by their own materials, compiled from the game's shader graphs, unless asked not to.
+    let compiled = std::env::var_os("PE_NO_GRAPHS").is_none();
+    crate::ui::effects::graph::ENABLED.store(compiled, std::sync::atomic::Ordering::Relaxed);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]).with_min_inner_size([800.0, 520.0]).with_title("PoE 2 Player Effects"),

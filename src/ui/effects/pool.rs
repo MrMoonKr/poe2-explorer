@@ -128,7 +128,16 @@ fn placing(e: &Emitter) -> f32 {
 }
 
 /// One emitter's look through a life: `SAMPLES` rows of `ROW` floats.
+/// A look drawn by its own compiled shader has its graphs size, colour and fade each particle, so its table keeps only
+/// what the emitter gives; a model emitter's look still draws it when the shader has no model vertex shader.
 fn table(e: &Emitter, look: &Look) -> Vec<f32> {
+    let neutral;
+    let look = if look.shader.as_ref().is_some_and(|s| e.mesh.is_none() || s.0.mesh.is_ok()) {
+        neutral = Look { lit: look.lit, ..Look::default() };
+        &neutral
+    } else {
+        look
+    };
     let mut out = Vec::with_capacity(SAMPLES * ROW);
     for i in 0..SAMPLES {
         let f = i as f32 / (SAMPLES - 1) as f32;

@@ -25,7 +25,8 @@ use std::fmt::Write as _;
 pub const LUT: usize = 128;
 
 /// The stages of each shader in the order they run. A stage may be split further by `_Init`, `_Calc` and `_Final`.
-const VERTEX_STAGES: [&str; 5] = ["VertexInit", "LocalTransform", "WorldTransform", "ProjectionTransform", "VertexOutput"];
+// `Animation` is where the engine poses a skinned vertex, in its own space before it is moved.
+const VERTEX_STAGES: [&str; 6] = ["VertexInit", "Animation", "LocalTransform", "WorldTransform", "ProjectionTransform", "VertexOutput"];
 const PIXEL_STAGES: [&str; 7] = ["PixelInit", "UVSetup", "Texturing", "PreLighting", "Lighting", "FogStage", "PixelOutput"];
 
 /// Where a stage runs and its place in the order: shader, stage, part.
@@ -53,9 +54,9 @@ pub fn phase(shader: Shader, rank: u32) -> &'static str {
     match shader {
         Shader::Vertex => match rank / 10 {
             0 => "graph_vertex_init",
-            1 => "graph_local",
-            2 => "graph_world",
-            3 => "graph_projection",
+            1 | 2 => "graph_local",
+            3 => "graph_world",
+            4 => "graph_projection",
             _ => "graph_vertex_output",
         },
         _ => match rank / 10 {
@@ -587,6 +588,10 @@ fn engine_uniform(u: &super::ffx::Uniform, next: &mut u32) -> String {
 
 /// The group the material's own resources are bound in.
 pub const MATERIAL_GROUP: u32 = 2;
+/// The first location of the values the graphs hand from the vertex to the pixel shader, after the template's own.
+const FIRST_HANDED: usize = 8;
+/// How many such slots there are: every device has 16 locations.
+const HANDED_SLOTS: usize = 16 - FIRST_HANDED;
 
 /// A resource declaration given the next binding of the material's group.
 fn bound(declaration: &str, next: &mut u32) -> String {
@@ -780,13 +785,11 @@ pub fn compose(material: &Material, sources: Sources<'_>, template: &str) -> Res
         };
         placed[i].shader = shader;
     }
-    // Ranks, readers last: a node with no stage of its own runs as soon as what it reads in its own shader is ready.
+    // Ranks, readers last: a node runs in its own stage, or as soon as what it reads in its own shader is ready when it
+    // has none, but never before what it reads (a writer whose value comes from a later stage waits for it).
     for &i in &by_topo {
-        let rank = match placed[i].named {
-            Some((_, r)) => r,
-            None => feeds[i].values().flatten().filter(|f| placed[f.from].shader == placed[i].shader).map(|f| placed[f.from].rank).max().unwrap_or(0),
-        };
-        placed[i].rank = rank;
+        let after = feeds[i].values().flatten().filter(|f| placed[f.from].shader == placed[i].shader).map(|f| placed[f.from].rank).max().unwrap_or(0);
+        placed[i].rank = placed[i].named.map_or(after, |(_, r)| r.max(after));
     }
     let mut order: Vec<usize> = by_topo.clone();
     order.sort_by_key(|&i| (placed[i].shader, placed[i].rank, placed[i].inst, placed[i].topo));
@@ -953,25 +956,46 @@ pub fn compose(material: &Material, sources: Sources<'_>, template: &str) -> Res
         }
     }
 
-    // Values handed over.
+    // Values handed over, packed into as few four-wide slots as fit them: what interpolates apart from what must not
+    // (integers), each slot after the template's own.
     let mut varyings = String::new();
     let mut write_v = String::new();
     let mut read_v = String::new();
-    for (k, (from, port, ty)) in handed.iter().enumerate() {
+    // Each slot: whether it is flat, and how many of its components are taken.
+    let mut slots: Vec<(bool, usize)> = Vec::new();
+    for (from, port, ty) in handed.iter() {
         let g = output_global(*from, port);
-        let base = shape(ty).map_or("float", |s| s.0);
-        let _ = write!(varyings, " [[vk::location({})]] float4 graph_{k} : TEXCOORD{}; ", 16 + k, 16 + k);
-        let packed = match base {
-            "float" | "half" => convert(&g, ty, "float4"),
-            _ => format!("float4(asfloat((uint4)({})))", convert(&g, ty, &typed("uint", 4))),
+        let (base, n) = shape(ty).unwrap_or(("float", 4));
+        let flat = !matches!(base, "float" | "half");
+        let k = match slots.iter().position(|&(f, used)| f == flat && used + n <= 4) {
+            Some(k) => k,
+            None => {
+                slots.push((flat, 0));
+                slots.len() - 1
+            }
         };
-        let _ = write!(write_v, " o.graph_{k} = {packed};");
-        let unpacked = match base {
-            "float" | "half" => convert(&format!("i.graph_{k}"), "float4", ty),
-            _ => convert(&format!("asuint(i.graph_{k})"), "uint4", ty),
-        };
-        let _ = write!(read_v, " {g} = {unpacked};");
+        let at = slots[k].1;
+        slots[k].1 += n;
+        let part = &"xyzw"[at..at + n];
+        if flat {
+            let _ = write!(write_v, " o.graph_{k}.{part} = asfloat({});", convert(&g, ty, &typed("uint", n)));
+            let _ = write!(read_v, " {g} = {};", convert(&format!("asuint(i.graph_{k}.{part})"), &typed("uint", n), ty));
+        } else {
+            let _ = write!(write_v, " o.graph_{k}.{part} = {};", convert(&g, ty, &typed("float", n)));
+            let _ = write!(read_v, " {g} = {};", convert(&format!("i.graph_{k}.{part}"), &typed("float", n), ty));
+        }
     }
+    if slots.len() > HANDED_SLOTS {
+        return Err(Problem::Value(format!("{} slots of values handed to the pixel shader, past the {HANDED_SLOTS} there are", slots.len())));
+    }
+    for (k, (flat, _)) in slots.iter().enumerate() {
+        let at = FIRST_HANDED + k;
+        let qualifier = if *flat { "nointerpolation " } else { "" };
+        let _ = write!(varyings, " [[vk::location({at})]] {qualifier}float4 graph_{k} : TEXCOORD{at}; ");
+    }
+    // Slots written in part are filled, so no component is left undefined.
+    let fills: String = (0..slots.len()).map(|k| format!(" o.graph_{k} = (float4)0;")).collect();
+    write_v = fills + &write_v;
 
     // The shader: the library's own declarations, then the material's.
     let mut seen = HashSet::new();
@@ -1028,7 +1052,7 @@ pub fn compose(material: &Material, sources: Sources<'_>, template: &str) -> Res
         slots: binds.slots,
         textures: binds.textures,
         luts: binds.luts,
-        varyings: handed.len(),
+        varyings: slots.len(),
         blend: material.blend().map(str::to_string),
         unlit: material.unlit(),
         depth_write: material.instances.iter().rev().find_map(|i| i.graph.depth_write),
@@ -1049,6 +1073,8 @@ fn texture_of(p: &Placed<'_>, params: &[Value], binds: &mut Binds) -> Result<Opt
 const PRELUDE: &str = r#"
 #define PLATFORM_PC 0
 #define PLATFORM 0
+#define DX11_UNROLL [unroll]
+#define DX11_UNROLL_N(n) [unroll(n)]
 #define isnan(x) ((asuint(x) & 0x7fffffffu) > 0x7f800000u)
 #define isinf(x) ((asuint(x) & 0x7fffffffu) == 0x7f800000u)
 #define isfinite(x) ((asuint(x) & 0x7f800000u) != 0x7f800000u)
@@ -1087,7 +1113,9 @@ mod tests {
     #[test]
     fn stages_run_in_order_within_and_across_shaders() {
         let r = |s| rank(s).unwrap();
-        assert!(r("VertexInit") < r("LocalTransform_Calc"));
+        assert!(r("VertexInit") < r("Animation") && r("Animation") < r("LocalTransform_Calc"));
+        assert_eq!(phase(Shader::Vertex, r("Animation").1), "graph_local");
+        assert_eq!(phase(Shader::Vertex, r("WorldTransform").1), "graph_world");
         assert!(r("LocalTransform_Calc") < r("LocalTransform"));
         assert!(r("Texturing_Init") < r("Texturing") && r("Texturing") < r("Texturing_Final"));
         assert!(r("PreLighting_Final") < r("FogStage_Calc"));

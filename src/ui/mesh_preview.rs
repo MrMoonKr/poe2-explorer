@@ -1296,23 +1296,21 @@ impl MeshPreview {
         let draws = runs
             .map(|(first, count, model, flown, pooled, low, look_at, blend, cells)| {
                 let look = &shown.looks[look_at];
-                let textures = look
-                    .layers
-                    .iter()
-                    .map(|layer| {
-                        let path = layer.texture.as_ref()?;
-                        match materials.get(path) {
-                            Some(known) => known.clone(),
-                            None => {
-                                if !wanted.contains(path) {
-                                    wanted.push(path.clone());
-                                }
-                                None
+                let mut load = |path: Option<&String>| {
+                    let path = path?;
+                    match materials.get(path) {
+                        Some(known) => known.clone(),
+                        None => {
+                            if !wanted.contains(path) {
+                                wanted.push(path.clone());
                             }
+                            None
                         }
-                    })
-                    .collect();
-                gpu::EffectDraw { first, count, model, flown, pooled, low, blend, look: look.clone(), cells, textures }
+                    }
+                };
+                let textures = look.layers.iter().map(|layer| load(layer.texture.as_ref())).collect();
+                let shader_textures = look.shader.iter().flat_map(|s| s.0.textures.iter()).map(|t| load(t.path.as_ref())).collect();
+                gpu::EffectDraw { first, count, model, flown, pooled, low, blend, look: look.clone(), cells, textures, shader_textures }
             })
             .collect();
         let physics = if flies { shown.frame.physics.clone() } else { Vec::new() };

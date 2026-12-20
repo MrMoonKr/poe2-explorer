@@ -104,6 +104,8 @@ pub struct Look {
     /// Each particle's albedo times a number between the first two, picked by its seed through the game's smoothstep
     /// with the last two as centre and steepness (`PerParticle_AlbedoMulti`).
     pub vary: Option<[f32; 4]>,
+    /// The material compiled from its own graphs, drawn in place of what the fields above make of it.
+    pub shader: Option<super::graph::Shader>,
 }
 
 impl Default for Look {
@@ -137,6 +139,7 @@ impl Default for Look {
             lit: true,
             darken: [1.0; 2],
             vary: None,
+            shader: None,
         }
     }
 }
@@ -687,6 +690,10 @@ impl Look {
                 }
                 look.layers.push(Layer { texture: Some(texture), srgb: true, target: BOTH, ..Layer::plain() });
             }
+        }
+        // Haze bends what is behind it, which the compiled shaders do not take yet.
+        if super::graph::enabled() && look.left_out.is_none() && look.bend.is_none() && !look.chains {
+            look.shader = super::graph::build(path, loader).map(super::graph::Shader);
         }
         Some(look)
     }

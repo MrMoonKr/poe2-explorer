@@ -61,7 +61,8 @@ struct RenderParticle
 [[vk::binding(0, 1)]] StructuredBuffer<RenderParticle> pe_render;
 [[vk::binding(1, 1)]] StructuredBuffer<uint> pe_order;
 
-// Settings of the draw: x the time now.
+// Settings of the draw: x the time now, y its blend (0 alpha, 1 additive, 2 premultiplied, as `effect.wgsl`), z what
+// to show instead of the colour, to look into it (see `ps_main`), w a model draw's first particle in drawing order.
 struct PeDraw { float4 now; };
 [[vk::binding(2, 1)]] cbuffer PeDrawBlock { PeDraw pe_draw; };
 
@@ -114,12 +115,10 @@ struct PeVaryings
 };
 
 #ifdef STAGE_VERTEX
-PeVaryings vs_main(uint vertex_id : SV_VertexID)
+// What the graphs read of a particle before its vertex stages run.
+void PeStartVertex(RenderParticle p, uint index, uint vertex_id)
 {
 	PeEngineValues();
-	uint index = pe_order[vertex_id / 6u];
-	RenderParticle p = pe_render[index];
-	float2 corner = PE_CORNERS[vertex_id % 6u];
 	InitSemanticsData(g_semantics_data);
 	g_random_seed = p.velocity_seed.w;
 	g_particle_id = index;
@@ -137,6 +136,36 @@ PeVaryings vs_main(uint vertex_id : SV_VertexID)
 	ep_ParticlesRender__VertexCustomData = p.extra.y;
 	ep_ParticlesRender__VertexParticleInverseMass = p.extra.z;
 	ep_VertexColor = p.colour;
+}
+
+// The vertex as the pixel shader takes it, once its stages after the world have run.
+PeVaryings PeFinishVertex(RenderParticle p, uint index)
+{
+	graph_world();
+	ep_VertexProjectedPosition = mul(float4(ep_VertexPosition.xyz, 1), scene_view_projection_transform);
+	graph_projection();
+	graph_vertex_output();
+	PeVaryings o;
+	o.position = ep_VertexProjectedPosition;
+	o.world_pos = float4(ep_VertexPosition.xyz, 1);
+	o.uv = float4(ep_VertexUV, ep_VertexUV2);
+	o.color0 = ep_VertexColor;
+	o.normal = float4(ep_VertexNormal, 0);
+	o.tangent = ep_VertexTangent;
+	o.binormal = float4(ep_VertexBinormal, 0);
+	o.particle = float4(ep_ParticlesRender__VertexParticlePhase, ep_ParticlesRender__VertexParticleDuration, ep_ParticlesRender__VertexEmitterPhase, ep_ParticlesRender__VertexCustomData);
+	o.identity = float4(p.velocity_seed.w, asfloat(index), 0, 0);
+	WRITE_VARYINGS(o)
+	return o;
+}
+
+// A card: six corners a particle, in drawing order.
+PeVaryings vs_main(uint vertex_id : SV_VertexID)
+{
+	uint index = pe_order[vertex_id / 6u];
+	RenderParticle p = pe_render[index];
+	float2 corner = PE_CORNERS[vertex_id % 6u];
+	PeStartVertex(p, index, vertex_id);
 	ep_VertexUV = float2(0.5f + 0.5f * corner.x, 0.5f - 0.5f * corner.y);
 	ep_VertexUV2 = ep_VertexUV;
 	ep_VertexNormal = float3(0, 0, 1);
@@ -178,22 +207,49 @@ PeVaryings vs_main(uint vertex_id : SV_VertexID)
 	ep_VertexNormal = normalize(x * ep_VertexNormal.x + y * ep_VertexNormal.y + z * ep_VertexNormal.z);
 	ep_VertexTangent = float4(normalize(x * ep_VertexTangent.x + y * ep_VertexTangent.y + z * ep_VertexTangent.z), ep_VertexTangent.w);
 	ep_VertexBinormal = normalize(x * ep_VertexBinormal.x + y * ep_VertexBinormal.y + z * ep_VertexBinormal.z);
-	graph_world();
-	ep_VertexProjectedPosition = mul(float4(ep_VertexPosition.xyz, 1), scene_view_projection_transform);
-	graph_projection();
-	graph_vertex_output();
-	PeVaryings o;
-	o.position = ep_VertexProjectedPosition;
-	o.world_pos = float4(ep_VertexPosition.xyz, 1);
-	o.uv = float4(ep_VertexUV, ep_VertexUV2);
-	o.color0 = ep_VertexColor;
-	o.normal = float4(ep_VertexNormal, 0);
-	o.tangent = ep_VertexTangent;
-	o.binormal = float4(ep_VertexBinormal, 0);
-	o.particle = float4(ep_ParticlesRender__VertexParticlePhase, ep_ParticlesRender__VertexParticleDuration, ep_ParticlesRender__VertexEmitterPhase, ep_ParticlesRender__VertexCustomData);
-	o.identity = float4(p.velocity_seed.w, asfloat(index), 0, 0);
-	WRITE_VARYINGS(o)
-	return o;
+	return PeFinishVertex(p, index);
+}
+
+// A corner of a particle's model, as the preview lays the models out: the model's corners, and for each particle in
+// drawing order from the draw's first (`pe_draw.now.w`) its centre and the axes it is turned and sized by.
+struct PeMeshCorner
+{
+	[[vk::location(0)]] float3 position : POSITION0;
+	[[vk::location(1)]] float2 uv : TEXCOORD0;
+	[[vk::location(8)]] float3 normal : NORMAL0;
+	[[vk::location(2)]] float4 colour : COLOR0;
+	[[vk::location(3)]] float3 extra : TEXCOORD1;
+	[[vk::location(4)]] float3 centre : TEXCOORD2;
+	[[vk::location(5)]] float3 axis_x : TEXCOORD3;
+	[[vk::location(6)]] float3 axis_y : TEXCOORD4;
+	[[vk::location(7)]] float3 axis_z : TEXCOORD5;
+};
+
+PeVaryings vs_mesh(PeMeshCorner c, uint vertex_id : SV_VertexID, uint instance_id : SV_InstanceID)
+{
+	uint index = pe_order[uint(pe_draw.now.w + 0.5f) + instance_id];
+	RenderParticle p = pe_render[index];
+	PeStartVertex(p, index, vertex_id);
+	ep_VertexUV = c.uv;
+	ep_VertexUV2 = c.uv;
+	ep_VertexNormal = c.normal;
+	float3 side = abs(c.normal.z) < 0.99f ? float3(0, 0, 1) : float3(1, 0, 0);
+	ep_VertexTangent = float4(normalize(cross(side, c.normal)), 1);
+	ep_VertexBinormal = cross(c.normal, ep_VertexTangent.xyz);
+	graph_vertex_init();
+	// The corner in the model's own space, in centimetres.
+	ep_VertexPosition = float4(c.position, 1);
+	graph_local();
+	// Turned, sized and moved as the particle is.
+	float3 local = ep_VertexPosition.xyz;
+	ep_VertexPosition = float4(c.centre + c.axis_x * local.x + c.axis_y * local.y + c.axis_z * local.z, 1);
+	float3 n = ep_VertexNormal;
+	ep_VertexNormal = normalize(c.axis_x * n.x + c.axis_y * n.y + c.axis_z * n.z);
+	float3 t = ep_VertexTangent.xyz;
+	ep_VertexTangent = float4(normalize(c.axis_x * t.x + c.axis_y * t.y + c.axis_z * t.z), ep_VertexTangent.w);
+	float3 b = ep_VertexBinormal;
+	ep_VertexBinormal = normalize(c.axis_x * b.x + c.axis_y * b.y + c.axis_z * b.z);
+	return PeFinishVertex(p, index);
 }
 #endif
 
@@ -229,13 +285,43 @@ float4 ps_main(PeVaryings i) : SV_Target0
 	ep_ParticlesRender__CustomData = i.particle.w;
 	ep_WorldPos = i.world_pos.xyz;
 	ep_UV = i.uv.xy;
+	float4 pe_before = g_surface_data.material.albedo_color;
 	graph_pixel();
+	float4 pe_textured = g_surface_data.material.albedo_color;
 	graph_lighting();
 	float4 albedo = g_surface_data.material.albedo_color;
 	float3 colour = albedo.rgb + g_surface_data.material.emissive_color;
 	g_emission_data.pixel_color = float4(colour, albedo.a);
 	graph_fog();
-	return g_emission_data.pixel_color;
+	// Linear light, kept as it is past 1; the blends as the other effect draws give them.
+	float4 c = g_emission_data.pixel_color;
+	float3 lit = max(c.rgb, 0.0f);
+	float alpha = saturate(c.a);
+	int blend = int(pe_draw.now.y + 0.5f);
+	// z asks for a look at what is drawn: 1 each card flat, 2 its colour as it is, 3 its alpha, 4 its vertex colour,
+	// 5 its albedo before the pixel stages, 6 after them, 7 its alpha after them, 8 its emission after lighting.
+	int debug = int(pe_draw.now.z + 0.5f);
+	if (debug == 4)
+		return float4(i.color0.rgb, 1.0f);
+	if (debug == 5)
+		return float4(pe_before.rgb, 1.0f);
+	if (debug == 6)
+		return float4(pe_textured.rgb, 1.0f);
+	if (debug == 7)
+		return float4(pe_textured.aaa, 1.0f);
+	if (debug == 8)
+		return float4(g_surface_data.material.emissive_color, 1.0f);
+	if (debug == 1)
+		return float4(0.25f, 0.0f, 0.25f, 0.25f);
+	if (debug == 2)
+		return float4(c.rgb, 1.0f);
+	if (debug == 3)
+		return float4(c.aaa, 1.0f);
+	if (blend == 0)
+		return float4(lit, alpha);
+	if (blend == 1)
+		return float4(lit * alpha, 0.0f);
+	return float4(lit * alpha, alpha * 0.4f);
 }
 #endif
 "#;

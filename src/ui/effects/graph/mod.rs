@@ -1,6 +1,8 @@
 //! Effect materials compiled from the game's own shader graphs: each material's `.fxgraph` nodes put together with the
 //! node library the game ships (`shaders/renderer/**/*.ffx`) into one HLSL shader, as the game's shader builder does,
 //! then made into WGSL. The game's code is read from the installed game each time and never kept in this program.
+// The explorer draws effects without compiling them (`ENABLED` stays off there), so some of this is unused in it.
+#![allow(dead_code)]
 
 pub mod compile;
 pub mod compose;
@@ -101,6 +103,92 @@ impl Shaders {
     }
 }
 
+/// A material compiled for drawing particles: its two shaders, what they bind, and the values to bind.
+#[derive(Debug)]
+pub struct Built {
+    pub path: String,
+    pub vertex: String,
+    /// The vertex shader for a model particle, or why there is none.
+    pub mesh: Result<String, String>,
+    pub pixel: String,
+    /// What either shader binds, each once.
+    pub bindings: Vec<compile::Binding>,
+    pub slots: Vec<[u32; 4]>,
+    pub textures: Vec<compose::Texture>,
+    pub luts: Vec<[f32; compose::LUT]>,
+}
+
+/// A look's compiled shader, compared by which one it is.
+#[derive(Debug, Clone)]
+pub struct Shader(pub Arc<Built>);
+
+impl PartialEq for Shader {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Whether materials are compiled as they load, to be drawn by their own shaders where they can be. Off until an app
+/// turns it on, since compiling takes a while for each material.
+pub static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn enabled() -> bool {
+    ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct Cache {
+    shaders: Option<Shaders>,
+    tried: bool,
+    built: HashMap<String, Result<Arc<Built>, String>>,
+}
+
+static CACHE: std::sync::LazyLock<std::sync::Mutex<Cache>> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Cache { shaders: None, tried: false, built: HashMap::new() }));
+
+/// Why the material at `path` is drawn without its own shader, once it was tried.
+pub fn problem(path: &str) -> Option<String> {
+    let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.built.get(&path.to_ascii_lowercase()).and_then(|b| b.as_ref().err().cloned())
+}
+
+/// The material at `path` compiled for drawing particles, once per path for the run of the program; `None` when the
+/// game ships no library or the material does not compile, so its look is drawn as before.
+pub fn build(path: &str, loader: &mut Loader<'_>) -> Option<Arc<Built>> {
+    let key = path.to_ascii_lowercase();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = cache.built.get(&key) {
+        return known.as_ref().ok().cloned();
+    }
+    if !cache.tried {
+        cache.tried = true;
+        cache.shaders = Shaders::load(loader);
+    }
+    let built = match cache.shaders.as_mut() {
+        Some(shaders) => build_with(shaders, path, loader).map(Arc::new),
+        None => Err("the game ships no shader library".to_string()),
+    };
+    if let Err(why) = &built {
+        eprintln!("{path}: not compiled from its graphs: {why}");
+    }
+    cache.built.insert(key, built.clone());
+    built.ok()
+}
+
+fn build_with(shaders: &mut Shaders, path: &str, loader: &mut Loader<'_>) -> Result<Built, String> {
+    let material = shaders.material(path, loader).ok_or("no material")?;
+    let composed = shaders.compose(&material, template::RENDER, loader).map_err(|e| e.to_string())?;
+    let vertex = compile::compile(&composed.hlsl, compile::Stage::Vertex, "vs_main")?;
+    let pixel = compile::compile(&composed.hlsl, compile::Stage::Pixel, "ps_main")?;
+    let mesh = compile::compile(&composed.hlsl, compile::Stage::Vertex, "vs_mesh");
+    let mut bindings = vertex.bindings.clone();
+    for b in pixel.bindings.into_iter().chain(mesh.as_ref().map(|m| m.bindings.clone()).unwrap_or_default()) {
+        if !bindings.iter().any(|v| v.group == b.group && v.binding == b.binding) {
+            bindings.push(b);
+        }
+    }
+    bindings.sort_by_key(|b| (b.group, b.binding));
+    Ok(Built { path: path.to_string(), vertex: vertex.wgsl, mesh: mesh.map(|m| m.wgsl), pixel: pixel.wgsl, bindings, slots: composed.slots, textures: composed.textures, luts: composed.luts })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,8 +205,9 @@ mod tests {
         let mut shaders = Shaders::load(&mut loader).expect("the game's shader library");
         let out = std::env::var("FX_OUT").ok();
         let mut failed = Vec::new();
-        for part in ["head", "ember", "flames", "distortion"] {
-            let path = format!("Art/particles/fire_fireball/tex/projectile/{part}_render.mat");
+        let paths = ["head", "ember", "flames", "distortion"].map(|part| (part.to_string(), format!("Art/particles/fire_fireball/tex/projectile/{part}_render.mat")));
+        let surge = ("surge".to_string(), "Art/particles/spell_surges/MAT/surgeWaveFIRE_Render.mat".to_string());
+        for (part, path) in paths.into_iter().chain([surge]) {
             let material = shaders.material(&path, &mut loader).expect("the material");
             let composed = match shaders.compose(&material, template::RENDER, &mut loader) {
                 Ok(c) => c,
@@ -130,7 +219,7 @@ mod tests {
             if let Some(dir) = &out {
                 std::fs::write(format!("{dir}/{part}.hlsl"), &composed.hlsl).unwrap();
             }
-            for (stage, entry) in [(compile::Stage::Vertex, "vs_main"), (compile::Stage::Pixel, "ps_main")] {
+            for (stage, entry) in [(compile::Stage::Vertex, "vs_main"), (compile::Stage::Vertex, "vs_mesh"), (compile::Stage::Pixel, "ps_main")] {
                 match compile::compile(&composed.hlsl, stage, entry) {
                     Ok(c) => {
                         println!("{part} {entry}: {} lines of WGSL, {} bindings {:?}", c.wgsl.lines().count(), c.bindings.len(), c.bindings.iter().map(|b| (&b.name, b.group, b.binding)).collect::<Vec<_>>());
