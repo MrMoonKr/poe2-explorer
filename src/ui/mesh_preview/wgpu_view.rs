@@ -727,6 +727,90 @@ struct Preview {
     slots: Vec<Slot>,
     pass: u64,
     used: usize,
+    /// Timestamps between the picture's passes, when something asked to measure them and the device can.
+    profiler: Option<Profiler>,
+}
+
+/// At most this many timestamps are taken in one picture.
+const MAX_MARKS: u32 = 32;
+
+/// Timestamps the card writes between the passes of one picture, read back as how long each stretch took.
+/// Only the benchmark turns it on so far; the window's device is made without timestamps.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct Profiler {
+    set: wgpu::QuerySet,
+    resolved: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    names: Vec<&'static str>,
+    /// Nanoseconds a tick.
+    period: f64,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl Profiler {
+    /// The features a device needs to be measured; `None` when the adapter lacks them.
+    pub(super) fn features(adapter: &wgpu::Adapter) -> Option<wgpu::Features> {
+        let wanted = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        adapter.features().contains(wanted).then_some(wanted)
+    }
+
+    pub(super) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        let wanted = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if !device.features().contains(wanted) {
+            return None;
+        }
+        let set = device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("preview timestamps"), ty: wgpu::QueryType::Timestamp, count: MAX_MARKS });
+        let size = MAX_MARKS as u64 * 8;
+        let resolved = device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview timestamps"), size, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor { label: Some("preview timestamps read"), size, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        Some(Self { set, resolved, readback, names: Vec::new(), period: queue.get_timestamp_period() as f64 })
+    }
+
+    /// The card's time when it gets here, named for the stretch that ends here.
+    fn mark(&mut self, encoder: &mut wgpu::CommandEncoder, name: &'static str) {
+        if (self.names.len() as u32) < MAX_MARKS {
+            encoder.write_timestamp(&self.set, self.names.len() as u32);
+            self.names.push(name);
+        }
+    }
+
+    /// Copies the picture's timestamps out, after its last pass.
+    fn finish(&self, encoder: &mut wgpu::CommandEncoder) {
+        let n = self.names.len() as u32;
+        if n > 0 {
+            encoder.resolve_query_set(&self.set, 0..n, &self.resolved, 0);
+            encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, n as u64 * 8);
+        }
+    }
+
+    /// Once the picture's work is done: each stretch's name and milliseconds, and clears the marks for the next picture.
+    pub(super) fn read(&mut self, device: &wgpu::Device) -> Vec<(&'static str, f64)> {
+        let n = self.names.len();
+        if n < 2 {
+            self.names.clear();
+            return Vec::new();
+        }
+        let slice = self.readback.slice(..n as u64 * 8);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let ticks: Vec<u64> = match slice.get_mapped_range() {
+            Ok(range) => bytemuck::cast_slice(&range).to_vec(),
+            Err(_) => Vec::new(),
+        };
+        self.readback.unmap();
+        let out = ticks.windows(2).zip(&self.names[1..]).map(|(t, name)| (*name, t[1].saturating_sub(t[0]) as f64 * self.period / 1e6)).collect();
+        self.names.clear();
+        out
+    }
+}
+
+/// Marks a stretch of the picture's work done, when it is being measured.
+macro_rules! mark {
+    ($profiler:expr, $encoder:expr, $name:literal) => {
+        if let Some(profiler) = $profiler.as_mut() {
+            profiler.mark($encoder, $name);
+        }
+    };
 }
 
 fn uniform_entry(binding: u32, visibility: wgpu::ShaderStages, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
@@ -1190,7 +1274,7 @@ impl Slot {
 impl Preview {
     fn new(state: &egui_wgpu::RenderState, status: Status) -> Self {
         let samples = render::samples(&state.adapter, &[SCENE_FORMAT, DEPTH_FORMAT], SAMPLES);
-        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0 }
+        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0, profiler: None }
     }
 
     /// The slot for the next picture of egui's pass `pass`; slots no picture of the last pass used are let go.
@@ -1486,6 +1570,7 @@ impl Preview {
             }
         };
 
+        mark!(self.profiler, encoder, "begin");
         // Cleared even with no model to cast a shadow, since lit effects read it too.
         if scene.lit {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1511,6 +1596,7 @@ impl Preview {
             }
         }
 
+        mark!(self.profiler, encoder, "shadow");
         let targets = picture.targets.as_ref().expect("the targets were just made");
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1547,6 +1633,7 @@ impl Preview {
             pass.draw(0..3, 0..1);
         }
 
+        mark!(self.profiler, encoder, "models");
         // Decals, over what the picture drew, read from its depth.
         let decal_draws: Vec<_> = scene
             .decals
@@ -1575,6 +1662,7 @@ impl Preview {
             }
         }
 
+        mark!(self.profiler, encoder, "decals");
         // Ambient occlusion from the depth, over what the picture and its decals drew, before the effects (which write no depth).
         if scene.lit && scene.lighting.is_some() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1588,6 +1676,7 @@ impl Preview {
             pass.draw(0..3, 0..1);
         }
 
+        mark!(self.profiler, encoder, "occlusion");
         'effects: {
             let Some(effects) = scene.effects.as_ref().filter(|e| !e.draws.is_empty()) else {
                 break 'effects;
@@ -1664,6 +1753,7 @@ impl Preview {
                 }
                 _ => None,
             };
+            mark!(self.profiler, encoder, "particle flight and sort");
             let card_count = effects.vertices.len() / VERTEX;
             let instance_count = effects.instances.len() / INSTANCE;
             let mut settings = Vec::new();
@@ -1714,6 +1804,9 @@ impl Preview {
 
             // Haze comes last, over a copy of everything drawn before it.
             for bending in [false, true] {
+                if bending {
+                    mark!(self.profiler, encoder, "effects");
+                }
                 let these: Vec<_> = planned.iter().filter(|(d, ..)| d.look.bend.is_some() == bending).collect();
                 if these.is_empty() {
                     continue;
@@ -1759,6 +1852,7 @@ impl Preview {
             }
         }
 
+        mark!(self.profiler, encoder, "haze");
         // The bloom's chain from the finished picture, for `present` to gather.
         if scene.lighting.is_some() {
             if let Some(groups) = picture.bloom_groups.as_ref() {
@@ -1774,6 +1868,10 @@ impl Preview {
                 }
             }
         }
+        mark!(self.profiler, encoder, "bloom");
+        if let Some(profiler) = &self.profiler {
+            profiler.finish(encoder);
+        }
         Ok(())
     }
 }
@@ -1786,9 +1884,14 @@ mod tests {
 
     /// A device of the machine's graphics card, made the way eframe makes the window's.
     fn render_state() -> Option<egui_wgpu::RenderState> {
+        render_state_with(|_| wgpu::Features::empty())
+    }
+
+    /// `render_state`, asking for the features `features` picks from what the adapter has.
+    fn render_state_with(features: impl Fn(&wgpu::Adapter) -> wgpu::Features) -> Option<egui_wgpu::RenderState> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-        let descriptor = wgpu::DeviceDescriptor { required_limits: render::device_limits(&adapter), ..Default::default() };
+        let descriptor = wgpu::DeviceDescriptor { required_features: features(&adapter), required_limits: render::device_limits(&adapter), ..Default::default() };
         let (device, queue) = pollster::block_on(adapter.request_device(&descriptor)).ok()?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let renderer = egui_wgpu::Renderer::new(&device, format, Default::default());
@@ -2456,4 +2559,201 @@ mod tests {
         assert!(differ(&card, &still) > total / 20, "the skinned square did not move");
     }
 
+
+    /// How long one picture of a real object's effects takes, stage by stage, on the processor and on the card.
+    ///
+    /// `cargo test --release effects_gpu_bench -- --ignored --nocapture`; `BENCH_OBJECTS` takes `;`-separated `.ao` paths, each
+    /// with `@clip` to play that clip, and `BENCH_SCAN=n` lists the busiest of every n-th monster instead.
+    #[test]
+    #[ignore = "needs a graphics card and the game"]
+    fn effects_gpu_bench() {
+        use crate::ui::effects::{sim, Shown, When};
+        use crate::ui::mesh_preview::MeshPreview;
+        let Some(state) = render_state_with(|a| Profiler::features(a).unwrap_or_default()) else {
+            eprintln!("no graphics card");
+            return;
+        };
+        let info = state.adapter.get_info();
+        println!("card: {} ({:?}), timestamps: {}", info.name, info.backend, Profiler::features(&state.adapter).is_some());
+        let (reader, steam, index) = crate::parsers::real_install();
+        let fetch = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let mut loader = |p: &str| fetch(p);
+        if std::env::var("BENCH_SCAN").is_ok() {
+            // The monsters whose busiest clip keeps the most particles alive, to measure on.
+            let mut all: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.starts_with("metadata/monsters/") && p.ends_with(".ao")).collect();
+            all.sort();
+            let step = std::env::var("BENCH_SCAN").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+            let mut peaks: Vec<(usize, String, String)> = Vec::new();
+            for path in all.iter().step_by(step) {
+                let Some(object) = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(path, None, &mut loader) else { continue };
+                let (Some(effects), Some(skeleton)) = (&object.effects, &object.skeleton) else { continue };
+                let mut clips: Vec<String> = effects.notes.iter().filter_map(|n| if let When::During { clip, .. } = &n.when { Some(clip.clone()) } else { None }).collect();
+                clips.sort();
+                clips.dedup();
+                let mut best = (0, String::new());
+                for name in clips.iter().map(Some).chain([None]) {
+                    let clip = match name {
+                        Some(n) => skeleton.clips.iter().position(|c| c.name.eq_ignore_ascii_case(n)),
+                        None => (!skeleton.clips.is_empty()).then_some(0),
+                    };
+                    let length = clip.map_or(1.0, |c| skeleton.clips[c].seconds());
+                    let mut poses = sim::Poses::default();
+                    for k in 0..40 {
+                        let clock = sim::Clock { clip, length, looping: true, now: k as f64 * length.max(0.5) as f64 / 20.0 };
+                        let n = sim::frame(effects, skeleton, &clock, &mut poses).particles;
+                        if n > best.0 {
+                            best = (n, clip.map_or("-".to_string(), |c| skeleton.clips[c].name.clone()));
+                        }
+                    }
+                }
+                peaks.push((best.0, path.clone(), best.1));
+            }
+            peaks.sort_by(|a, b| b.0.cmp(&a.0));
+            println!("{} objects with effects scanned", peaks.len());
+            for (n, path, clip) in peaks.iter().take(15) {
+                println!("  {n:>7} particles  {path}  {clip}");
+            }
+            return;
+        }
+        let objects: Vec<String> = std::env::var("BENCH_OBJECTS")
+            .map(|v| v.split(';').map(str::to_string).collect())
+            // The busiest the scan found: thousands of particles, then hundreds.
+            .unwrap_or_else(|_| {
+                ["metadata/monsters/dredgefiend/dredgefiend.ao@death_bwd_01", "metadata/monsters/crazedcannibalpicts/crazedcannibalpicts_female/staff/conquerors/crazedcannibalpicts_female_1.ao@teleport_01", "metadata/monsters/atziri/phase1/atziriphase1clone.ao@fire_spear_01", "metadata/monsters/chaosgodowlboss/chaosgodowlbossminion.ao@tornado_start_01"]
+                    .map(str::to_string)
+                    .to_vec()
+            });
+        let (width, height) = (1280_u32, 720_u32);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+        const WARM: usize = 30;
+        const FRAMES: usize = 120;
+        for asked in &objects {
+            let (path, wanted_clip) = match asked.split_once('@') {
+                Some((p, c)) => (p, Some(c)),
+                None => (asked.as_str(), None),
+            };
+            let Some(object) = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(path, None, &mut loader) else {
+                println!("{path}: could not be loaded");
+                continue;
+            };
+            let (Some(effects), Some(skeleton), Some(mesh)) = (&object.effects, &object.skeleton, &object.mesh) else {
+                println!("{path}: no effects, skeleton or mesh");
+                continue;
+            };
+            // The clip most effects play in, else the first.
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for note in &effects.notes {
+                if let When::During { clip, .. } = &note.when {
+                    *counts.entry(clip.as_str()).or_default() += 1;
+                }
+            }
+            let busiest = wanted_clip.map(str::to_string).or_else(|| counts.into_iter().max_by_key(|(_, n)| *n).map(|(c, _)| c.to_string()));
+            let clip = busiest.and_then(|b| skeleton.clips.iter().position(|c| c.name.eq_ignore_ascii_case(&b))).or((!skeleton.clips.is_empty()).then_some(0));
+            let length = clip.map_or(1.0, |c| skeleton.clips[c].seconds());
+            let (low, high) = skeleton.bind.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), m| (std::array::from_fn(|k| lo[k].min(m[3][k])), std::array::from_fn(|k| hi[k].max(m[3][k]))));
+            let centre: [f32; 3] = std::array::from_fn(|k| (low[k] + high[k]) * 0.5);
+            let radius = (0..3).map(|k| (high[k] - low[k]).powi(2)).sum::<f32>().sqrt().max(100.0) * 0.5;
+            let cam = Camera::orbit(&navigate::Pose::default(), true, centre, radius * 3.0, rect);
+            let draws = vec![Draw { first: 0, count: mesh.indices.len(), material: None, tint: [0.6, 0.6, 0.6], darkest: 0.3, hidden: false }];
+            let clip_name = clip.map_or("-", |c| skeleton.clips[c].name.as_str());
+            println!("\n{path}: clip {clip_name} ({length:.2} s), {} emitters, {} trails, {} triangles of model, {width}x{height}", effects.emitters.len(), effects.trails.len(), mesh.indices.len() / 3);
+            for flies in [true, false] {
+                let mut preview = Preview::new(&state, Status::default());
+                preview.profiler = Profiler::new(&state.device, &state.queue);
+                let mut poses = sim::Poses::default();
+                let mut cpu: Vec<(&'static str, Vec<f64>)> = ["simulate", "cards and births", "scene", "encode and upload", "card wall"].iter().map(|n| (*n, Vec::new())).collect();
+                let mut gpu_times: Vec<(&'static str, Vec<f64>)> = Vec::new();
+                let (mut particles, mut bytes) = (0, 0);
+                let mut sizes: Vec<(usize, usize)> = Vec::new();
+                let (mut most_model_triangles, mut model_instances) = (0, 0);
+                for step in 0..WARM + FRAMES {
+                    let clock = sim::Clock { clip, length, looping: true, now: step as f64 / 60.0 };
+                    let mut timer = std::time::Instant::now();
+                    let mut lap = |at: usize, cpu: &mut Vec<(&'static str, Vec<f64>)>| {
+                        if step >= WARM {
+                            cpu[at].1.push(timer.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        timer = std::time::Instant::now();
+                    };
+                    let frame = sim::frame(effects, skeleton, &clock, &mut poses);
+                    lap(0, &mut cpu);
+                    let shown = Shown { frame: &frame, looks: &effects.looks, meshes: &effects.meshes };
+                    let scene_effects = MeshPreview::effect_scene(&shown, &cam, flies, &crate::ui::mesh_preview::Materials::new(), &mut Vec::new());
+                    lap(1, &mut cpu);
+                    let model_triangles: usize = scene_effects.draws.iter().filter_map(|d| d.model.map(|m| d.count * scene_effects.models.get(m).map_or(0, |m| m.corners.len() / 3))).sum();
+                    if step >= WARM {
+                        most_model_triangles = most_model_triangles.max(model_triangles);
+                        model_instances = model_instances.max(scene_effects.instances.len() / INSTANCE);
+                    }
+                    if step == WARM {
+                        let d = &scene_effects.draws;
+                        println!("    draws: {} flown, {} cards, {} models, {} haze; {} card triangles", d.iter().filter(|d| d.flown).count(), d.iter().filter(|d| !d.flown && d.model.is_none()).count(), d.iter().filter(|d| d.model.is_some()).count(), d.iter().filter(|d| d.look.bend.is_some()).count(), scene_effects.vertices.len() / VERTEX / 3);
+                    }
+                    let sent = (scene_effects.vertices.len() + scene_effects.instances.len() + scene_effects.particles.len() + scene_effects.physics.len()) * 4;
+                    if step >= WARM {
+                        sizes.push((frame.particles, sent));
+                    }
+                    particles = particles.max(frame.particles);
+                    bytes = bytes.max(sent);
+                    let view = gpu::View {
+                        mesh,
+                        positions: &mesh.positions,
+                        normals: &mesh.normals,
+                        tangents: &mesh.tangents,
+                        pose: 1,
+                        draws: draws.clone(),
+                        cam: &cam,
+                        rect,
+                        lit: true,
+                        cull: false,
+                        wireframe: false,
+                        dark: true,
+                        key: super::super::norm([0.3, 0.4, -0.8]),
+                        fill: cam.right,
+                        up: [0.0, 0.0, -1.0],
+                        flat_light: super::super::norm([0.3, 0.4, -0.8]),
+                        centre,
+                        target: centre,
+                        radius,
+                        reach: radius,
+                        z_up: true,
+                        floor: 0.0,
+                        step: 100.0,
+                        line: egui::Color32::GRAY,
+                        effects: Some(scene_effects),
+                        skinning: None,
+                        extras: Vec::new(),
+                        decals: Vec::new(),
+                        lighting: None,
+                    };
+                    let scene = gpu::scene(view, |_| None);
+                    lap(2, &mut cpu);
+                    let mut encoder = state.device.create_command_encoder(&Default::default());
+                    let slot = preview.slot_for(step as u64);
+                    preview.render(&state.device, &state.queue, &mut encoder, slot, [width, height], &scene).unwrap();
+                    state.queue.submit([encoder.finish()]);
+                    lap(3, &mut cpu);
+                    state.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    lap(4, &mut cpu);
+                    let marks = preview.profiler.as_mut().map(|p| p.read(&state.device)).unwrap_or_default();
+                    if step >= WARM {
+                        for (name, ms) in marks {
+                            match gpu_times.iter_mut().find(|(n, _)| *n == name) {
+                                Some((_, list)) => list.push(ms),
+                                None => gpu_times.push((name, vec![ms])),
+                            }
+                        }
+                    }
+                }
+                assert!(lock(&preview.status).failed.is_none(), "{:?}", lock(&preview.status).failed);
+                let stats = |list: &[f64]| (list.iter().sum::<f64>() / list.len().max(1) as f64, list.iter().copied().fold(0.0, f64::max));
+                let mean_particles = sizes.iter().map(|s| s.0).sum::<usize>() / sizes.len().max(1);
+                println!("  {}: {mean_particles} particles on average, {particles} at most; {:.2} MB sent at most a frame; at most {model_instances} model particles of {most_model_triangles} triangles", if flies { "the card flies the particles" } else { "the processor makes the cards" }, bytes as f64 / 1e6);
+                for (name, list) in cpu.iter().map(|(n, l)| (format!("cpu {n}"), l)).chain(gpu_times.iter().map(|(n, l)| (format!("gpu {n}"), l))) {
+                    let (mean, max) = stats(list);
+                    println!("    {name:<34} {mean:>7.3} ms  (max {max:.3})");
+                }
+            }
+        }
+    }
 }

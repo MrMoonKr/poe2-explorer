@@ -175,6 +175,20 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - 컴퓨트나 정점 셰이더의 스토리지 버퍼가 없는 장치(`DownlevelFlags::COMPUTE_SHADERS`, `VERTEX_STORAGE`)에서는 예전처럼 CPU가 카드 정점을 만들고 정렬합니다(`gpu::flies`).
   - 아직 CPU 경로: 모델 파티클과 트레일(리본)은 CPU 닫힌 식 위치를 씁니다. 움직임 방향 카드의 늘어남 길이도 CPU 속도로 정합니다.
   - 아직 없는 것: 게임의 상태를 가진 GPU 파티클(`nodes/gpuparticles.ffx`: 프레임마다 이어서 적분), 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
+  - 측정(2026-12-20): `cargo test --release effects_gpu_bench -- --ignored --nocapture`가 실제 몬스터 이펙트를 헤드리스로 1280x720에 120프레임 그리고, 단계마다 CPU 시간과 GPU 타임스탬프(`Profiler`, `TIMESTAMP_QUERY_INSIDE_ENCODERS`)를 냅니다. `BENCH_OBJECTS="경로@클립;…"`로 대상을, `BENCH_SCAN=n`으로 n번째 몬스터마다 입자가 가장 많은 클립을 찾습니다. 텍스처는 읽지 않습니다(흰색), 그래서 채우기 비용은 실제보다 낮게 나옵니다.
+    - RTX 3060(Vulkan) 결과:
+
+      | 대상 | 입자 | CPU `sim::frame` | GPU 비행+정렬 | GPU 이펙트 그리기 |
+      |---|---|---|---|---|
+      | Dredgefiend `death_bwd_01` | 약 15,000(모델 파티클 1,388개, 삼각형 100만 개) | 3.1 ms | 0.15 ms | 1.4 ms |
+      | CrazedCannibalPicts female `teleport_01` | 약 3,500(카드) | 0.9 ms | 0.18 ms | 1.0 ms |
+      | ChaosGodOwlBossMinion `tornado_start_01` | 약 1,200, 아지랑이 5개 | 0.34 ms | 0.14 ms | 3.4 ms |
+
+    - 결론:
+      - 프로세서 쪽에서 가장 큰 비용은 탄생과 수명 곡선 계산입니다(입자당 약 0.2 µs).
+      - 태어난 때부터 다시 적분하는 GPU 비행은 15,000개에서도 0.15 ms라 병목이 아닙니다.
+      - GPU 쪽은 입자 수보다 화면을 덮는 넓이(채우기)가 지배합니다.
+      - 카드를 GPU가 만들면 보내는 양이 2.5–3.6배 줄어듭니다(최대 1 MB/프레임 안팎).
 - 데칼(6단계, 2026-12-19)은 그림의 깊이로 투영합니다([decal.wgsl](src/render/shaders/decal.wgsl)).
   - 데칼마다 상자(단위 정육면체 → 월드 행렬)를 인스턴스 하나로 보냅니다(`gpu::DECAL` 32 float: 축 셋과 가운데, 월드 → 상자 역행 셋, 아틀라스 조각의 uv). 정점 셰이더가 `vertex_index`로 정육면체 36개 정점을 만듭니다.
   - 상자의 먼 면만 그립니다. 프래그먼트에서 `front_facing`으로 고르고(상자 축이 거울상이면 반대), 깊이 비교는 항상 통과입니다. 그래서 카메라가 상자 안에 있어도 픽셀마다 한 번씩만 덮습니다.
