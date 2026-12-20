@@ -129,11 +129,21 @@ struct Use {
     when: When,
     socket: Option<String>,
     offset: [f32; 3],
+    /// For an object, the one animation of its own it plays, lower case; `None` plays every one.
+    clip: Option<String>,
 }
 
 impl Use {
     fn new(patterns: String, path: String, when: When) -> Self {
-        Self { patterns, path, when, socket: None, offset: [0.0; 3] }
+        Self { patterns, path, when, socket: None, offset: [0.0; 3], clip: None }
+    }
+}
+
+/// Whether an effect an object plays at `when` belongs to the object's animation `clip`, or to every animation when no one is named.
+fn in_clip(clip: Option<&str>, when: &When) -> bool {
+    match (clip, when) {
+        (None, _) | (_, When::Always) => true,
+        (Some(clip), When::During { clip: own, .. }) => own.eq_ignore_ascii_case(clip),
     }
 }
 
@@ -239,7 +249,18 @@ impl Wiring {
         let Some(path) = event.get("filename").and_then(Value::as_str).filter(|p| p.to_ascii_lowercase().ends_with(".ao")) else { return };
         let bone = ["/from/parent_bone", "/from/socket", "/from/bone"].iter().find_map(|at| event.pointer(at).and_then(Value::as_str)).unwrap_or("<root>");
         let offset = event.pointer("/offset/translation").and_then(Value::as_array).map(|a| std::array::from_fn(|i| a.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32)).unwrap_or([0.0; 3]);
-        self.uses.push(Use { offset, ..Use::new(bone.to_string(), path.to_string(), during(clip, event)) });
+        let animation = event.get("animation").and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_ascii_lowercase);
+        self.uses.push(Use { offset, clip: animation, ..Use::new(bone.to_string(), path.to_string(), during(clip, event)) });
+    }
+
+    /// An object the clip leaves in the world, as a muzzle flash is: drawn where the body stands when it is made, at its `offset` along the ground and `height` above it, and moving with the body after, as nothing here keeps it in place.
+    fn spawn(&mut self, clip: &str, event: &Value) {
+        let Some(path) = ["ao_type", "filename"].iter().find_map(|k| event.get(*k).and_then(Value::as_str)).filter(|p| p.to_ascii_lowercase().ends_with(".ao")) else { return };
+        let along = |i: usize| event.pointer(&format!("/offset/{}", i)).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let height = event.get("height").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let animation = event.get("animation").and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_ascii_lowercase);
+        // Up is -Z.
+        self.uses.push(Use { offset: [along(0), along(1), -height], clip: animation, ..Use::new("<root>".to_string(), path.to_string(), during(clip, event)) });
     }
 
     /// The effects the timelines of `clips`, as `(clip, timeline)`, play.
@@ -249,6 +270,7 @@ impl Wiring {
                 match event.get("type").and_then(Value::as_str) {
                     Some("ParticleEffectEventType" | "TrailsEffectEventType" | "EffectPackEventType") => self.effect(clip, event),
                     Some("AttachedAnimatedObjectEventType") => self.attach(clip, event),
+                    Some("AnimatedObjectEventType") => self.spawn(clip, event),
                     _ => {}
                 }
             }
@@ -516,8 +538,8 @@ impl Effects {
                 if objects <= MAX_OBJECTS {
                     // An object put on a bone plays what it carries at that bone, its own bones not being loaded.
                     let docs = crate::ui::animated_object_viewer::chain(&path, library.loader);
-                    for inner in Wiring::of(&docs, library.loader).uses {
-                        queue.push(Use { path: inner.path, when: within(&u.when, &inner.when), ..u.clone() });
+                    for inner in Wiring::of(&docs, library.loader).uses.into_iter().filter(|inner| in_clip(u.clip.as_deref(), &inner.when)) {
+                        queue.push(Use { path: inner.path, when: within(&u.when, &inner.when), clip: inner.clip, ..u.clone() });
                     }
                 }
                 continue;
@@ -780,5 +802,27 @@ mod tests {
         unhandled.sort_by_key(|p| std::cmp::Reverse(p.1));
         println!("   unhandled modules: {}", unhandled.iter().take(30).map(|(n, c)| format!("{} x{}", n, c)).collect::<Vec<_>>().join(", "));
         assert!(drawn * 2 >= notes, "only {} of {} effect files drew", drawn, notes);
+    }
+
+    #[test]
+    fn an_object_plays_only_the_animation_its_event_names_and_one_left_in_the_world_stands_where_the_body_does() {
+        let mut wiring = Wiring::default();
+        let timeline = timeline::Timeline::document(r#"version 2
+{ "animations": [ { "name": "cast", "client_events": [
+    { "id": 1, "type": "AttachedAnimatedObjectEventType", "time": 0.0, "end_time": 0.5, "filename": "Metadata/E/core.ao", "animation": "core_Lightning_01", "from": { "parent_bone": "L_hand_FX" } },
+    { "id": 2, "type": "AnimatedObjectEventType", "time": 0.5, "ao_type": "Metadata/E/muzzle.ao", "animation": "muzzle_Lightning_01", "offset": [8.5, -95.0], "height": 140.0 }
+] } ] }"#).unwrap();
+        let mut loader = |_: &str| Some(format!("version 2\n{}", timeline).into_bytes());
+        let read = std::sync::Arc::new(timeline::Timeline::read("t.atl", &mut loader).unwrap());
+        wiring.timelines(&[("cast".to_string(), read)]);
+        assert_eq!(wiring.uses.len(), 2);
+        assert_eq!((wiring.uses[0].patterns.as_str(), wiring.uses[0].clip.as_deref()), ("L_hand_FX", Some("core_lightning_01")));
+        assert_eq!((wiring.uses[1].patterns.as_str(), wiring.uses[1].offset, wiring.uses[1].clip.as_deref()), ("<root>", [8.5, -95.0, -140.0], Some("muzzle_lightning_01")));
+        assert_eq!(wiring.uses[1].when, When::During { clip: "cast".to_string(), start: 0.5, end: None });
+        let fire = When::During { clip: "core_fire_01".to_string(), start: 0.0, end: None };
+        let lightning = When::During { clip: "core_lightning_01".to_string(), start: 0.0, end: None };
+        assert!(in_clip(Some("core_lightning_01"), &lightning) && in_clip(Some("core_lightning_01"), &When::Always));
+        assert!(!in_clip(Some("core_lightning_01"), &fire));
+        assert!(in_clip(None, &fire));
     }
 }

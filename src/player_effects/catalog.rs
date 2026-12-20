@@ -147,6 +147,8 @@ mod tests {
             for s in scene.object.iter().flat_map(|o| o.sources.iter()).filter(|s| matches!(s.role, "main hand" | "off hand")) {
                 println!("     {} {} {:?}", s.role, s.path, s.problem);
             }
+            let spawned = scene.object.as_ref().and_then(|o| o.effects.as_ref()).map_or(0, |e| e.notes.iter().filter(|n| n.on == "<root>" && n.drawn > 0).count());
+            println!("     {} effect files drawn at the root, as objects left in the world are", spawned);
             let notes: Vec<_> = scene.object.as_ref().and_then(|o| o.effects.as_ref()).map(|e| e.notes.iter().filter(|n| matches!(n.when, When::During { .. })).collect()).unwrap_or_default();
             played += !scene.played.is_empty() as usize;
             timed += notes.len();

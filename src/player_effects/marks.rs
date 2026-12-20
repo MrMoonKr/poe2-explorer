@@ -7,11 +7,12 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Whether a timeline event puts an effect the viewer draws on the body: a particle, a trail, an effect pack, or an object hung on a bone.
+/// Whether a timeline event makes an effect the viewer draws: a particle, a trail, an effect pack, an object hung on a bone, or one left in the world.
 pub fn is_effect(event: &Value) -> bool {
     match event.get("type").and_then(Value::as_str) {
         Some("ParticleEffectEventType" | "TrailsEffectEventType" | "EffectPackEventType") => true,
         Some("AttachedAnimatedObjectEventType") => event.get("filename").and_then(Value::as_str).is_some_and(|f| f.to_ascii_lowercase().ends_with(".ao")),
+        Some("AnimatedObjectEventType") => ["ao_type", "filename"].iter().filter_map(|k| event.get(*k).and_then(Value::as_str)).any(|f| f.to_ascii_lowercase().ends_with(".ao")),
         _ => false,
     }
 }
@@ -68,6 +69,7 @@ mod tests {
         assert!(is_effect(&event("AttachedAnimatedObjectEventType", "Metadata/E/core.ao")));
         assert!(!is_effect(&event("SoundEventType", "a.ogg")));
         assert!(!is_effect(&event("AttachedAnimatedObjectEventType", "")));
+        assert!(is_effect(&serde_json::json!({ "type": "AnimatedObjectEventType", "ao_type": "Metadata/E/muzzleFlash.ao" })));
     }
 
     #[test]
