@@ -140,6 +140,7 @@ fn sample<const N: usize, const K: usize>(keys: &[[f32; K]], frame: f32) -> Opti
     }
 }
 
+#[derive(Clone)]
 struct Track {
     bone: usize,
     scales: Vec<[f32; 4]>,
@@ -157,6 +158,7 @@ impl Track {
     }
 }
 
+#[derive(Clone)]
 pub struct Clip {
     pub name: String,
     pub fps: f32,
@@ -251,6 +253,36 @@ impl Skeleton {
 
     pub fn len(&self) -> usize {
         self.names.len()
+    }
+
+    /// Adds clip `name` playing what clip `of` plays, as a timeline's view of another clip does; `false` when there is no clip `of`, or one is named `name` already.
+    pub fn alias_clip(&mut self, name: &str, of: &str) -> bool {
+        if self.clips.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+            return false;
+        }
+        let Some(clip) = self.clips.iter().find(|c| c.name.eq_ignore_ascii_case(of)) else { return false };
+        let alias = Clip { name: name.to_string(), ..clip.clone() };
+        self.clips.push(alias);
+        true
+    }
+
+    /// Takes the clips of `other`, a skeleton of the same rig, that this one lacks: each track moves the bone of the same name here, and tracks of bones this one does not have are dropped. Returns how many clips came.
+    pub fn borrow_clips(&mut self, other: &Skeleton) -> usize {
+        let bone: Vec<Option<usize>> = other.names.iter().map(|n| self.names.iter().position(|m| m.eq_ignore_ascii_case(n))).collect();
+        let first = self.clips.len();
+        let mut taken: Vec<Option<usize>> = vec![None; other.clips.len()];
+        for (i, clip) in other.clips.iter().enumerate() {
+            if self.clips.iter().any(|c| c.name.eq_ignore_ascii_case(&clip.name)) {
+                continue;
+            }
+            let tracks = clip.tracks.iter().filter_map(|t| bone[t.bone].map(|b| Track { bone: b, ..t.clone() })).collect();
+            taken[i] = Some(self.clips.len());
+            self.clips.push(Clip { name: clip.name.clone(), fps: clip.fps, frames: clip.frames, base: clip.base, tracks });
+        }
+        for clip in &mut self.clips[first..] {
+            clip.base = clip.base.and_then(|b| taken[b]);
+        }
+        self.clips.len() - first
     }
 
     pub fn is_empty(&self) -> bool {
@@ -408,6 +440,23 @@ mod tests {
         assert_eq!(sample::<3, 4>(&keys, -3.0), Some([0.0, 0.0, 0.0]));
         assert_eq!(sample::<3, 4>(&keys, 99.0), Some([10.0, 20.0, 30.0]));
         assert_eq!(sample::<3, 4>(&[], 1.0), None);
+    }
+
+    #[test]
+    fn borrowed_clips_move_the_bones_of_the_same_name() {
+        // The other rig keeps the hip third, so its track keys bone 2.
+        let lift = track(2, Vec::new(), vec![[0.0, 0.0, 0.0, -100.0], [10.0, 0.0, 0.0, -150.0]]);
+        let mut own = Skeleton::from_ast(&leg(vec![animation("idle", "", Vec::new())]));
+        let mut other = leg(vec![animation("idle", "", Vec::new()), animation("lift", "", vec![lift])]);
+        (other.bones[1].name, other.bones[2].name) = ("knee".into(), "hip".into());
+        let other = Skeleton::from_ast(&other);
+        assert_eq!(own.borrow_clips(&other), 1);
+        assert_eq!(own.clips[1].name, "lift");
+        assert_eq!(own.clips[1].tracks[0].bone, 1, "the track keys the hip, wherever the other rig keeps it");
+        assert_eq!(own.borrow_clips(&other), 0, "a clip it already has is not taken twice");
+        assert!(own.alias_clip("lift_fast", "LIFT"));
+        assert_eq!((own.clips[2].name.as_str(), own.clips[2].frames, own.clips[2].tracks.len()), ("lift_fast", 10.0, 1));
+        assert!(!own.alias_clip("lift_fast", "lift") && !own.alias_clip("x", "none"));
     }
 
     #[test]

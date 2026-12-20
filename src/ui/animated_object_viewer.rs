@@ -3,6 +3,7 @@
 use crate::parsers::model::pose::{Skeleton, IDENTITY};
 use crate::parsers::object_dsl::{self, Component, ObjectFile};
 use crate::ui::effects::sim::{self, Clock, Poses};
+use crate::ui::effects::timeline::Timeline;
 use crate::ui::effects::{Effects, Held, Shown, Socket, When};
 use crate::ui::links;
 use std::collections::HashMap;
@@ -34,8 +35,15 @@ pub struct AnimatedObject {
     rest: Option<([f32; 3], [f32; 3])>,
 }
 
-/// What a monster variety carries: its id, and each item as `(role, socket, file)`.
-pub type Carried = (String, Vec<(&'static str, String, String)>);
+/// What the monster varieties drawn with an object say about it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Carried {
+    /// The first variety that carries anything, and each item as `(role, socket, file)`; no id when none does.
+    pub variety: Option<String>,
+    pub items: Vec<(&'static str, String, String)>,
+    /// The action files of every variety drawn with it, which name the timelines its clips play.
+    pub acts: Vec<String>,
+}
 
 /// What an object's components ask for, with each ancestor's laid down before its child's.
 #[derive(Default, Debug, PartialEq)]
@@ -276,7 +284,7 @@ fn hang(skeleton: &mut Skeleton, sockets: &[Socket], at: &str, path: &str, loade
     Ok((part, Some(Hung { at: at.to_string(), name, docs, skeleton: own, first: socket + 1, blade })))
 }
 
-/// What each monster carries, by the objects it is drawn with, lower case: the first variety drawn with an object that carries anything.
+/// What each monster carries, by the objects it is drawn with, lower case: the first variety drawn with an object that carries anything, and every variety's action files.
 pub fn carried_items(source: &dyn crate::dat::relational::FileSource, schema: &crate::dat::schema::Schema, is_poe2: bool) -> HashMap<String, Carried> {
     let tables = crate::dat::relational::RelationalReader::new(source, schema, is_poe2);
     let (Some(varieties), Some(visuals)) = (tables.table("MonsterVarieties"), tables.table("ItemVisualIdentity")) else { return HashMap::new() };
@@ -301,11 +309,20 @@ pub fn carried_items(source: &dyn crate::dat::relational::FileSource, schema: &c
                 key.and_then(file).map(|f| (*role, socket.to_string(), f))
             })
             .collect();
-        if items.is_empty() {
+        let acts = row.list_str("ACTFiles");
+        if items.is_empty() && acts.is_empty() {
             continue;
         }
         for object in row.list_str("AOFiles") {
-            out.entry(object.to_ascii_lowercase()).or_insert_with(|| (row.id().to_string(), items.clone()));
+            let known = out.entry(object.to_ascii_lowercase()).or_default();
+            if known.variety.is_none() && !items.is_empty() {
+                (known.variety, known.items) = (Some(row.id().to_string()), items.clone());
+            }
+            for act in &acts {
+                if !known.acts.iter().any(|a| a.eq_ignore_ascii_case(act)) {
+                    known.acts.push(act.to_string());
+                }
+            }
         }
     }
     out
@@ -349,6 +366,62 @@ fn bone_links(skeleton: &Skeleton) -> Vec<(usize, usize)> {
     skeleton.parents.iter().enumerate().filter_map(|(child, parent)| parent.map(|p| (p, child))).collect()
 }
 
+/// At most this many skeletons are read for the clips timelines name and the object lacks.
+const MAX_TIMELINE_RIGS: usize = 24;
+
+/// The clips the object plays with a timeline, each with its timeline, from the action files of its monster varieties, else from the `.act` beside it of the same name.
+///
+/// A clip the object's own skeleton lacks is taken from the skeleton the timeline names, the same rig with the clips that go with it.
+fn timelines(path: &str, carried: Option<&Carried>, skeleton: &mut Skeleton, sources: &mut Vec<Source>, loader: &mut Loader<'_>) -> Vec<(String, std::sync::Arc<Timeline>)> {
+    let mut acts: Vec<String> = carried.map(|c| c.acts.clone()).unwrap_or_default();
+    if acts.is_empty() {
+        if let Some((stem, _)) = path.rsplit_once('.') {
+            acts.push(format!("{}.act", stem));
+        }
+    }
+    let named = crate::ui::effects::timeline::clips_with_timelines(&acts, loader);
+    let has = |skeleton: &Skeleton, pattern: &str| skeleton.clips.iter().any(|c| crate::ui::effects::matches(pattern, &c.name));
+    let mut read: Vec<(String, Option<std::sync::Arc<Timeline>>)> = Vec::new();
+    let mut rigs: Vec<String> = Vec::new();
+    for (pattern, file) in &named {
+        let file = links::normalize(file);
+        let at = match read.iter().position(|(f, _)| f.eq_ignore_ascii_case(&file)) {
+            Some(at) => at,
+            None => {
+                let timeline = Timeline::read(&file, loader).map(std::sync::Arc::new);
+                sources.push(Source { role: "timeline", path: file.clone(), problem: timeline.is_none().then(|| "could not be read".to_string()) });
+                read.push((file, timeline));
+                read.len() - 1
+            }
+        };
+        let Some(rig) = read[at].1.as_ref().and_then(|t| t.skeleton.clone()) else { continue };
+        if has(skeleton, pattern) || rigs.len() >= MAX_TIMELINE_RIGS || rigs.iter().any(|r| r.eq_ignore_ascii_case(&rig)) {
+            continue;
+        }
+        let taken = read_skeleton(&rig, loader).map(|other| skeleton.borrow_clips(&other));
+        sources.push(Source { role: "timeline clips", path: rig.clone(), problem: taken.err() });
+        rigs.push(rig);
+    }
+    // A clip the timeline views as another is that other clip under the name the action plays.
+    for (pattern, file) in &named {
+        let Some(timeline) = read.iter().find(|(f, _)| f.eq_ignore_ascii_case(&links::normalize(file))).and_then(|(_, t)| t.as_ref()) else { continue };
+        if let Some(of) = timeline.viewed(pattern).filter(|_| !pattern.contains('*')) {
+            skeleton.alias_clip(pattern, of);
+        }
+    }
+    // A clip plays the first timeline that names it: a stance for one item or skill names it again with its own.
+    let mut out: Vec<(String, std::sync::Arc<Timeline>)> = Vec::new();
+    for (pattern, file) in &named {
+        let Some(timeline) = read.iter().find(|(f, _)| f.eq_ignore_ascii_case(&links::normalize(file))).and_then(|(_, t)| t.clone()) else { continue };
+        for clip in skeleton.clips.iter().filter(|c| crate::ui::effects::matches(pattern, &c.name)) {
+            if !out.iter().any(|(c, _)| c.eq_ignore_ascii_case(&clip.name)) {
+                out.push((clip.name.clone(), timeline.clone()));
+            }
+        }
+    }
+    out
+}
+
 impl AnimatedObject {
     /// The object at `path` as the client would draw it, holding what its files and its monster variety hang on it; `None` when it names no skeleton and no mesh.
     pub fn load_carrying(path: &str, carried: Option<&Carried>, loader: &mut Loader<'_>) -> Option<Self> {
@@ -374,7 +447,7 @@ impl AnimatedObject {
         let mut hung = Vec::new();
         if let Some(skeleton) = skeleton.as_mut() {
             let attached = recipe.attached.iter().map(|(at, item)| ("attached", at.clone(), item.clone()));
-            let items = carried.into_iter().flat_map(|(_, items)| items.iter().cloned());
+            let items = carried.into_iter().flat_map(|c| c.items.iter().cloned());
             for (role, at, item) in attached.chain(items) {
                 let item = links::normalize(&item);
                 match hang(skeleton, &recipe.sockets, &at, &item, loader) {
@@ -391,15 +464,16 @@ impl AnimatedObject {
                 }
             }
         }
+        let timelines = skeleton.as_mut().map(|s| timelines(path, carried, s, &mut sources, loader)).unwrap_or_default();
         let links = skeleton.as_ref().map(bone_links).unwrap_or_default();
         let held: Vec<Held> = hung.iter().map(|h| Held { at: h.at.clone(), name: h.name.clone(), docs: &h.docs, skeleton: &h.skeleton, first: h.first, blade: h.blade }).collect();
-        let effects = skeleton.as_ref().map(|s| Effects::load(&docs, s, &held, loader)).filter(|e| !e.is_empty());
+        let effects = skeleton.as_ref().map(|s| Effects::load(&docs, &timelines, s, &held, loader)).filter(|e| !e.is_empty());
         let rest = match (&mesh, &skeleton) {
             (Some(m), Some(s)) if m.is_skinned() => bounds(&m.posed(&s.skinning(&s.bind)).positions),
             (Some(m), _) => Some((m.min, m.max)),
             _ => None,
         };
-        Some(Self { sources, skeleton, mesh, hidden: (recipe.hide, hidden), links, effects, variety: carried.map(|(id, _)| id.clone()), rest })
+        Some(Self { sources, skeleton, mesh, hidden: (recipe.hide, hidden), links, effects, variety: carried.and_then(|c| c.variety.clone()), rest })
     }
 
     /// A bare skeleton, played on its bones.
@@ -836,7 +910,7 @@ mod tests {
             stretch.push((moved / length.max(1e-9), f.path.clone()));
         }
         stretch.sort_by(|a, b| b.0.total_cmp(&a.0));
-        println!("{} objects: {} drawn with a skeleton, {} animated, {} holding something; {} varieties carry items", tried, drawn, animated, holding, carried.len());
+        println!("{} objects: {} drawn with a skeleton, {} animated, {} holding something; {} varieties carry items", tried, drawn, animated, holding, carried.values().filter(|c| c.variety.is_some()).count());
         for p in problems.iter().take(10) {
             println!("   problem {}", p);
         }

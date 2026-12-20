@@ -3,6 +3,7 @@
 pub mod look;
 pub mod sim;
 pub mod spec;
+pub mod timeline;
 
 use crate::parsers::effects::{self as files, PackEntry};
 use crate::parsers::model::pose::Skeleton;
@@ -207,15 +208,18 @@ impl Wiring {
         for animation in animations {
             let Some(clip) = animation.get("name").and_then(Value::as_str) else { continue };
             for event in animation.get("events").and_then(Value::as_array).into_iter().flatten() {
-                let Some(path) = event.get("filename").and_then(Value::as_str).filter(|p| is_effect(p)) else { continue };
-                let number = |k: &str| event.get(k).and_then(Value::as_f64).map(|n| n as f32);
-                let when = When::During { clip: clip.to_ascii_lowercase(), start: number("time").unwrap_or(0.0), end: number("end_time") };
-                let mut patterns: Vec<String> = event.get("bone_group").and_then(Value::as_str).map(str::to_string).into_iter().collect();
-                patterns.extend(event.get("bone_groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(str::to_string)));
-                let socket = event.get("bone_name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-                self.uses.push(Use { socket, ..Use::new(patterns.join(" "), path.to_string(), when) });
+                self.effect(clip, event);
             }
         }
+    }
+
+    /// A particle, trail or pack event of clip `clip`.
+    fn effect(&mut self, clip: &str, event: &Value) {
+        let Some(path) = event.get("filename").and_then(Value::as_str).filter(|p| is_effect(p)) else { return };
+        let mut patterns: Vec<String> = event.get("bone_group").and_then(Value::as_str).map(str::to_string).into_iter().collect();
+        patterns.extend(event.get("bone_groups").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.as_str().map(str::to_string)));
+        let socket = event.get("bone_name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        self.uses.push(Use { socket, ..Use::new(patterns.join(" "), path.to_string(), during(clip, event)) });
     }
 
     /// Objects a clip puts on a bone for a while, such as a glow on the chest as the monster dies.
@@ -223,15 +227,36 @@ impl Wiring {
         for animation in animations {
             let Some(clip) = animation.get("name").and_then(Value::as_str) else { continue };
             for event in animation.get("events").and_then(Value::as_array).into_iter().flatten() {
-                let Some(path) = event.get("filename").and_then(Value::as_str).filter(|p| p.to_ascii_lowercase().ends_with(".ao")) else { continue };
-                let number = |k: &str| event.get(k).and_then(Value::as_f64).map(|n| n as f32);
-                let bone = ["/from/parent_bone", "/from/socket", "/from/bone"].iter().find_map(|at| event.pointer(at).and_then(Value::as_str)).unwrap_or("<root>");
-                let offset = event.pointer("/offset/translation").and_then(Value::as_array).map(|a| std::array::from_fn(|i| a.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32)).unwrap_or([0.0; 3]);
-                let when = When::During { clip: clip.to_ascii_lowercase(), start: number("time").unwrap_or(0.0), end: number("end_time") };
-                self.uses.push(Use { offset, ..Use::new(bone.to_string(), path.to_string(), when) });
+                self.attach(clip, event);
             }
         }
     }
+
+    fn attach(&mut self, clip: &str, event: &Value) {
+        let Some(path) = event.get("filename").and_then(Value::as_str).filter(|p| p.to_ascii_lowercase().ends_with(".ao")) else { return };
+        let bone = ["/from/parent_bone", "/from/socket", "/from/bone"].iter().find_map(|at| event.pointer(at).and_then(Value::as_str)).unwrap_or("<root>");
+        let offset = event.pointer("/offset/translation").and_then(Value::as_array).map(|a| std::array::from_fn(|i| a.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32)).unwrap_or([0.0; 3]);
+        self.uses.push(Use { offset, ..Use::new(bone.to_string(), path.to_string(), during(clip, event)) });
+    }
+
+    /// The effects the timelines of `clips`, as `(clip, timeline)`, play.
+    fn timelines(&mut self, clips: &[(String, std::sync::Arc<timeline::Timeline>)]) {
+        for (clip, timeline) in clips {
+            for event in timeline.events(clip) {
+                match event.get("type").and_then(Value::as_str) {
+                    Some("ParticleEffectEventType" | "TrailsEffectEventType" | "EffectPackEventType") => self.effect(clip, event),
+                    Some("AttachedAnimatedObjectEventType") => self.attach(clip, event),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// From an event's `time` into clip `clip` until its `end_time`.
+fn during(clip: &str, event: &Value) -> When {
+    let number = |k: &str| event.get(k).and_then(Value::as_f64).map(|n| n as f32);
+    When::During { clip: clip.to_ascii_lowercase(), start: number("time").unwrap_or(0.0), end: number("end_time") }
 }
 
 fn is_effect(path: &str) -> bool {
@@ -249,7 +274,7 @@ fn within(outer: &When, inner: &When) -> When {
 }
 
 /// A bone-group pattern: `*` stands for any run of letters, and case is ignored.
-fn matches(pattern: &str, name: &str) -> bool {
+pub(crate) fn matches(pattern: &str, name: &str) -> bool {
     fn go(p: &[u8], n: &[u8]) -> bool {
         match p.split_first() {
             None => n.is_empty(),
@@ -422,9 +447,10 @@ impl Library<'_, '_> {
 }
 
 impl Effects {
-    /// The effects of an object whose files, ancestors first, are `docs`, and of what it holds, played on `skeleton`, which carries the held objects' bones after its own.
-    pub fn load(docs: &[(String, ObjectFile)], skeleton: &Skeleton, held: &[Held], loader: &mut Loader<'_>) -> Self {
-        let wirings: Vec<Wiring> = std::iter::once(docs).chain(held.iter().map(|h| h.docs)).map(|d| Wiring::of(d, loader)).collect();
+    /// The effects of an object whose files, ancestors first, are `docs`, of the timelines its clips play, as `(clip, timeline)`, and of what it holds, played on `skeleton`, which carries the held objects' bones after its own.
+    pub fn load(docs: &[(String, ObjectFile)], timelines: &[(String, std::sync::Arc<timeline::Timeline>)], skeleton: &Skeleton, held: &[Held], loader: &mut Loader<'_>) -> Self {
+        let mut wirings: Vec<Wiring> = std::iter::once(docs).chain(held.iter().map(|h| h.docs)).map(|d| Wiring::of(d, loader)).collect();
+        wirings[0].timelines(timelines);
         let mut targets = vec![Target { resolver: Resolver { skeleton, wiring: &wirings[0] }, first: 0, at: None, name: None, blade: None }];
         targets.extend(held.iter().zip(&wirings[1..]).map(|(h, wiring)| Target {
             resolver: Resolver { skeleton: h.skeleton, wiring },
@@ -636,6 +662,49 @@ mod tests {
         let inner = When::During { clip: "animate".to_string(), start: 0.25, end: None };
         assert_eq!(within(&outer, &inner), When::During { clip: "death".to_string(), start: 1.75, end: Some(3.0) });
         assert_eq!(within(&When::Always, &inner), When::Always);
+    }
+
+    /// `cargo test --release timelines_real_data -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn timelines_real_data() {
+        use crate::ui::animated_object_viewer::AnimatedObject;
+        let (reader, steam, index) = crate::parsers::real_install();
+        let fetch = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let mut loader = |p: &str| fetch(p);
+        let schema: crate::dat::schema::Schema = serde_json::from_str(&std::fs::read_to_string(crate::settings::AppSettings::get_app_data_dir().join("schema.min.json")).expect("schema.min.json (run the app once first)")).unwrap();
+        let carried = crate::ui::animated_object_viewer::carried_items(&fetch, &schema, crate::settings::AppSettings::load().game.is_poe2());
+        // The clone and a spirit vessel name their own timelines; the players' rig names hundreds.
+        let vessel = carried.iter().find(|(_, c)| c.acts.iter().any(|a| a.to_ascii_lowercase().ends_with("spiritvessel.act"))).map(|(p, _)| p.clone());
+        let picked: Vec<String> = ["metadata/monsters/companions/chayulaclone/monkclone.ao".to_string()].into_iter().chain(vessel).chain(["metadata/characters/character.ao".to_string()]).collect();
+        let (mut with_timeline, mut timed, mut timed_drawn) = (0, 0, 0);
+        let started = std::time::Instant::now();
+        let mut slowest = (0.0_f64, String::new());
+        for (i, path) in picked.iter().enumerate() {
+            let timer = std::time::Instant::now();
+            let Some(object) = AnimatedObject::load_carrying(path, carried.get(path), &mut loader) else { continue };
+            if timer.elapsed().as_secs_f64() > slowest.0 {
+                slowest = (timer.elapsed().as_secs_f64(), path.clone());
+            }
+            println!("{path}: {} clips, {} timelines, {} skeletons lent clips, {:.1} s", object.skeleton.as_ref().map_or(0, |s| s.clips.len()), object.sources.iter().filter(|s| s.role == "timeline").count(), object.sources.iter().filter(|s| s.role == "timeline clips" && s.problem.is_none()).count(), timer.elapsed().as_secs_f64());
+            let timelines: Vec<&str> = object.sources.iter().filter(|s| s.role == "timeline").map(|s| s.path.as_str()).collect();
+            with_timeline += !timelines.is_empty() as usize;
+            let Some(effects) = &object.effects else { continue };
+            let clipped: Vec<&Note> = effects.notes.iter().filter(|n| matches!(n.when, When::During { .. })).collect();
+            timed += clipped.len();
+            timed_drawn += clipped.iter().filter(|n| n.drawn > 0).count();
+            if i == 0 {
+                let clips: Vec<&str> = object.skeleton.iter().flat_map(|s| s.clips.iter().map(|c| c.name.as_str())).collect();
+                println!("chayula clone: timelines {:?}, clips {:?}", timelines, clips);
+                for n in &clipped {
+                    println!("   {} on {} {:?} drawn {} {:?}", n.path, n.on, n.when, n.drawn, n.problem);
+                }
+                assert!(clips.contains(&"mercenary_emerge_unarmed_01"), "the clone does not take its emerge clip from the timeline's skeleton");
+                assert!(clips.contains(&"mercenary_death_unarmed_01"), "the clone's death, a view of its despawn, is not played");
+                assert!(clipped.iter().any(|n| matches!(&n.when, When::During { clip, .. } if clip == "mercenary_emerge_unarmed_01")), "the clone's emerge plays no effect");
+            }
+        }
+        println!("{} of {} objects read a timeline; {} of {} clip effect files drawn; {:.1} s, slowest {:.2} s {}", with_timeline, picked.len(), timed_drawn, timed, started.elapsed().as_secs_f64(), slowest.0, slowest.1);
     }
 
     /// `cargo test --release effects_real_data -- --ignored --nocapture`
