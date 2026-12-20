@@ -74,6 +74,8 @@ pub struct ContentView {
     animated_objects: Vec<(u64, AnimatedSlot)>,
     /// Hideouts and tiles built in 3D, by path hash, newest last.
     hideouts: Vec<(u64, HideoutSlot)>,
+    /// Each open hideout's effects as they play.
+    scene_plays: HashMap<u64, crate::ui::hideout_viewer::ScenePlay>,
     /// Hideout files the user switched from the 3D view to their JSON.
     hideout_json_view: std::collections::HashSet<u64>,
     /// What monsters carry, read from the tables once for an index and game.
@@ -204,6 +206,7 @@ impl Default for ContentView {
             skinned_mesh_cache: HashMap::new(),
             animated_objects: Vec::new(),
             hideouts: Vec::new(),
+            scene_plays: HashMap::new(),
             hideout_json_view: std::collections::HashSet::new(),
             carried: Default::default(),
             animation_state: HashMap::new(),
@@ -2422,7 +2425,8 @@ impl ContentView {
         self.hideouts.push((hash, HideoutSlot::Loading(rx)));
         // A hideout's ground runs to millions of triangles, so only the last two opened are kept.
         while self.hideouts.len() > 2 {
-            self.hideouts.remove(0);
+            let (old, _) = self.hideouts.remove(0);
+            self.scene_plays.remove(&old);
         }
     }
 
@@ -2461,7 +2465,8 @@ impl ContentView {
         };
         let state = self.mesh_view_state.entry(hash).or_insert_with(crate::ui::mesh_preview::MeshPreviewState::looking_down);
         let mut wanted = Vec::new();
-        let opened = crate::ui::hideout_viewer::HideoutViewer::show(ui, hash, &hideout, state, &self.mesh_textures.cache, &mut wanted);
+        let play = self.scene_plays.entry(hash).or_default();
+        let opened = crate::ui::hideout_viewer::HideoutViewer::show(ui, hash, &hideout, play, state, &self.mesh_textures.cache, &mut wanted);
         self.ensure_mesh_textures(reader, index, wanted);
         if let Some(p) = opened {
             self.open_path(index, &p);

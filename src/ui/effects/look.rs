@@ -529,7 +529,9 @@ impl Look {
                     let k = if g.has("- Intensity") { g.float("- Intensity") } else { 1.0 };
                     look.tint = std::array::from_fn(|i| look.tint[i] * hue[i] * boost[i] * k);
                 }
-                "luminancealpha" => look.luminance_alpha = true,
+                // The smoothstep variants ship as empty graphs, with nothing to say where their step lies: their
+                // alpha is taken from the brightness as the plain module takes it.
+                "luminancealpha" | "luminancealphasmoothstep" | "luminancealphasmoothstep2" | "flipbookrandompick_luminancealphasmoothstep2" => look.luminance_alpha = true,
                 "alpha_trailphase_mask" => {
                     look.alpha_life = g.curve("00. Alpha Curve");
                     look.erosion = g.float("01. Erosion Intensity");
@@ -723,6 +725,15 @@ mod tests {
         assert!((ramp[RAMP - 1][0] - 10.0).abs() < 1e-3 && (ramp[RAMP - 1][2] - 5.0).abs() < 1e-3);
         assert_eq!(ramp[0], [0.0; 3]);
         assert_eq!(look.skipped, vec!["warp_tunnel".to_string()]);
+    }
+
+    #[test]
+    fn a_smoke_whose_alpha_is_its_brightness_is_not_drawn_as_an_opaque_card() {
+        for name in ["luminancealpha", "luminancealphasmoothstep", "luminancealphasmoothstep2"] {
+            let look = Look::from_instances(&[instance(name, "{}")]);
+            assert!(look.luminance_alpha, "{name}");
+            assert!(look.skipped.is_empty(), "{name}: {:?}", look.skipped);
+        }
     }
 
     #[test]

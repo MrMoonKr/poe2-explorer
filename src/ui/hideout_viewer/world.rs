@@ -5,7 +5,7 @@
 //! sides and how high each corner stands, so a named node takes a room of its tag and every other cell the room whose
 //! sides and corners match the lines through it. Lines that raise the ground (a ledge) raise the corners on their right.
 
-use super::{counted, edge_name, edges_meet, file_name, lay, text_of, Bent, Candidate, Decals, Doodads, DoodadSet, Files, FillRoom, Hideout, Kit, Lie, Meshes, Placement, Terrain, TILE};
+use super::{counted, edge_name, edges_meet, file_name, lay, text_of, Bent, Candidate, Decals, Doodads, DoodadSet, Files, FillRoom, Hideout, Kit, Lie, Meshes, Placement, SceneEffects, Terrain, TILE};
 use crate::parsers::arm::{ArmFile, Slot};
 use crate::parsers::level::DgrGraph;
 use crate::parsers::model::pose::Mat4;
@@ -692,6 +692,7 @@ impl Hideout {
         level.left_out.extend(notes);
         let extent = grid.size.map(|c| (c as u32 * pitch + overlap) as i64);
         level.build_rooms(&rooms, &laid, &kit, files, pitch, extent, &terrain);
+        level.effects = SceneEffects::gather(&level.doodads);
         level
     }
 
@@ -743,7 +744,7 @@ impl Hideout {
             }
             // A bent cell keeps its own name after the path, to tell it from the cell lying level.
             let path = name.split('|').next().unwrap_or(&name).to_string();
-            sets.push(DoodadSet { path, mesh, placed });
+            sets.push(DoodadSet { path, mesh, placed, effects: None });
         }
         sets.sort_by(|a, b| a.path.cmp(&b.path));
         if !sets.is_empty() {

@@ -183,6 +183,20 @@ impl Wiring {
         wiring
     }
 
+    /// Each run of a mesh's points as a group of sockets on the first bone, after the groups the files name, which win.
+    fn points(&mut self, points: &[(String, Vec<[f32; 3]>)], skeleton: &Skeleton) {
+        let Some(first) = skeleton.bind.first() else { return };
+        let into_bone = crate::parsers::model::pose::inverse(first);
+        for (name, run) in points {
+            if self.groups.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let names: Vec<String> = (0..run.len()).map(|i| format!("{name} point {i}")).collect();
+            self.sockets.extend(names.iter().zip(run).map(|(n, p)| (n.clone(), String::new(), crate::parsers::model::pose::apply(&into_bone, *p))));
+            self.groups.push((name.clone(), names));
+        }
+    }
+
     fn read(&mut self, components: &[&Component]) {
         for component in components {
             match component.name.as_str() {
@@ -473,9 +487,11 @@ impl Library<'_, '_> {
 
 impl Effects {
     /// The effects of an object whose files, ancestors first, are `docs`, of the timelines its clips play, as `(clip, timeline)`, and of what it holds, played on `skeleton`, which carries the held objects' bones after its own.
-    pub fn load(docs: &[(String, ObjectFile)], timelines: &[(String, std::sync::Arc<timeline::Timeline>)], skeleton: &Skeleton, held: &[Held], loader: &mut Loader<'_>) -> Self {
+    /// `points` are the runs of points its fixed meshes name, in the model's space, which effects may play on as on a group.
+    pub fn load(docs: &[(String, ObjectFile)], timelines: &[(String, std::sync::Arc<timeline::Timeline>)], skeleton: &Skeleton, held: &[Held], points: &[(String, Vec<[f32; 3]>)], loader: &mut Loader<'_>) -> Self {
         let mut wirings: Vec<Wiring> = std::iter::once(docs).chain(held.iter().map(|h| h.docs)).map(|d| Wiring::of(d, loader)).collect();
         wirings[0].timelines(timelines);
+        wirings[0].points(points, skeleton);
         let mut targets = vec![Target { resolver: Resolver { skeleton, wiring: &wirings[0] }, first: 0, at: None, name: None, blade: None }];
         targets.extend(held.iter().zip(&wirings[1..]).map(|(h, wiring)| Target {
             resolver: Resolver { skeleton: h.skeleton, wiring },
@@ -645,6 +661,17 @@ mod tests {
         assert_eq!(names(resolver.anchors("bone-Head_Attachment")), vec![("Head_Attachment".into(), vec![(2, [1.0, 0.0, 0.0])])]);
         assert_eq!(names(resolver.anchors("aux_spot")), vec![("aux_spot".into(), vec![(0, [0.0, 50.0, 0.0])])]);
         assert!(resolver.anchors("bone-tail_*").is_empty());
+    }
+
+    #[test]
+    fn a_still_models_points_play_as_a_group_on_its_bone_unless_the_files_name_the_group() {
+        let skeleton = crate::ui::animated_object_viewer::still_skeleton();
+        let mut wiring = Wiring::default();
+        wiring.groups.push(("named".to_string(), vec!["<root>".to_string()]));
+        wiring.points(&[("emit_01".to_string(), vec![[1.0, 2.0, 3.0], [1.0, 2.0, 9.0]]), ("named".to_string(), vec![[5.0; 3]])], &skeleton);
+        let resolver = Resolver { skeleton: &skeleton, wiring: &wiring };
+        assert_eq!(resolver.anchors("emit_01"), vec![("emit_01".to_string(), Anchor { bones: vec![(0, [1.0, 2.0, 3.0]), (0, [1.0, 2.0, 9.0])] })]);
+        assert_eq!(resolver.anchors("named"), vec![("named".to_string(), Anchor { bones: vec![(0, [0.0; 3])] })]);
     }
 
     #[test]

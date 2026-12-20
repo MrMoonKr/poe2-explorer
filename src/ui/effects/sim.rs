@@ -46,7 +46,8 @@ pub struct Poses {
 
 impl Poses {
     pub(super) fn at(&mut self, skeleton: &Skeleton, clock: &Clock, t: f64) -> Arc<Vec<Mat4>> {
-        let tick = (t * TICKS).round() as i64;
+        // With no clip the bones keep the bind pose, the same at every moment: one copy does for all.
+        let tick = if clock.clip.is_some() { (t * TICKS).round() as i64 } else { 0 };
         self.known
             .entry((clock.clip, tick))
             .or_insert_with(|| {
@@ -66,7 +67,7 @@ impl Poses {
     fn forget(&mut self, clock: &Clock, keep: f64) {
         let now = (clock.now * TICKS) as i64;
         let (from, to) = (now - (keep * TICKS) as i64 - 2, now + 2);
-        self.known.retain(|(clip, tick), _| *clip == clock.clip && (from..=to).contains(tick));
+        self.known.retain(|(clip, tick), _| *clip == clock.clip && (clip.is_none() || (from..=to).contains(tick)));
     }
 }
 

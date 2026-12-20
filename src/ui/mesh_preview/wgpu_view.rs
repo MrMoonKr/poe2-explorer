@@ -3612,4 +3612,134 @@ mod tests {
         assert!(latest.iter().any(|(name, _)| *name == "models"), "{latest:?}");
         assert!(latest.iter().all(|(_, ms)| (0.0..1000.0).contains(ms)), "{latest:?}");
     }
+
+    /// A real scene's doodad effects play as the hideout view plays them, every copy at its place: seen from near the
+    /// first copy that plays any, the picture with them differs from the one without, and what the card spends on them
+    /// is printed. Into `%TEMP%\ggpk_wgpu_scene_effects*.png`; `SCENE` picks another `.hideout` or `.dgr`.
+    #[test]
+    #[ignore = "needs a graphics card and the game files"]
+    fn a_real_scenes_doodad_effects_draw() {
+        use crate::ui::effects::{pool::Pool, sim, Shown};
+        use crate::ui::mesh_preview::MeshPreview;
+        let Some(state) = render_state_with(|a| Profiler::features(a).unwrap_or_default()) else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let (reader, steam, index) = crate::parsers::real_install();
+        let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_ref(), steam.as_ref());
+        let schema: Option<crate::dat::schema::Schema> = std::fs::read_to_string(crate::settings::AppSettings::get_app_data_dir().join("schema.min.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let files = crate::ui::hideout_viewer::Files { one: &one, many: &many, schema: schema.as_ref() };
+        let path = std::env::var("SCENE").unwrap_or_else(|_| "metadata/terrain/hideouts/prison/decoration.hideout".to_string());
+        let hideout = if path.ends_with(".dgr") { crate::ui::hideout_viewer::Hideout::level(&path, &files) } else { crate::ui::hideout_viewer::Hideout::load(&path, &files) };
+        let ground = hideout.ground.as_ref().expect("the scene has ground");
+        let effects = hideout.effects.as_ref().expect("the scene's doodads play effects");
+        println!("{path}: {} emitters and {} trails on {} copies of {} models", effects.effects.emitters.len(), effects.effects.trails.len(), effects.copies, effects.models);
+        // Near the first copy that plays, a little above it and looking down at it.
+        let bone = effects.effects.emitters.first().and_then(|e| e.anchor.bones.first()).map_or(0, |b| b.0);
+        let spot = [0, 1, 2].map(|k| effects.skeleton.bind[bone][3][k]);
+        let (width, height) = (1280u32, 720u32);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+        let pose = navigate::Pose { yaw: 0.785, pitch: 0.6, zoom: 1.0, focus: spot };
+        let cam = Camera::orbit(&pose, true, spot, 700.0, rect);
+        let clock = |step: usize| sim::Clock { clip: None, length: 0.0, looping: false, now: 10.0 + step as f64 / 60.0 };
+        // The textures the scene and its effects sample, as the window would load them.
+        let mut wanted: Vec<String> = ground.materials.iter().flatten().cloned().collect();
+        wanted.extend(hideout.ground_sets.iter().chain(&hideout.doodads).flat_map(|d| d.mesh.materials.iter().flatten().cloned()));
+        let mut poses = sim::Poses::default();
+        let frame = sim::frame(&effects.effects, &effects.skeleton, &clock(0), &mut poses);
+        MeshPreview::effect_scene(&Shown { frame: &frame, looks: &effects.effects.looks, meshes: &effects.effects.meshes, pool: None }, &cam, false, &crate::ui::mesh_preview::Materials::new(), &mut wanted);
+        wanted.sort();
+        wanted.dedup();
+        let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
+        let draws: Vec<Draw> = ground
+            .shapes
+            .iter()
+            .enumerate()
+            .map(|(i, (_, start, count))| {
+                let material = ground.materials.get(i).cloned().flatten().and_then(|m| materials.get(&m).cloned().flatten());
+                let (tint, darkest) = super::super::surface_tint(material.as_ref().is_some_and(|m| m.colour.is_some()), true, super::super::shape_color(i, true));
+                Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest }
+            })
+            .collect();
+        let view = |effects: Option<gpu::EffectScene>| {
+            let mut asked = Vec::new();
+            let key = hideout.lighting.as_ref().map_or_else(|| super::super::norm([0.3, 0.4, -0.85]), |l| l.env.toward_light());
+            gpu::scene(
+                gpu::View {
+                    mesh: ground,
+                    positions: &ground.positions,
+                    normals: &ground.normals,
+                    tangents: &ground.tangents,
+                    pose: 1,
+                    draws: draws.clone(),
+                    cam: &cam,
+                    rect,
+                    lit: true,
+                    cull: false,
+                    wireframe: false,
+                    dark: true,
+                    key,
+                    fill: cam.right,
+                    up: [0.0, 0.0, -1.0],
+                    flat_light: key,
+                    centre: spot,
+                    target: spot,
+                    radius: 700.0,
+                    reach: 7000.0,
+                    z_up: true,
+                    floor: f32::NAN,
+                    step: 1.0,
+                    line: egui::Color32::GRAY,
+                    effects,
+                    skinning: None,
+                    extras: hideout.ground_sets.iter().chain(&hideout.doodads).map(|d| gpu::Extra { mesh: &d.mesh, draws: super::super::extra_draws(&d.mesh, true, true, true, &materials, &mut asked), placed: &d.placed }).collect(),
+                    decals: super::super::decal_draws(&hideout.decals, true, &materials, &mut asked),
+                    lighting: hideout.lighting.clone(),
+                },
+                |_| None,
+            )
+        };
+        let without = capture(&state, &view(None), [width, height], "scene_effects_off");
+        // A second of pictures, the pool kept from one to the next as the window keeps it.
+        let mut preview = Preview::new(&state, Status::default());
+        lock(&preview.status).measure = true;
+        let mut pool = Pool::new(&effects.effects);
+        let mut times: Vec<(&'static str, Vec<f64>)> = Vec::new();
+        let (mut cpu, mut particles) = (Vec::new(), 0);
+        const FRAMES: usize = 60;
+        let mut with = Vec::new();
+        for step in 0..=FRAMES {
+            let started = std::time::Instant::now();
+            let left = sim::frame_without(&effects.effects, &effects.skeleton, &clock(step), &mut poses, &pool.kept);
+            let kept = pool.update(&effects.effects, &effects.skeleton, &clock(step), &mut poses);
+            let shown = Shown { frame: &left, looks: &effects.effects.looks, meshes: &effects.effects.meshes, pool: Some(&kept) };
+            let scene = view(Some(MeshPreview::effect_scene(&shown, &cam, true, &materials, &mut Vec::new())));
+            cpu.push(started.elapsed().as_secs_f64() * 1000.0);
+            particles = particles.max(left.particles + kept.runs.iter().map(|r| r.count).sum::<usize>());
+            if step == FRAMES {
+                with = capture_on(&state, &mut preview, &scene, [width, height], "scene_effects_on");
+                break;
+            }
+            let mut encoder = state.device.create_command_encoder(&Default::default());
+            let slot = preview.slot_for(step as u64);
+            preview.render(&state.device, &state.queue, &mut encoder, slot, [width, height], &scene).unwrap();
+            state.queue.submit([encoder.finish()]);
+            state.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            for (name, ms) in preview.profiler.as_mut().map(|p| p.read(&state.device)).unwrap_or_default() {
+                match times.iter_mut().find(|(n, _)| *n == name) {
+                    Some((_, list)) => list.push(ms),
+                    None => times.push((name, vec![ms])),
+                }
+            }
+        }
+        let mean = |list: &[f64]| list.iter().sum::<f64>() / list.len().max(1) as f64;
+        println!("{particles} particles at most; the processor: {:.2} ms a picture (effects and the scene's description)", mean(&cpu[1..]));
+        for (name, list) in &times {
+            println!("    {name:<20} {:.3} ms", mean(list));
+        }
+        let changed = without.as_chunks::<4>().0.iter().zip(with.as_chunks::<4>().0).filter(|(a, b)| (0..3).any(|k| a[k].abs_diff(b[k]) > 24)).count();
+        println!("{changed} pixels changed by the effects");
+        assert!(changed > 200, "the effects change only {changed} pixels");
+    }
 }

@@ -23,6 +23,8 @@ pub struct Source {
 pub struct AnimatedObject {
     pub sources: Vec<Source>,
     pub skeleton: Option<Skeleton>,
+    /// The skeleton is no file's but a lone bone at the origin, which a still model is given to hang things from.
+    pub stand_in: bool,
     pub mesh: Option<MeshData>,
     /// Shapes a `SkinMesh` hides, and how many of them the skins had.
     pub hidden: (Vec<String>, usize),
@@ -157,9 +159,13 @@ fn recipe(path: &str, loader: &mut Loader<'_>) -> (Recipe, Vec<(String, ObjectFi
     (recipe, docs)
 }
 
-/// The skins and fixed meshes as one mesh, less the shapes the recipe hides, and how many shapes went.
-fn assemble(recipe: &Recipe, sources: &mut Vec<Source>, loader: &mut Loader<'_>) -> (Option<MeshData>, usize) {
+/// Named runs of points a fixed mesh keeps, in the model's space.
+pub(crate) type Points = Vec<(String, Vec<[f32; 3]>)>;
+
+/// The skins and fixed meshes as one mesh, less the shapes the recipe hides, how many shapes went, and the points the fixed meshes name.
+fn assemble(recipe: &Recipe, sources: &mut Vec<Source>, loader: &mut Loader<'_>) -> (Option<MeshData>, usize, Points) {
     let mut mesh: Option<MeshData> = None;
+    let mut points = Points::new();
     let mut add = |part: Result<MeshData, String>, role: &'static str, path: String, sources: &mut Vec<Source>| {
         sources.push(Source { role, path, problem: part.as_ref().err().cloned() });
         if let Ok(part) = part {
@@ -175,10 +181,14 @@ fn assemble(recipe: &Recipe, sources: &mut Vec<Source>, loader: &mut Loader<'_>)
     }
     for fixed in &recipe.fixed {
         let path = links::normalize(fixed);
-        add(read_mesh(&path, loader), "fixed mesh", path, sources);
+        let read = read_fixed(&path, loader).map(|(part, named)| {
+            points.extend(named);
+            part
+        });
+        add(read, "fixed mesh", path, sources);
     }
     let hidden = mesh.as_mut().map_or(0, |m| m.hide_shapes(&recipe.hide));
-    (mesh, hidden)
+    (mesh, hidden, points)
 }
 
 /// Where something is hung: a bone and an offset into its space, or the model's origin for `<root>`.
@@ -261,7 +271,7 @@ fn hang(skeleton: &mut Skeleton, sockets: &[Socket], at: &str, path: &str, loade
         Some(p) => read_skeleton(&links::normalize(p), loader).map_err(|e| format!("has a skeleton that {}", e))?,
         None => Skeleton::default(),
     };
-    let (mut part, _) = assemble(&held, &mut Vec::new(), loader);
+    let (mut part, _, _) = assemble(&held, &mut Vec::new(), loader);
     if held.skeleton.is_none() && part.as_ref().is_some_and(MeshData::is_skinned) {
         // With no skeleton of its own, a skinned part names the holder's bones, wherever it is said to hang.
         if let Some(bone) = part.as_ref().and_then(MeshData::highest_bone).filter(|&b| b as usize >= skeleton.len()) {
@@ -331,9 +341,18 @@ pub fn carried_items(source: &dyn crate::dat::relational::FileSource, schema: &c
 }
 
 fn read_mesh(path: &str, loader: &mut Loader<'_>) -> Result<MeshData, String> {
+    read_fixed(path, loader).map(|(mesh, _)| mesh)
+}
+
+/// A mesh with the points it names, which only a `.fmt` does.
+fn read_fixed(path: &str, loader: &mut Loader<'_>) -> Result<(MeshData, Points), String> {
     let bytes = loader(path).ok_or_else(|| "not in the index".to_string())?;
     let model = crate::parsers::model::parse_model(path, &bytes)?;
-    crate::ui::mesh_preview::extract(&model).ok_or_else(|| "has no vertices".to_string())
+    let points = match &model {
+        crate::parsers::model::ModelFile::Fmt(fmt) => fmt.points(),
+        _ => Points::new(),
+    };
+    crate::ui::mesh_preview::extract(&model).map(|mesh| (mesh, points)).ok_or_else(|| "has no vertices".to_string())
 }
 
 fn read_skin(path: &str, loader: &mut Loader<'_>) -> Result<MeshData, String> {
@@ -424,6 +443,13 @@ fn timelines(path: &str, carried: Option<&Carried>, skeleton: &mut Skeleton, sou
     out
 }
 
+/// The bone a still model hangs things from: one, at its origin, named as the files name the origin.
+pub(crate) fn still_skeleton() -> Skeleton {
+    let mut skeleton = Skeleton::default();
+    skeleton.attach("<root>", &Skeleton::default(), None, IDENTITY, &[]);
+    skeleton
+}
+
 impl AnimatedObject {
     /// The object at `path` as the client would draw it, holding what its files and its monster variety hang on it; `None` when it names no skeleton and no mesh.
     pub fn load_carrying(path: &str, carried: Option<&Carried>, loader: &mut Loader<'_>) -> Option<Self> {
@@ -438,7 +464,12 @@ impl AnimatedObject {
             sources.push(Source { role: "skeleton", path, problem: read.as_ref().err().cloned() });
             read.ok()
         });
-        let (mut mesh, hidden) = assemble(&recipe, &mut sources, loader);
+        let (mut mesh, hidden, points) = assemble(&recipe, &mut sources, loader);
+        // A still model has no skeleton, so what it holds and the effects on its points hang from a bone of its own at its origin.
+        let stand_in = skeleton.is_none() && mesh.as_ref().is_some_and(|m| !m.is_skinned());
+        if stand_in {
+            skeleton = Some(still_skeleton());
+        }
         if let (Some(mesh), Some(skeleton)) = (&mesh, &skeleton) {
             if let Some(bone) = mesh.highest_bone().filter(|b| *b as usize >= skeleton.len()) {
                 if let Some(source) = sources.iter_mut().find(|s| s.role == "skeleton") {
@@ -469,20 +500,20 @@ impl AnimatedObject {
         let timelines = skeleton.as_mut().map(|s| timelines(path, carried, s, &mut sources, loader)).unwrap_or_default();
         let links = skeleton.as_ref().map(bone_links).unwrap_or_default();
         let held: Vec<Held> = hung.iter().map(|h| Held { at: h.at.clone(), name: h.name.clone(), docs: &h.docs, skeleton: &h.skeleton, first: h.first, blade: h.blade }).collect();
-        let effects = skeleton.as_ref().map(|s| Effects::load(&docs, &timelines, s, &held, loader)).filter(|e| !e.is_empty());
+        let effects = skeleton.as_ref().map(|s| Effects::load(&docs, &timelines, s, &held, &points, loader)).filter(|e| !e.is_empty());
         let rest = match (&mesh, &skeleton) {
             (Some(m), Some(s)) if m.is_skinned() => bounds(&m.posed(&s.skinning(&s.bind)).positions),
             (Some(m), _) => Some((m.min, m.max)),
             _ => None,
         };
-        Some(Self { sources, skeleton, mesh, hidden: (recipe.hide, hidden), links, effects, variety: carried.and_then(|c| c.variety.clone()), rest })
+        Some(Self { sources, skeleton, stand_in, mesh, hidden: (recipe.hide, hidden), links, effects, variety: carried.and_then(|c| c.variety.clone()), rest })
     }
 
     /// A bare skeleton, played on its bones.
     pub fn from_skeleton(path: &str, ast: &crate::parsers::model::ast::AstFile) -> Self {
         let skeleton = Skeleton::from_ast(ast);
         let links = bone_links(&skeleton);
-        Self { sources: vec![Source { role: "skeleton", path: path.to_string(), problem: None }], skeleton: Some(skeleton), mesh: None, hidden: (Vec::new(), 0), links, effects: None, variety: None, rest: None }
+        Self { sources: vec![Source { role: "skeleton", path: path.to_string(), problem: None }], skeleton: Some(skeleton), stand_in: false, mesh: None, hidden: (Vec::new(), 0), links, effects: None, variety: None, rest: None }
     }
 }
 
@@ -568,7 +599,7 @@ impl AnimatedObjectViewer {
         egui::Panel::left(egui::Id::unique(("anim_details", id))).resizable(true).default_size(300.0).show(ui, |ui| {
             Self::details(ui, id, object, anim, on_card, &mut opened);
         });
-        if let Some(skeleton) = &object.skeleton {
+        if let Some(skeleton) = object.skeleton.as_ref().filter(|_| !object.stand_in) {
             egui::Panel::bottom(egui::Id::unique(("anim_transport", id))).show(ui, |ui| {
                 Self::transport(ui, skeleton, anim);
             });
@@ -748,7 +779,7 @@ impl AnimatedObjectViewer {
 
     fn details(ui: &mut egui::Ui, id: u64, object: &AnimatedObject, anim: &mut AnimationState, on_card: bool, opened: &mut Option<String>) {
         ui.horizontal_wrapped(|ui| {
-            if let Some(skeleton) = &object.skeleton {
+            if let Some(skeleton) = object.skeleton.as_ref().filter(|_| !object.stand_in) {
                 crate::ui::components::badge(ui, &format!("{} bones", skeleton.len()));
                 crate::ui::components::badge(ui, &format!("{} animations", skeleton.clips.len()));
             }
@@ -776,6 +807,9 @@ impl AnimatedObjectViewer {
         let Some(skeleton) = &object.skeleton else { return };
         if let Some(effects) = &object.effects {
             Self::effects(ui, id, effects, anim, on_card, opened);
+        }
+        if object.stand_in {
+            return;
         }
         ui.add_space(8.0);
         ui.strong("Animations");

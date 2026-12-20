@@ -1325,18 +1325,18 @@ impl MeshPreview {
 
     /// The mesh as `motion` moves it, with its bones drawn over it when asked; the camera still frames the bind pose.
     pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_all(ui, id, mesh, motion, &[], &Room::default(), state, materials, wanted);
+        Self::show_all(ui, id, mesh, motion, &[], motion.and_then(|m| m.effects.as_ref()), &Room::default(), state, materials, wanted);
     }
 
     /// The mesh with other still models standing around it, each at its places. Only the graphics card draws those;
     /// the software picture and picking see the mesh alone.
     #[allow(clippy::too_many_arguments)]
-    pub fn show_placed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, placed: &[Placed], room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_all(ui, id, mesh, None, placed, room, state, materials, wanted);
+    pub fn show_placed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, placed: &[Placed], effects: Option<&crate::ui::effects::Shown>, room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+        Self::show_all(ui, id, mesh, None, placed, effects, room, state, materials, wanted);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn show_all(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, placed: &[Placed], room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+    fn show_all(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, placed: &[Placed], effects: Option<&crate::ui::effects::Shown>, room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
         let is_skeleton = mesh.indices.is_empty();
         let pose = motion.and_then(|m| m.pose).filter(|_| mesh.is_skinned());
@@ -1536,7 +1536,7 @@ impl MeshPreview {
                 floor,
                 step,
                 line: grid_c,
-                effects: motion.and_then(|m| m.effects.as_ref()).map(|shown| {
+                effects: effects.map(|shown| {
                     let started = std::time::Instant::now();
                     let scene = Self::effect_scene(shown, &cam, gpu::flies(ui.ctx()), materials, wanted);
                     gpu::note(ui.ctx(), "effect cards", started.elapsed().as_secs_f64() * 1000.0);

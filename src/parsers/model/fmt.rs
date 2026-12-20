@@ -179,6 +179,17 @@ pub fn parse_fmt(data: &[u8]) -> PResult<FmtFile> {
 }
 
 impl FmtFile {
+    /// The named runs of points the model keeps beside its triangles, in its own space: where the object's effects
+    /// play, as `continuous_effect = "emit_01 …"` names them.
+    pub fn points(&self) -> Vec<(String, Vec<[f32; 3]>)> {
+        let point = |b: &[u8]| [0, 4, 8].map(|o| f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]));
+        self.subcomponents
+            .iter()
+            .filter(|s| !s.tag.is_empty() && !s.d1s.is_empty())
+            .map(|s| (s.tag.clone(), s.d1s.iter().filter(|b| b.len() >= 12).map(|b| point(b)).collect()))
+            .collect()
+    }
+
     pub fn total_vertices(&self) -> usize {
         match &self.section {
             Section::V8(s) => s.vertex_buffer.len(),

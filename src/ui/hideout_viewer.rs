@@ -8,7 +8,10 @@ use egui::{Color32, RichText};
 use rayon::prelude::*;
 use std::collections::HashMap;
 
+mod play;
 mod world;
+
+pub use play::{DoodadEffects, SceneEffects, ScenePlay};
 
 /// World units across one tile, and across one `.tgm` cell.
 pub const TILE: f32 = crate::parsers::arm::WORLD_UNITS_PER_TILE;
@@ -88,6 +91,8 @@ pub struct Hideout {
     pub ground_sets: Vec<DoodadSet>,
     /// What could not be drawn, a sentence each.
     pub left_out: Vec<String>,
+    /// The doodads' effects, every copy's, once `gather_effects` has gathered them.
+    pub effects: Option<SceneEffects>,
 }
 
 /// One doodad model, fixed in its bind pose, and the matrix (rows acting on a point) of each copy the room places.
@@ -95,6 +100,8 @@ pub struct DoodadSet {
     pub path: String,
     pub mesh: std::sync::Arc<MeshData>,
     pub placed: Vec<crate::parsers::model::pose::Mat4>,
+    /// The effects each copy plays, when it plays any.
+    pub effects: Option<std::sync::Arc<DoodadEffects>>,
 }
 
 /// Doodads stood so far, each model once, with the models that could not be read and how many stood on no ground.
@@ -219,12 +226,13 @@ impl Hideout {
             }
             Err(why) => hideout.left_out.push(why),
         }
+        hideout.effects = SceneEffects::gather(&hideout.doodads);
         hideout
     }
 
     /// Nothing placed yet, for a note to go in.
     pub fn empty() -> Self {
-        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), decals: Vec::new(), lighting: None, rooms: Vec::new(), ground_sets: Vec::new(), left_out: Vec::new() }
+        Hideout { name: String::new(), room: None, ground: None, tiles: Vec::new(), graphics: Vec::new(), doodads: Vec::new(), decals: Vec::new(), lighting: None, rooms: Vec::new(), ground_sets: Vec::new(), left_out: Vec::new(), effects: None }
     }
 
     /// The tile at `path` alone.
@@ -237,6 +245,7 @@ impl Hideout {
             }
             Err(why) => hideout.left_out.push(format!("The tile cannot be read: {why}.")),
         }
+        hideout.effects = SceneEffects::gather(&hideout.doodads);
         hideout
     }
 
@@ -480,8 +489,8 @@ impl Hideout {
             let at = match into.sets.iter().position(|s| s.path.eq_ignore_ascii_case(&path)) {
                 Some(at) => at,
                 None => match doodad_mesh(&path, files) {
-                    Some(mesh) => {
-                        into.sets.push(DoodadSet { path: path.clone(), mesh: std::sync::Arc::new(mesh), placed: Vec::new() });
+                    Some((mesh, effects)) => {
+                        into.sets.push(DoodadSet { path: path.clone(), mesh: std::sync::Arc::new(mesh), placed: Vec::new(), effects });
                         into.sets.len() - 1
                     }
                     None => {
@@ -687,16 +696,16 @@ fn decal_matrix(decal: &crate::parsers::arm::Decal, z: f32) -> crate::parsers::m
     [[c * half, s * half, 0.0, 0.0], [-s * half, c * half, 0.0, 0.0], [0.0, 0.0, DECAL_DEPTH, 0.0], [decal.x, decal.y, z, 1.0]]
 }
 
-/// A doodad's model as the client builds it from its `.ao`, held still in its bind pose.
-fn doodad_mesh(path: &str, files: &Files) -> Option<MeshData> {
+/// A doodad's model as the client builds it from its `.ao`, held still in its bind pose, and the effects it always plays.
+fn doodad_mesh(path: &str, files: &Files) -> Option<(MeshData, Option<std::sync::Arc<DoodadEffects>>)> {
     let mut loader = |p: &str| (files.one)(p);
-    let object = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(path, None, &mut loader)?;
-    let mesh = object.mesh?;
+    let mut object = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(path, None, &mut loader)?;
+    let mesh = object.mesh.take()?;
     let mesh = match &object.skeleton {
         Some(skeleton) => mesh.frozen(&skeleton.skinning(&skeleton.bind)),
         None => mesh,
     };
-    (mesh.triangle_count() > 0).then_some(mesh)
+    (mesh.triangle_count() > 0).then(|| (mesh, DoodadEffects::of(object).map(std::sync::Arc::new)))
 }
 
 /// Where a doodad stands on the ground, in world units from the room's south-west corner: the exact spot a newer room gives,
@@ -753,14 +762,14 @@ fn tile_object_files(candidate: &Candidate, files: &Files) -> Vec<String> {
 }
 
 /// The model a tile object draws: its `.ao`'s, else its `.fmt`.
-fn object_mesh(object: &crate::parsers::text_formats::tmd::TileObject, files: &Files) -> Option<(String, MeshData)> {
+fn object_mesh(object: &crate::parsers::text_formats::tmd::TileObject, files: &Files) -> Option<(String, MeshData, Option<std::sync::Arc<DoodadEffects>>)> {
     if !object.ao.is_empty() {
         let path = links::normalize(&object.ao);
-        return doodad_mesh(&path, files).map(|m| (path, m));
+        return doodad_mesh(&path, files).map(|(m, e)| (path, m, e));
     }
     let path = links::normalize(&object.fmt);
     let model = (files.one)(&path).and_then(|b| crate::parsers::model::parse_model(&path, &b).ok())?;
-    crate::ui::mesh_preview::extract(&model).filter(|m| m.triangle_count() > 0).map(|m| (path, m))
+    crate::ui::mesh_preview::extract(&model).filter(|m| m.triangle_count() > 0).map(|m| (path, m, None))
 }
 
 /// Where a tile's own object stands in the room the tile is placed in: turned with the tile, and lifted as the tile's
@@ -823,8 +832,8 @@ impl TileObjects {
                 let set = match self.doodads.sets.iter().position(|s| s.path.eq_ignore_ascii_case(&path)) {
                     Some(set) => set,
                     None => match object_mesh(object, files) {
-                        Some((path, mesh)) => {
-                            self.doodads.sets.push(DoodadSet { path, mesh: std::sync::Arc::new(mesh), placed: Vec::new() });
+                        Some((path, mesh, effects)) => {
+                            self.doodads.sets.push(DoodadSet { path, mesh: std::sync::Arc::new(mesh), placed: Vec::new(), effects });
                             self.doodads.sets.len() - 1
                         }
                         None => {
@@ -1024,15 +1033,17 @@ pub struct HideoutViewer;
 
 impl HideoutViewer {
     /// The ground in the 3D preview beside what was placed and left out; returns a clicked file.
-    pub fn show(ui: &mut egui::Ui, id: u64, hideout: &Hideout, preview: &mut MeshPreviewState, materials: &crate::ui::mesh_preview::Materials, wanted: &mut Vec<String>) -> Option<String> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(ui: &mut egui::Ui, id: u64, hideout: &Hideout, play: &mut ScenePlay, preview: &mut MeshPreviewState, materials: &crate::ui::mesh_preview::Materials, wanted: &mut Vec<String>) -> Option<String> {
         let mut opened = None;
         egui::Panel::left(egui::Id::unique(("hideout_details", id))).resizable(true).default_size(300.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt(("hideout_details_scroll", id)).show(ui, |ui| Self::details(ui, id, hideout, &mut opened));
+            egui::ScrollArea::vertical().id_salt(("hideout_details_scroll", id)).show(ui, |ui| Self::details(ui, id, hideout, play, &mut opened));
         });
         match &hideout.ground {
             Some(ground) => {
                 let placed: Vec<Placed> = hideout.ground_sets.iter().chain(&hideout.doodads).map(|d| Placed { mesh: &d.mesh, at: &d.placed }).collect();
-                MeshPreview::show_placed(ui, id, ground, &placed, &crate::ui::mesh_preview::Room { decals: &hideout.decals, lighting: hideout.lighting.as_ref() }, preview, materials, wanted)
+                let effects = play.shown(ui, hideout.effects.as_ref());
+                MeshPreview::show_placed(ui, id, ground, &placed, effects.as_ref(), &crate::ui::mesh_preview::Room { decals: &hideout.decals, lighting: hideout.lighting.as_ref() }, preview, materials, wanted)
             }
             None => {
                 ui.add_space(8.0);
@@ -1042,8 +1053,22 @@ impl HideoutViewer {
         opened
     }
 
-    fn details(ui: &mut egui::Ui, id: u64, hideout: &Hideout, opened: &mut Option<String>) {
+    fn details(ui: &mut egui::Ui, id: u64, hideout: &Hideout, play: &mut ScenePlay, opened: &mut Option<String>) {
         ui.strong(&hideout.name);
+        if let Some(effects) = &hideout.effects {
+            let playing = effects.effects.emitters.len() + effects.effects.trails.len();
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut play.on, "Effects").on_hover_text("Play the effects the doodads always run, every copy at its place. Only the graphics card draws them");
+                if play.on {
+                    ui.label(RichText::new(format!("{} particles", play.particles())).weak());
+                }
+            });
+            let mut line = format!("{} emitters and trails on {} copies of {} models", playing, effects.copies, effects.models);
+            if effects.still > 0 {
+                line.push_str(&format!("; {} more copies left still", effects.still));
+            }
+            ui.label(RichText::new(line).weak().small());
+        }
         if let Some(room) = &hideout.room {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Room").weak());
@@ -1311,8 +1336,8 @@ mod tests {
     #[test]
     #[ignore = "needs the game files"]
     fn scene_effects_census() {
+        use crate::ui::effects::pool::Pool;
         use crate::ui::effects::sim::{self, Clock, Poses};
-        use crate::ui::effects::{pool::Pool, When};
         let (reader, steam, index) = crate::parsers::real_install();
         let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
         let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_ref(), steam.as_ref());
@@ -1325,8 +1350,6 @@ mod tests {
             let started = std::time::Instant::now();
             let scene = if path.ends_with(".dgr") { Hideout::level(path, &files) } else { Hideout::load(path, &files) };
             println!("\n{path}: built in {:.1}s, {} doodad models in {} copies", started.elapsed().as_secs_f32(), scene.doodads.len(), scene.doodads.iter().map(|d| d.placed.len()).sum::<usize>());
-            let (mut with, mut copies, mut particles, mut stateless, mut kept, mut emitters, mut trails) = (0, 0, 0usize, 0.0f64, 0.0f64, 0, 0);
-            let mut busiest: Vec<(usize, usize, String)> = Vec::new();
             let mut mention = 0;
             for set in &scene.doodads {
                 let text = |p: &str| one(&p.to_ascii_lowercase()).map(|b| crate::parsers::utils::decode_text_lossy(&b).to_string()).unwrap_or_default();
@@ -1340,51 +1363,35 @@ mod tests {
                     let line = low.lines().find(|l| l.contains(".pet") || l.contains(".epk") || l.contains(".trl")).unwrap_or("").trim().chars().take(140).collect::<String>();
                     println!("    mentions effects ({} copies, skeleton {skeleton}): {}  {line}", set.placed.len(), set.path);
                 }
-                let mut loader = |p: &str| one(p);
-                let Some(object) = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(&set.path, None, &mut loader) else { continue };
-                let (Some(effects), Some(skeleton)) = (&object.effects, &object.skeleton) else { continue };
-                if !effects.emitters.is_empty() || !effects.trails.is_empty() {
-                    let mut clips: Vec<String> = effects.emitters.iter().map(|e| &e.when).chain(effects.trails.iter().map(|t| &t.when)).map(|w| match w { When::Always => "always".to_string(), When::During { clip, .. } => clip.clone() }).collect();
-                    clips.sort();
-                    clips.dedup();
-                    println!("    effects {} emitters, {} trails, {} copies, clips {:?} of {:?}: {}", effects.emitters.len(), effects.trails.len(), set.placed.len(), clips, skeleton.clips.iter().map(|c| c.name.as_str()).take(6).collect::<Vec<_>>(), set.path);
+                if let Some(model) = &set.effects {
+                    let e = &model.effects;
+                    println!("    plays {} emitters, {} trails on {} copies: {}", e.emitters.len(), e.trails.len(), set.placed.len(), set.path);
                 }
-                let always = effects.emitters.iter().filter(|e| matches!(e.when, When::Always)).count() + effects.trails.iter().filter(|t| matches!(t.when, When::Always)).count();
-                if always == 0 {
-                    continue;
-                }
-                with += 1;
-                copies += set.placed.len();
-                emitters += effects.emitters.len();
-                trails += effects.trails.len();
-                // The same moments for every model: ten seconds in, at sixty frames a second for a second.
-                let mut poses = Poses::default();
-                let mut pool = Pool::new(effects);
-                let (mut most, mut spent, mut spent_kept) = (0, 0.0, 0.0);
-                for step in 0..60 {
-                    let clock = Clock { clip: None, length: 0.0, looping: false, now: 10.0 + step as f64 / 60.0 };
-                    let t = std::time::Instant::now();
-                    let frame = sim::frame(effects, skeleton, &clock, &mut poses);
-                    spent += t.elapsed().as_secs_f64();
-                    let t = std::time::Instant::now();
-                    let left = sim::frame_without(effects, skeleton, &clock, &mut poses, &pool.kept);
-                    let _ = pool.update(effects, skeleton, &clock, &mut poses);
-                    spent_kept += t.elapsed().as_secs_f64();
-                    most = most.max(frame.particles + left.particles);
-                }
-                let each = most;
-                particles += each * set.placed.len();
-                stateless += spent * 1000.0 / 60.0 * set.placed.len() as f64;
-                kept += spent_kept * 1000.0 / 60.0 * set.placed.len() as f64;
-                busiest.push((each * set.placed.len(), set.placed.len(), set.path.clone()));
             }
-            busiest.sort_by(|a, b| b.0.cmp(&a.0));
             println!("  {mention} doodad models mention effects in their .ao or .aoc");
-            println!("  {with} models with effects that always run, in {copies} copies ({emitters} emitters, {trails} trails)");
-            println!("  {particles} particles alive at most; a frame on the processor: {stateless:.2} ms worked out afresh, {kept:.2} ms with the card keeping them");
-            for (n, placed, path) in busiest.iter().take(8) {
-                println!("    {n:>7} particles  {placed:>4} copies  {path}");
+            let Some(effects) = &scene.effects else {
+                println!("  no doodad plays effects");
+                continue;
+            };
+            println!("  {} models play effects on {} copies ({} left still): {} emitters, {} trails, {} bones", effects.models, effects.copies, effects.still, effects.effects.emitters.len(), effects.effects.trails.len(), effects.skeleton.len());
+            // Ten seconds in, at sixty frames a second for a second, as the viewer would.
+            let mut poses = Poses::default();
+            let mut pool = Pool::new(&effects.effects);
+            let (mut most, mut kept_most, mut spent) = (0, 0, Vec::new());
+            for step in 0..60 {
+                let clock = Clock { clip: None, length: 0.0, looping: false, now: 10.0 + step as f64 / 60.0 };
+                let t = std::time::Instant::now();
+                let left = sim::frame_without(&effects.effects, &effects.skeleton, &clock, &mut poses, &pool.kept);
+                let frame = pool.update(&effects.effects, &effects.skeleton, &clock, &mut poses);
+                spent.push(t.elapsed().as_secs_f64() * 1000.0);
+                let kept: usize = frame.runs.iter().map(|r| r.count).sum();
+                most = most.max(left.particles + kept);
+                kept_most = kept_most.max(kept);
             }
+            let first = spent[0];
+            spent.remove(0);
+            spent.sort_by(f64::total_cmp);
+            println!("  {most} particles at most ({kept_most} on the card); the processor's frame: {:.2} ms (median), {:.2} ms (worst), {first:.1} ms to start", spent[spent.len() / 2], spent[spent.len() - 1]);
         }
     }
 
