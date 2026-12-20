@@ -199,12 +199,14 @@ impl Hideout {
         let mut hideout = Hideout { name, ..Self::empty() };
         hideout.light(hash, folder, files);
         match Self::room_and_tiles(folder, files) {
-            Ok((room, arm, candidates, terrain)) => {
+            Ok((room, arm, kit, terrain)) => {
                 hideout.room = Some(room);
-                let placements = hideout.place(&arm, &candidates);
-                hideout.build(&candidates, &placements, files, &terrain);
-                hideout.place_doodads(&arm, files);
-                hideout.place_decals(&arm, files);
+                let mut placements = hideout.place(&arm, &kit.candidates);
+                // The room's fill slots take the tile set's fill tiles and fill rooms; the rooms come built, to join its ground.
+                let (fill_parts, fill_rooms) = hideout.fill_hideout(&kit, files, &arm, &mut placements, &terrain);
+                hideout.build(&kit.candidates, &placements, files, &terrain, fill_parts);
+                hideout.place_doodads(&arm, files, &fill_rooms);
+                hideout.place_decals(&arm, files, &fill_rooms);
             }
             Err(why) => hideout.left_out.push(why),
         }
@@ -222,19 +224,19 @@ impl Hideout {
         match crate::parsers::tdt::read_tile(path, files.one) {
             Ok(header) => {
                 hideout.graphics = header.tgts.clone();
-                hideout.build(&[Candidate { path: path.to_string(), header, weight: 1 }], &[Placement { tile: 0, at: [0, 0], lie: Lie::default(), corners: [0; 4] }], files, &Terrain::default());
+                hideout.build(&[Candidate { path: path.to_string(), header, weight: 1 }], &[Placement { tile: 0, at: [0, 0], lie: Lie::default(), corners: [0; 4] }], files, &Terrain::default(), Vec::new());
             }
             Err(why) => hideout.left_out.push(format!("The tile cannot be read: {why}.")),
         }
         hideout
     }
 
-    fn room_and_tiles(folder: &str, files: &Files) -> Result<(String, ArmFile, Vec<Candidate>, Terrain), String> {
+    fn room_and_tiles(folder: &str, files: &Files) -> Result<(String, ArmFile, Kit, Terrain), String> {
         let kit = Kit::read(&format!("{folder}master.tsi"), files)?;
         let room = kit.rooms.rooms.first().map(|r| r.arm_file.clone()).ok_or("The room set names no room.")?;
         let arm = crate::parsers::arm::parse(&text_of(&room, files).unwrap_or_default()).map_err(|e| format!("The room cannot be read: {e}."))?;
         let terrain = kit.terrain(files);
-        Ok((room, arm, kit.candidates, terrain))
+        Ok((room, arm, kit, terrain))
     }
 }
 
@@ -404,11 +406,21 @@ impl Hideout {
         placements
     }
 
-    /// Reads every placed tile's cells, once each, and joins them into one mesh.
-    fn build(&mut self, candidates: &[Candidate], placements: &[Placement], files: &Files, terrain: &Terrain) {
+    /// Reads every placed tile's cells, once each, and joins them and the `extra` parts already built into one mesh.
+    fn build(&mut self, candidates: &[Candidate], placements: &[Placement], files: &Files, terrain: &Terrain, extra: Vec<Part>) {
         let mut meshes = Meshes::new();
+        let tiles = std::mem::take(&mut self.tiles);
         let cells = self.read_cells(candidates, placements, files, &mut meshes, terrain.ground.as_deref());
-        let laid = lay(candidates, placements, &cells, &meshes, &mut Bent::new(), terrain.storey);
+        // The fill rooms' tiles, counted before, join this room's.
+        for (path, uses) in tiles {
+            match self.tiles.iter_mut().find(|t| t.0 == path) {
+                Some(t) => t.1 += uses,
+                None => self.tiles.push((path, uses)),
+            }
+        }
+        self.tiles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut laid = lay(candidates, placements, &cells, &meshes, &mut Bent::new(), terrain.storey);
+        laid.extend(extra);
         let parts: Vec<_> = laid.iter().map(|(_, _, mesh, m, o)| (&**mesh, *m, *o)).collect();
         if parts.iter().any(|(mesh, _, _)| mesh.triangle_count() > 0) {
             self.ground = Some(crate::ui::mesh_preview::assemble(&parts));
@@ -418,9 +430,12 @@ impl Hideout {
     }
 
     /// Loads each doodad the room names once and stands every copy on the ground where the room puts it.
-    fn place_doodads(&mut self, arm: &ArmFile, files: &Files) {
+    fn place_doodads(&mut self, arm: &ArmFile, files: &Files, fill_rooms: &[(&ArmFile, crate::parsers::model::pose::Mat4)]) {
         let mut doodads = Doodads::default();
         self.stand_doodads(arm, files, &mut doodads, &crate::parsers::model::pose::IDENTITY, &|_| true);
+        for (room, to_room) in fill_rooms {
+            self.stand_doodads(room, files, &mut doodads, to_room, &|_| true);
+        }
         self.left_out.extend(doodads.notes("the room's"));
         self.doodads = doodads.sets;
     }
@@ -572,9 +587,12 @@ impl Hideout {
     }
 
     /// Lays each of the room's decals on the ground, a piece of its atlas picked by its tag.
-    fn place_decals(&mut self, arm: &ArmFile, files: &Files) {
+    fn place_decals(&mut self, arm: &ArmFile, files: &Files, fill_rooms: &[(&ArmFile, crate::parsers::model::pose::Mat4)]) {
         let mut decals = Decals::default();
         self.lay_decals(arm, files, &mut decals, &crate::parsers::model::pose::IDENTITY, &|_| true);
+        for (room, to_room) in fill_rooms {
+            self.lay_decals(room, files, &mut decals, to_room, &|_| true);
+        }
         self.left_out.extend(decals.notes());
         self.decals = decals.laid;
     }

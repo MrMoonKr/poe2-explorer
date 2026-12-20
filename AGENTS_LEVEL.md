@@ -215,6 +215,7 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
    - 섹션 고르기(`fill_section`, `Builder::section_of`): 이름 있는 `F` 슬롯은 그 이름입니다. `forcedblank`는 `default`의 `Blank*` 타일만 쓰고 채움 방은 놓지 않습니다(1_11 `Entrance_Graveyard`의 3×3, 그 위에 기다리는 영혼 사슴이 섭니다). `s` 슬롯과 이름 없는 `F`는 이웃 K 슬롯 모서리의 지면 `.gt` 이름입니다. 그 섹션이 `.gft`에 없으면 `default`입니다.
    - 채움 방(`fill_with_rooms`): 남서부터 자리마다 섹션의 타일 가중치 합 + 방 가중치로 굴려 방이 나오면, 남서 모서리를 그 자리에 두고 이름에 적힌 회전(없으면 8가지) 중 발자국이 모두 빈 자리이고 한 층에 서는 것으로 놓습니다. 한 층은 발자국 둘레의 알려진 모서리 높이가 모두 같다는 뜻입니다. 나머지 자리는 타일(`fill`)로 덮습니다. 채움 방은 방처럼 짓되(`Builder::fill_room`) 부모 방의 행렬에 자기 회전과 자리를 곱해 놓고, 그 안의 `s`/`F`는 타일만 씁니다. 두대드·데칼도 함께 놓입니다.
    - void 칸과 바깥(`Builder::outside`): 방이 갖지 않은 모든 타일 자리를, 방 범위에서 `OuterBufferSize`(1_11은 7) 타일 바깥까지 덮습니다. 그래프 격자 안(void 칸)은 가장 가까운 방 모서리의 지면 섹션이고, 격자 밖은 `OuterGroundType`의 섹션(`WoodsCliff`)입니다. 높이는 가장 가까운 방의 층입니다(BFS). 타일은 남서부터 놓고, 방 자리를 밟지 않게 뒤로 밀며, 다른 채움 타일과는 달리 안 될 때만 겹칩니다(`fill`).
+   - 은신처(`Hideout::load` → `fill_hideout`): 방 하나에 같은 `fill_slots`를 씁니다. 채움 타일은 방의 배치에 더하고, 채움 방은 따로 지어 그 조각(`Part`)을 방 지면에 합칩니다(`build`의 `extra`). 채움 방의 두대드·데칼도 놓입니다. 93개 은신처 전체가 계속 빌드되고(87개 지면, 93개 환경), 삼각형 103.54M → 103.89M, 두대드 4838 → 4863, 데칼 174 → 180입니다. Entombed 은신처(`arenagraveyardtrio`)는 타일 201개와 채움 방 9개(교회 폐허, 무덤)로 투기장 둘레의 빈 땅이 채워집니다.
    - 결과: 1_11(huntinggroundse_n)은 채움 타일 328개, 채움 방 0개입니다(방 세트의 `s` 방이 이 그래프에 안 놓이고 void 4칸은 절벽 옆이라 `WoodsCliff`). 1_7 graveyard_e_n은 타일 2047개, 채움 방 124개, 두대드가 311 → 916개입니다. 비어 있던 풀밭에 무덤, 마른 나무, 묘 담장이 섭니다.
 9. 그리기: 셀 메시는 이름별로 모아 `ground_sets`(`DoodadSet`: `Arc` 메시와 사본 행렬)로 인스턴싱합니다. `ground`는 범위만 잡는 빈 메시(`mesh_preview::span`)입니다. 화면 밖 사본은 CPU에서 거릅니다([AGENTS_SHADER.md](AGENTS_SHADER.md)의 8단계).
 10. 땅 그래프(`/GroundGraphs/` 부모) 머티리얼은 위에서 월드 xy / 250으로 텍스처를 깝니다(`Shading::ground_repeat`).
@@ -225,7 +226,7 @@ metadata/terrain/hideouts/arcaneisle/tiles/wizard_tower_01.tdt
 - bluff의 `Abyss_Streambank` 타일은 모서리 층 1이 메시에서 250 아래에 있습니다(다른 타일셋은 위). 물가 타일만의 규칙인지 아직 모릅니다.
 - 채움 섹션을 이웃 모서리의 지면으로 고르는 것, `s` 슬롯을 지면 섹션 채움으로 읽는 것, 채움 방을 자리마다 가중치로 굴리는 것은 데이터에서 짐작한 규칙입니다.
 - 6_5 Countess의 `CountessUpperGround` 채움 방은 어느 방 모서리 지면에도 없어 놓이지 않습니다. 이 레벨은 방 세트가 맞지 않아(노드 "graph") 원래 구멍이 많습니다.
-- 은신처(`build`)는 아직 `F`/`s` 슬롯을 채우지 않습니다.
+- 은신처 채움 지면의 일부 타일에 가장자리가 불규칙한 구멍이 보입니다(Entombed). 메시 자체의 구멍으로 보이며 원인은 아직 모릅니다.
 - 1_7의 밝은 초록 사각형은 채움과 무관하게 전부터 있던 방 타일 머티리얼입니다.
 
 ### 실데이터 확인

@@ -518,9 +518,144 @@ fn turned(a: super::Turn, b: super::Turn) -> super::Turn {
     std::array::from_fn(|i| std::array::from_fn(|j| a[i][0] * b[0][j] + a[i][1] * b[1][j]))
 }
 
+/// The fill section each ground type (`.gt`) names, read once each.
+#[derive(Default)]
+pub(super) struct Sections(HashMap<String, String>);
+
+impl Sections {
+    /// The fill section a ground type names: its own name where the tile set fills it, else `default`.
+    fn of(&mut self, kit: &Kit, files: &Files, gt: Option<&str>) -> String {
+        let Some(gt) = gt else { return "default".to_string() };
+        self.0
+            .entry(gt.to_ascii_lowercase())
+            .or_insert_with(|| {
+                let name = text_of(gt, files).and_then(|t| crate::parsers::text_formats::gt::parse(&t).ok()).map(|g| g.name);
+                name.filter(|n| !kit.fill(n).is_empty() || !kit.fill_rooms(n).is_empty()).unwrap_or_else(|| "default".to_string())
+            })
+            .clone()
+    }
+}
+
+/// Fills a room's fill slots: fill tiles go on to `placements`, and with `rooms_too` fill rooms are laid over them as
+/// well. The fill rooms laid, the ground type each slot corner of the room's tiles names, and how many tiles were laid.
+#[allow(clippy::type_complexity)]
+fn fill_slots<'k>(kit: &'k Kit, files: &Files, arm: &ArmFile, placements: &mut Vec<Placement>, rooms_too: bool, sections: &mut Sections) -> (Vec<(&'k FillRoom, FillLaid)>, HashMap<[i64; 2], String>, usize) {
+    let candidates = kit.candidates.as_slice();
+    // The room's fill slots take fill, standing as high as the slots' corners about them.
+    let mut heights: HashMap<[i64; 2], i32> = HashMap::new();
+    for p in placements.iter() {
+        let [w, h] = p.lie.size(candidates[p.tile].header.size).map(|v| v as i64);
+        for (k, d) in [[0, 0], [w, 0], [w, h], [0, h]].into_iter().enumerate() {
+            heights.insert([p.at[0] + d[0], p.at[1] + d[1]], p.corners[k]);
+        }
+    }
+    // The ground type each slot corner of the room's tiles names, and the same corners in the world for the fill beyond.
+    let mut grounds: HashMap<[i64; 2], String> = HashMap::new();
+    for (row, line) in arm.grid.iter().enumerate() {
+        for (col, slot) in line.iter().enumerate() {
+            let Slot::K(k) = slot else { continue };
+            let at = super::corner(col, row, k);
+            let (w, h) = (k.width as i64, k.height as i64);
+            for (c, d) in k.corners.iter().zip([[0, 0], [w, 0], [w, h], [0, h]]) {
+                if let Some(gt) = c.ground.as_deref().filter(|g| !g.is_empty()) {
+                    grounds.entry([at[0] + d[0], at[1] + d[1]]).or_insert_with(|| gt.to_string());
+                }
+            }
+        }
+    }
+    // An `F` slot names its section; an `s` slot, or an `F` naming none, takes the section of the ground about it.
+    let mut slots: HashMap<String, Vec<[i64; 2]>> = HashMap::new();
+    for (row, line) in arm.grid.iter().enumerate() {
+        for (col, slot) in line.iter().enumerate() {
+            let spot = [col as i64, row as i64];
+            let name = match slot {
+                Slot::F { fill: Some(fill) } => fill.clone(),
+                Slot::F { fill: None } | Slot::S => {
+                    let gt = [[0, 0], [1, 0], [1, 1], [0, 1]].iter().find_map(|d| grounds.get(&[spot[0] + d[0], spot[1] + d[1]])).cloned();
+                    sections.of(kit, files, gt.as_deref())
+                }
+                _ => continue,
+            };
+            slots.entry(name).or_default().push(spot);
+        }
+    }
+    let mut sections: Vec<(String, Vec<[i64; 2]>)> = slots.into_iter().collect();
+    sections.sort();
+    let mut fill_rooms: Vec<(&'k FillRoom, FillLaid)> = Vec::new();
+let mut filled = 0;
+    for (name, spots) in &sections {
+        let free: HashSet<[i64; 2]> = spots.iter().copied().collect();
+        let (tiles, rooms) = fill_section(kit, name);
+        let rooms = if rooms_too { rooms } else { &[] };
+        let tile_weight = tiles.iter().map(|&t| candidates[t].weight.max(1) as u64).sum();
+        // A fill room stands where every slot corner about it that a tile gives stands at one storey.
+        let level = |footprint: &[[i64; 2]]| -> Option<i32> {
+            let mut known = footprint.iter().flat_map(|s| [[0, 0], [1, 0], [1, 1], [0, 1]].map(|d| [s[0] + d[0], s[1] + d[1]])).filter_map(|c| heights.get(&c).copied());
+            match known.next() {
+                None => Some(0),
+                Some(first) => known.all(|k| k == first).then_some(first),
+            }
+        };
+        let (laid, left) = fill_with_rooms(spots, tile_weight, rooms, &|s| free.contains(&s), &level);
+        fill_rooms.extend(laid.into_iter().map(|f| (&rooms[f.room], f)));
+        let left: HashSet<[i64; 2]> = left.into_iter().collect();
+        let open: Vec<[i64; 2]> = spots.iter().copied().filter(|s| left.contains(s)).collect();
+        for (tile, at, lie, _) in fill(&open, &tiles, candidates, &|s| left.contains(&s)) {
+            let [w, h] = lie.size(candidates[tile].header.size).map(|v| v as i64);
+            let around: Vec<i32> = [[0, 0], [w, 0], [w, h], [0, h]].iter().map(|d| heights.get(&[at[0] + d[0], at[1] + d[1]]).copied().unwrap_or(i32::MIN)).collect();
+            let known = around.iter().copied().filter(|&v| v != i32::MIN).min().unwrap_or(0);
+            let corners = std::array::from_fn(|k| if around[k] == i32::MIN { known } else { around[k] });
+            placements.push(Placement { tile, at, lie, corners });
+            filled += 1;
+        }
+    }
+    (fill_rooms, grounds, filled)
+}
+
 /// A turn and shift in the ground plane, then a height, as the rows of a matrix acting on a point.
 fn matrix(m: super::Turn, o: [f32; 3]) -> Mat4 {
     [[m[0][0], m[1][0], 0.0, 0.0], [m[0][1], m[1][1], 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [o[0], o[1], o[2], 1.0]]
+}
+
+impl Hideout {
+    /// A hideout room's fill: the tiles over its fill slots go on to `placements`, and the fill rooms laid over them come
+    /// back built, as parts of the room's ground, with each one's room and where it lies, for its doodads and decals.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn fill_hideout<'k>(&mut self, kit: &'k Kit, files: &Files, arm: &ArmFile, placements: &mut Vec<Placement>, terrain: &Terrain) -> (Vec<super::Part>, Vec<(&'k ArmFile, Mat4)>) {
+        let candidates = kit.candidates.as_slice();
+        let mut sections = Sections::default();
+        let (rooms, _, filled) = fill_slots(kit, files, arm, placements, true, &mut sections);
+        let (mut meshes, mut bent) = (Meshes::new(), Bent::new());
+        let (mut parts, mut placed) = (Vec::new(), Vec::new());
+        let mut tiles: HashMap<String, usize> = self.tiles.drain(..).collect();
+        for (room, laid) in &rooms {
+            let (mf, of) = laid.lie.transform(room.size[0] as f32 * TILE, room.size[1] as f32 * TILE);
+            let shift = [of[0] + laid.at[0] as f32 * TILE, of[1] + laid.at[1] as f32 * TILE, -(laid.storey as f32) * terrain.storey];
+            let mut scratch = Hideout::empty();
+            let mut inner = scratch.place(&room.arm, candidates);
+            fill_slots(kit, files, &room.arm, &mut inner, false, &mut sections);
+            let cells = scratch.read_cells(candidates, &inner, files, &mut meshes, terrain.ground.as_deref());
+            for (i, name, mesh, tm, to) in lay(candidates, &inner, &cells, &meshes, &mut bent, terrain.storey) {
+                let at = [mf[0][0] * to[0] + mf[0][1] * to[1] + shift[0], mf[1][0] * to[0] + mf[1][1] * to[1] + shift[1], to[2] + shift[2]];
+                parts.push((i, name, mesh, turned(mf, tm), at));
+            }
+            for (path, uses) in scratch.tiles {
+                *tiles.entry(path).or_default() += uses;
+            }
+            for note in scratch.left_out {
+                if !self.left_out.contains(&note) {
+                    self.left_out.push(note);
+                }
+            }
+            placed.push((&room.arm, matrix(mf, shift)));
+        }
+        self.tiles = tiles.into_iter().collect();
+        self.tiles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if filled + rooms.len() > 0 {
+            self.left_out.push(format!("{} and {} of the tile set's fills cover its fill slots.", counted(filled, "tile"), counted(rooms.len(), "fill room")));
+        }
+        (parts, placed)
+    }
 }
 
 impl Hideout {
@@ -575,7 +710,7 @@ impl Hideout {
     /// room lies; then the fill outside them. Rooms overlap their neighbours by a tile; a tile's place goes to the room laid there first.
     #[allow(clippy::too_many_arguments)]
     fn build_rooms(&mut self, rooms: &[Room], laid: &[Laid], kit: &Kit, files: &Files, pitch: u32, extent: [i64; 2], terrain: &Terrain) {
-        let mut build = Builder { kit, files, terrain, meshes: Meshes::new(), bent: Bent::new(), copies: HashMap::new(), owner: HashMap::new(), doodads: Doodads::default(), decals: Decals::default(), tiles: HashMap::new(), used: HashMap::new(), notes: Vec::new(), filled: 0, fill_rooms: 0, grounds: HashMap::new(), sections: HashMap::new() };
+        let mut build = Builder { kit, files, terrain, meshes: Meshes::new(), bent: Bent::new(), copies: HashMap::new(), owner: HashMap::new(), doodads: Doodads::default(), decals: Decals::default(), tiles: HashMap::new(), used: HashMap::new(), notes: Vec::new(), filled: 0, fill_rooms: 0, grounds: HashMap::new(), sections: Sections::default() };
         for (n, place) in laid.iter().enumerate() {
             let room = &rooms[place.room];
             *build.used.entry(room.path.clone()).or_default() += 1;
@@ -645,23 +780,10 @@ struct Builder<'a> {
     fill_rooms: usize,
     /// The ground type (`.gt`) the rooms' slot corners name, by corner in world tiles, and each ground's fill section.
     grounds: HashMap<[i64; 2], String>,
-    sections: HashMap<String, String>,
+    sections: Sections,
 }
 
 impl<'a> Builder<'a> {
-    /// The fill section a ground type (`.gt`) names: its own name where the tile set fills it, else `default`.
-    fn section_of(&mut self, gt: Option<&str>) -> String {
-        let Some(gt) = gt else { return "default".to_string() };
-        let (kit, files) = (self.kit, self.files);
-        self.sections
-            .entry(gt.to_ascii_lowercase())
-            .or_insert_with(|| {
-                let name = text_of(gt, files).and_then(|t| crate::parsers::text_formats::gt::parse(&t).ok()).map(|g| g.name);
-                name.filter(|n| !kit.fill(n).is_empty() || !kit.fill_rooms(n).is_empty()).unwrap_or_else(|| "default".to_string())
-            })
-            .clone()
-    }
-
     /// Builds a room's tiles, the fill over its fill slots and the doodads and decals it places, as room `n`, carried into
     /// the world by the turn `m` and then `shift`. Over a room's fill go fill rooms as well as tiles; over a fill room's, tiles.
     fn arm(&mut self, arm: &ArmFile, n: usize, m: super::Turn, shift: [f32; 3], rooms_too: bool) {
@@ -674,78 +796,13 @@ impl<'a> Builder<'a> {
         };
         let mut scratch = Hideout::empty();
         let mut placements: Vec<Placement> = scratch.place(arm, candidates);
-        // The room's fill slots take fill, standing as high as the slots' corners about them.
-        let mut heights: HashMap<[i64; 2], i32> = HashMap::new();
-        for p in &placements {
-            let [w, h] = p.lie.size(candidates[p.tile].header.size).map(|v| v as i64);
-            for (k, d) in [[0, 0], [w, 0], [w, h], [0, h]].into_iter().enumerate() {
-                heights.insert([p.at[0] + d[0], p.at[1] + d[1]], p.corners[k]);
-            }
-        }
-        // The ground type each slot corner of the room's tiles names, and the same corners in the world for the fill beyond.
-        let mut grounds: HashMap<[i64; 2], String> = HashMap::new();
-        for (row, line) in arm.grid.iter().enumerate() {
-            for (col, slot) in line.iter().enumerate() {
-                let Slot::K(k) = slot else { continue };
-                let at = super::corner(col, row, k);
-                let (w, h) = (k.width as i64, k.height as i64);
-                for (c, d) in k.corners.iter().zip([[0, 0], [w, 0], [w, h], [0, h]]) {
-                    if let Some(gt) = c.ground.as_deref().filter(|g| !g.is_empty()) {
-                        grounds.entry([at[0] + d[0], at[1] + d[1]]).or_insert_with(|| gt.to_string());
-                    }
-                }
-            }
-        }
+        let (fill_rooms, grounds, filled) = fill_slots(kit, self.files, arm, &mut placements, rooms_too, &mut self.sections);
+        self.filled += filled;
         if rooms_too {
             for (&[x, y], gt) in &grounds {
                 let (x, y) = (x as f32 * TILE, y as f32 * TILE);
                 let at = [m[0][0] * x + m[0][1] * y + shift[0], m[1][0] * x + m[1][1] * y + shift[1]];
                 self.grounds.entry([(at[0] / TILE).round() as i64, (at[1] / TILE).round() as i64]).or_insert_with(|| gt.clone());
-            }
-        }
-        // An `F` slot names its section; an `s` slot, or an `F` naming none, takes the section of the ground about it.
-        let mut slots: HashMap<String, Vec<[i64; 2]>> = HashMap::new();
-        for (row, line) in arm.grid.iter().enumerate() {
-            for (col, slot) in line.iter().enumerate() {
-                let spot = [col as i64, row as i64];
-                let name = match slot {
-                    Slot::F { fill: Some(fill) } => fill.clone(),
-                    Slot::F { fill: None } | Slot::S => {
-                        let gt = [[0, 0], [1, 0], [1, 1], [0, 1]].iter().find_map(|d| grounds.get(&[spot[0] + d[0], spot[1] + d[1]])).cloned();
-                        self.section_of(gt.as_deref())
-                    }
-                    _ => continue,
-                };
-                slots.entry(name).or_default().push(spot);
-            }
-        }
-        let mut sections: Vec<(String, Vec<[i64; 2]>)> = slots.into_iter().collect();
-        sections.sort();
-        let mut fill_rooms: Vec<(&'a FillRoom, FillLaid)> = Vec::new();
-        for (name, spots) in &sections {
-            let free: HashSet<[i64; 2]> = spots.iter().copied().collect();
-            let (tiles, rooms) = fill_section(kit, name);
-            let rooms = if rooms_too { rooms } else { &[] };
-            let tile_weight = tiles.iter().map(|&t| candidates[t].weight.max(1) as u64).sum();
-            // A fill room stands where every slot corner about it that a tile gives stands at one storey.
-            let level = |footprint: &[[i64; 2]]| -> Option<i32> {
-                let mut known = footprint.iter().flat_map(|s| [[0, 0], [1, 0], [1, 1], [0, 1]].map(|d| [s[0] + d[0], s[1] + d[1]])).filter_map(|c| heights.get(&c).copied());
-                match known.next() {
-                    None => Some(0),
-                    Some(first) => known.all(|k| k == first).then_some(first),
-                }
-            };
-            let (laid, left) = fill_with_rooms(spots, tile_weight, rooms, &|s| free.contains(&s), &level);
-            fill_rooms.extend(laid.into_iter().map(|f| (&rooms[f.room], f)));
-            let left: HashSet<[i64; 2]> = left.into_iter().collect();
-            let open: Vec<[i64; 2]> = spots.iter().copied().filter(|s| left.contains(s)).collect();
-            for (tile, at, lie, _) in fill(&open, &tiles, candidates, &|s| left.contains(&s)) {
-                let [w, h] = lie.size(candidates[tile].header.size).map(|v| v as i64);
-                let around: Vec<i32> = [[0, 0], [w, 0], [w, h], [0, h]].iter().map(|d| heights.get(&[at[0] + d[0], at[1] + d[1]]).copied().unwrap_or(i32::MIN)).collect();
-                let known = around.iter().copied().filter(|&v| v != i32::MIN).min().unwrap_or(0);
-                let corners = std::array::from_fn(|k| if around[k] == i32::MIN { known } else { around[k] });
-                placements.push(Placement { tile, at, lie, corners });
-                self.filled += 1;
             }
         }
         // A tile whose every place another room already holds is that room's to draw.
@@ -857,7 +914,7 @@ impl<'a> Builder<'a> {
         }
         let mut by_section: HashMap<String, Vec<[i64; 2]>> = HashMap::new();
         for &spot in open.iter().filter(|&&s| within(s)) {
-            let section = self.section_of(ground.get(&spot).map(String::as_str));
+            let section = self.sections.of(kit, self.files, ground.get(&spot).map(String::as_str));
             by_section.entry(section).or_default().push(spot);
         }
         let mut groups: Vec<(String, Vec<[i64; 2]>)> = by_section.into_iter().collect();
