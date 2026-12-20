@@ -2,6 +2,7 @@
 
 use crate::actions::{self, Action};
 use crate::catalog::Class;
+use crate::projectile::{self, Flight, Projectile};
 use crate::ui::animated_object_viewer::{AnimatedObject, Carried};
 use crate::ui::object_viewer::Loader;
 
@@ -22,12 +23,15 @@ pub struct Scene {
     /// The clips of the object the action plays, in the order its steps name them.
     pub played: Vec<Played>,
     pub problem: Option<String>,
+    /// The flights of the projectile the scene was asked to fire, one for each clip it lets go in.
+    pub flights: Vec<Flight>,
 }
 
 impl Scene {
     /// The class's body playing `actions`, steps of the class's action `animation`, holding `held` as `(role, socket, object)`.
-    pub fn load(class: &Class, animation: &str, actions: Vec<Action>, held: Vec<(&'static str, String, String)>, loader: &mut Loader<'_>) -> Self {
-        let fail = |actions, problem: String| Self { actions, object: None, played: Vec::new(), problem: Some(problem) };
+    /// When `fired` is given, each clip lets it go and it flies on ahead.
+    pub fn load(class: &Class, animation: &str, actions: Vec<Action>, held: Vec<(&'static str, String, String)>, fired: Option<&Projectile>, loader: &mut Loader<'_>) -> Self {
+        let fail = |actions, problem: String| Self { actions, object: None, played: Vec::new(), problem: Some(problem), flights: Vec::new() };
         if actions.is_empty() {
             return fail(actions, format!("{} gives no action {}", class.actions, animation));
         }
@@ -35,13 +39,56 @@ impl Scene {
             return fail(actions, format!("action {} names no timeline", animation));
         }
         let act = actions::act_file(&class.object, &actions).into_bytes();
-        let mut served = |p: &str| if p.eq_ignore_ascii_case(SKILL_ACT) { Some(act.clone()) } else { loader(p) };
+        // Each timeline the action names, served with the projectile's flight in the clips it plays.
+        let mut timelines: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut flights: Vec<Flight> = Vec::new();
+        if let Some(fired) = fired {
+            let mut paths: Vec<String> = Vec::new();
+            for action in &actions {
+                if let Some(path) = &action.timeline {
+                    let path = crate::ui::links::normalize(path);
+                    if !paths.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                        paths.push(path);
+                    }
+                }
+            }
+            for path in paths {
+                let timeline = projectile::Timeline::read(&path, loader);
+                let mut own: Vec<Flight> = Vec::new();
+                for action in actions.iter().filter(|a| a.timeline.as_deref().is_some_and(|t| crate::ui::links::normalize(t).eq_ignore_ascii_case(&path))) {
+                    for pattern in &action.clips {
+                        for name in timeline.names(pattern) {
+                            if !own.iter().chain(&flights).any(|f| f.clip.eq_ignore_ascii_case(&name)) {
+                                own.push(Flight::of(&timeline, &name, fired));
+                            }
+                        }
+                    }
+                }
+                if let Some(bytes) = projectile::served_timeline(&timeline, &own, fired) {
+                    timelines.push((path, bytes));
+                    flights.extend(own);
+                }
+            }
+        }
+        let mut served = |p: &str| {
+            if p.eq_ignore_ascii_case(SKILL_ACT) {
+                return Some(act.clone());
+            }
+            let normal = crate::ui::links::normalize(p);
+            match timelines.iter().find(|(t, _)| t.eq_ignore_ascii_case(&normal)) {
+                Some((_, bytes)) => Some(bytes.clone()),
+                None => loader(p),
+            }
+        };
         let carried = Carried { variety: None, items: held, acts: vec![SKILL_ACT.to_string()] };
-        let Some(object) = AnimatedObject::load_carrying(&class.object, Some(&carried), &mut served) else {
+        let Some(mut object) = AnimatedObject::load_carrying(&class.object, Some(&carried), &mut served) else {
             return fail(actions, format!("{} could not be put together", class.object));
         };
+        if let Some(skeleton) = object.skeleton.as_mut() {
+            projectile::fly(skeleton, object.effects.as_mut(), &flights);
+        }
         let Some(skeleton) = object.skeleton.as_ref() else {
-            return Self { actions, object: Some(object), played: Vec::new(), problem: Some(format!("{} has no skeleton", class.object)) };
+            return Self { actions, object: Some(object), played: Vec::new(), problem: Some(format!("{} has no skeleton", class.object)), flights };
         };
         let mut played: Vec<Played> = Vec::new();
         for (a, action) in actions.iter().enumerate().filter(|(_, a)| a.timeline.is_some()) {
@@ -54,6 +101,6 @@ impl Scene {
             }
         }
         let problem = played.is_empty().then(|| "no rig the timelines name has the action's clips".to_string());
-        Self { actions, object: Some(object), played, problem }
+        Self { actions, object: Some(object), played, problem, flights }
     }
 }

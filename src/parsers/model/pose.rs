@@ -357,6 +357,26 @@ impl Skeleton {
         socket
     }
 
+    /// Adds a bone `name` under no other, and returns it: in each clip of `flights`, as `(clip, start, end, from, to)` in frames and model space, it stands at `from` until frame `start` and moves in a line to `to` by frame `end`, where it stays. A clip shorter than its flight is lengthened to the flight's end, the other bones holding their last keys.
+    pub fn add_mover(&mut self, name: &str, flights: &[(usize, f32, f32, [f32; 3], [f32; 3])]) -> usize {
+        let bone = self.len();
+        self.names.push(name.to_string());
+        self.parents.push(None);
+        self.rest.push(Parts::of(&IDENTITY));
+        self.bind.push(IDENTITY);
+        self.unbind.push(IDENTITY);
+        self.follows.push(None);
+        self.order.push(bone);
+        for &(clip, start, end, from, to) in flights {
+            let Some(clip) = self.clips.get_mut(clip) else { continue };
+            let end = end.max(start + 1e-3);
+            let key = |frame: f32, p: [f32; 3]| [frame, p[0], p[1], p[2]];
+            clip.tracks.push(Track { bone, scales: Vec::new(), rotations: Vec::new(), positions: vec![key(start, from), key(end, to)] });
+            clip.frames = clip.frames.max(end);
+        }
+        bone
+    }
+
     /// For each bone, the matrix that carries a vertex bound to it from the bind pose to where `pose` puts the bone.
     pub fn skinning(&self, pose: &[Mat4]) -> Vec<Mat4> {
         self.unbind.iter().zip(pose).map(|(unbind, world)| mul(unbind, world)).collect()
@@ -504,5 +524,20 @@ mod tests {
         m = mul(&m, &translate(1.0, 2.0, 3.0));
         let product = mul(&m, &inverse(&m));
         assert!(product.iter().flatten().zip(IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4), "{:?}", product);
+    }
+
+    #[test]
+    fn a_mover_stands_until_its_flight_starts_and_then_runs_to_its_end_and_stays() {
+        let mut skeleton = Skeleton::from_ast(&leg(vec![animation("cast", "", Vec::new())]));
+        let frames = skeleton.clips[0].frames;
+        let bone = skeleton.add_mover("flight", &[(0, 2.0, frames + 20.0, [0.0, -90.0, -140.0], [0.0, -1090.0, -140.0])]);
+        assert_eq!((bone, skeleton.len()), (3, 4));
+        assert_eq!(skeleton.clips[0].frames, frames + 20.0, "the clip runs to the end of the flight");
+        let at = |frame: f32| skeleton.pose(Some(0), frame)[bone][3];
+        assert!(close(&at(0.0)[..3], &[0.0, -90.0, -140.0]));
+        let middle = (2.0 + frames + 20.0) / 2.0;
+        assert!(close(&at(middle)[..3], &[0.0, -590.0, -140.0]), "{:?}", at(middle));
+        assert!(close(&at(frames + 40.0)[..3], &[0.0, -1090.0, -140.0]));
+        assert_eq!(skeleton.pose(None, 0.0)[bone], IDENTITY);
     }
 }

@@ -59,6 +59,7 @@ mod actions;
 mod app;
 mod catalog;
 mod marks;
+mod projectile;
 mod scene;
 mod weapons;
 

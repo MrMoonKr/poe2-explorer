@@ -2,6 +2,7 @@
 
 use crate::actions::{Action, Actions};
 use crate::catalog::{Catalog, Class, Item, Skill};
+use crate::projectile::Projectile;
 use crate::scene::Scene;
 use crate::ui::animated_object_viewer::{AnimatedObjectViewer, AnimationState};
 use crate::ui::mesh_preview::{Material, Materials, MeshPreviewState};
@@ -142,6 +143,8 @@ struct Ready {
     effects: HashMap<String, Vec<String>>,
     /// The item chosen for each item stance, by id.
     chosen: HashMap<String, String>,
+    /// The projectile chosen for each skill, by its entry's name and action: `None` for none.
+    fired: HashMap<(String, String), Option<String>>,
     scan: Option<Receiver<Found>>,
     /// Timelines the scans have read, kept for the next class's.
     timelines: Arc<std::sync::Mutex<crate::marks::Timelines>>,
@@ -172,6 +175,7 @@ impl Ready {
             textures: None,
             effects: HashMap::new(),
             chosen: HashMap::new(),
+            fired: HashMap::new(),
             scan: None,
             timelines: Arc::default(),
         };
@@ -261,17 +265,37 @@ impl Ready {
         chosen.or_else(|| crate::weapons::pick(&self.catalog.items, stance, self.class()?))
     }
 
+    /// The projectiles named as the chosen skill is, the likeliest first.
+    fn projectiles(&self) -> Vec<&Projectile> {
+        let Some(entry) = self.skill.and_then(|s| self.entries.get(s)) else { return Vec::new() };
+        let skills = self.catalog.skills.iter().filter(|s| entry.ids.contains(&s.id) && s.animation.as_deref() == Some(entry.animation.as_str()));
+        let names: Vec<&str> = skills.flat_map(|s| [s.id.as_str(), s.active.as_str()]).chain([entry.name.as_str(), entry.animation.as_str()]).collect();
+        crate::projectile::candidates(&self.catalog.projectiles, &names)
+    }
+
+    /// The projectile the chosen skill fires: the one chosen for it, else the likeliest.
+    fn fired(&self) -> Option<&Projectile> {
+        let entry = self.skill.and_then(|s| self.entries.get(s))?;
+        let candidates = self.projectiles();
+        match self.fired.get(&(entry.name.clone(), entry.animation.clone())) {
+            Some(None) => None,
+            Some(Some(id)) => candidates.into_iter().find(|p| p.id == *id),
+            None => candidates.into_iter().next(),
+        }
+    }
+
     /// Puts the scene together on its own thread, for the chosen stance alone.
     fn load(&mut self) {
         let (Some(class), Some(entry)) = (self.class().cloned(), self.skill.and_then(|s| self.entries.get(s)).cloned()) else { return };
         let stance = stances(&self.resolved).get(self.stance).cloned();
         let actions: Vec<Action> = self.resolved.iter().filter(|a| Some(a.stance_label()) == stance).cloned().collect();
         let held: Vec<(&'static str, String, String)> = self.hands().into_iter().filter_map(|h| self.held(&h.stance).map(|i| (h.role, h.socket.to_string(), i.object.clone()))).collect();
+        let fired = self.fired().cloned();
         let source = self.source.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let mut loader = |p: &str| source.fetch(p);
-            let _ = tx.send(Scene::load(&class, &entry.animation, actions, held, &mut loader));
+            let _ = tx.send(Scene::load(&class, &entry.animation, actions, held, fired.as_ref(), &mut loader));
         });
         self.loading = Some(rx);
     }
@@ -437,6 +461,24 @@ impl Ready {
                     }
                 }
             }
+            // The projectile, a guess from its name, as no table says which a player's skill fires.
+            let candidates: Vec<(String, String)> = self.projectiles().into_iter().map(|p| (p.id.clone(), p.id.rsplit('/').next().unwrap_or(&p.id).to_string())).collect();
+            if !candidates.is_empty() {
+                let current = self.fired().map(|p| p.id.clone());
+                let mut picked = current.clone();
+                ui.label("Projectile");
+                let shown = candidates.iter().find(|(id, _)| Some(id) == current.as_ref()).map(|(_, n)| n.clone()).unwrap_or_else(|| "none".to_string());
+                egui::ComboBox::from_id_salt("projectile").selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut picked, None, "none");
+                    for (id, name) in &candidates {
+                        ui.selectable_value(&mut picked, Some(id.clone()), name).on_hover_text(id);
+                    }
+                }).response.on_hover_text("A guess: the projectile whose name is the skill's. No table says which projectile a player's skill fires.");
+                if picked != current {
+                    self.fired.insert((entry.name.clone(), entry.animation.clone()), picked);
+                    reload = true;
+                }
+            }
             if reload {
                 self.load();
             }
@@ -453,6 +495,14 @@ impl Ready {
         }
         if let Some(problem) = &scene.problem {
             ui.colored_label(ui.visuals().warn_fg_color, problem);
+        }
+        if let Some(flight) = scene.flights.first() {
+            let guessed = scene.flights.iter().filter(|f| f.guessed).count();
+            let mut text = format!("projectile flies {:.0} units in {:.2} s from the clip's contact", (0..3).map(|i| (flight.to[i] - flight.from[i]).powi(2)).sum::<f32>().sqrt(), flight.seconds);
+            if guessed > 0 {
+                text.push_str(&format!("; {} of {} clips name no contact, so they let it go at {:.1} s", guessed, scene.flights.len(), flight.start));
+            }
+            ui.label(RichText::new(text).weak()).on_hover_text("Only the projectile's effects are drawn, not its own meshes");
         }
         let Some(skeleton) = scene.object.as_ref().and_then(|o| o.skeleton.as_ref()) else { return };
         // The clips the scene drew some effect in.

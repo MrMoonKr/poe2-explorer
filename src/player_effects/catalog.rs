@@ -2,6 +2,7 @@
 
 use crate::dat::relational::{FileSource, RelationalReader};
 use crate::dat::schema::Schema;
+use crate::projectile::Projectile;
 
 /// A class from `Characters`.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +50,7 @@ pub struct Catalog {
     pub skills: Vec<Skill>,
     pub stances: Vec<Stance>,
     pub items: Vec<Item>,
+    pub projectiles: Vec<Projectile>,
     pub problems: Vec<String>,
 }
 
@@ -69,6 +71,7 @@ impl Catalog {
         };
         let (characters, granted, active, animations) = (table("Characters"), table("GrantedEffects"), table("ActiveSkills"), table("Animation"));
         let (base_items, classes, stances, visuals) = (table("BaseItemTypes"), table("ItemClasses"), table("ItemStances"), table("ItemVisualIdentity"));
+        let projectiles = table("Projectiles");
         let item_id = |k: usize| base_items.as_ref().and_then(|t| t.row(k)).map(|r| r.string("Id"));
         if let Some(characters) = characters {
             out.classes = characters
@@ -101,6 +104,24 @@ impl Catalog {
                 out.skills.push(Skill { id: row.string("Id"), name: skill.string("DisplayedName"), active: skill.string("Id"), animation });
             }
         }
+        if let Some(projectiles) = projectiles {
+            // A row may leave its object and animations to the row it inherits from.
+            let rows: Vec<(String, Vec<String>, Vec<String>, Vec<String>, i64, String)> = projectiles
+                .rows()
+                .map(|r| (r.string("Id"), r.list_str("AOFiles"), r.list_str("LoopAnimationIds"), r.list_str("ImpactAnimationIds"), r.int("ProjectileSpeed"), r.string("InheritsFrom")))
+                .collect();
+            let find = |id: &str| rows.iter().find(|r| r.0.eq_ignore_ascii_case(id));
+            for row in &rows {
+                let mut chain = vec![row];
+                while let Some(parent) = chain.last().filter(|r| !r.5.is_empty() && chain.len() < 8).and_then(|r| find(&r.5)) {
+                    chain.push(parent);
+                }
+                let first = |pick: fn(&(String, Vec<String>, Vec<String>, Vec<String>, i64, String)) -> &Vec<String>| chain.iter().find_map(|r| pick(r).iter().find(|s| !s.is_empty()).cloned());
+                let Some(object) = first(|r| &r.1) else { continue };
+                let speed = chain.iter().map(|r| r.4).find(|s| *s > 0).unwrap_or(1000) as f32;
+                out.projectiles.push(Projectile { id: row.0.clone(), object, flight: first(|r| &r.2), impact: first(|r| &r.3), speed });
+            }
+        }
         out
     }
 }
@@ -127,7 +148,7 @@ mod tests {
         anims.sort();
         anims.dedup();
         println!("{} animations the class has", anims.len());
-        let picked: Vec<&str> = ["Arc", "ChargeStaff", "Fulgurate", "Blight", "Sunder", "PowerShotFire"].into_iter().filter(|a| anims.contains(a)).chain(anims.iter().copied().step_by(12)).collect();
+        let picked: Vec<&str> = ["Arc", "ChargeStaff", "Fulgurate", "Blight", "Sunder", "PowerShotFire", "Fireball", "Spark", "BallLightning", "FrostBolt"].into_iter().filter(|a| anims.contains(a)).chain(anims.iter().copied().step_by(12)).collect();
         let (mut played, mut timed, mut drawn) = (0, 0, 0);
         let started = std::time::Instant::now();
         for anim in &picked {
@@ -143,7 +164,14 @@ mod tests {
                 .into_iter()
                 .filter_map(|h| crate::weapons::pick(&catalog.items, &h.stance, class).map(|i| (h.role, h.socket.to_string(), i.object.clone())))
                 .collect();
-            let scene = crate::scene::Scene::load(class, anim, steps, held, &mut loader);
+            let skills: Vec<&Skill> = catalog.skills.iter().filter(|s| s.animation.as_deref() == Some(*anim)).collect();
+            let names: Vec<&str> = skills.iter().flat_map(|s| [s.id.as_str(), s.active.as_str(), s.name.as_str()]).chain([*anim]).collect();
+            let fired = crate::projectile::candidates(&catalog.projectiles, &names).first().copied();
+            let scene = crate::scene::Scene::load(class, anim, steps, held, fired, &mut loader);
+            if let Some(fired) = fired {
+                let moved = scene.object.as_ref().and_then(|o| o.effects.as_ref()).map_or(0, |e| e.emitters.iter().map(|e| &e.anchor).chain(e.trails.iter().map(|t| &t.anchor)).filter(|a| a.bones.iter().any(|b| scene.object.as_ref().and_then(|o| o.skeleton.as_ref()).is_some_and(|s| s.names[b.0] == "projectile"))).count());
+                println!("     fires {} ({}), {} flights {:?}, {} effects fly", fired.id, fired.object, scene.flights.len(), scene.flights.iter().take(2).map(|f| (&f.clip, f.start, f.guessed)).collect::<Vec<_>>(), moved);
+            }
             for s in scene.object.iter().flat_map(|o| o.sources.iter()).filter(|s| matches!(s.role, "main hand" | "off hand")) {
                 println!("     {} {} {:?}", s.role, s.path, s.problem);
             }
