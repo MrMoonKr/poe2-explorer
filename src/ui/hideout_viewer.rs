@@ -1304,4 +1304,122 @@ mod tests {
         println!("{} of {} hideouts have an environment, {} with both cubes", lit_rooms, paths.len(), cubes);
         assert!(drawn * 10 >= paths.len() * 9, "{drawn} of {}", paths.len());
     }
+
+    /// How many particles a real scene's doodads would keep alive and what working them out would cost: each doodad
+    /// model with effects once, its effects that always run simulated at a few moments, then counted once a copy.
+    /// `SCENES="a.hideout;b.dgr"` picks the scenes.
+    #[test]
+    #[ignore = "needs the game files"]
+    fn scene_effects_census() {
+        use crate::ui::effects::sim::{self, Clock, Poses};
+        use crate::ui::effects::{pool::Pool, When};
+        let (reader, steam, index) = crate::parsers::real_install();
+        let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let many = |paths: &[String]| crate::bundles::extract::extract_many(paths, &index, reader.as_ref(), steam.as_ref());
+        let schema: Option<crate::dat::schema::Schema> = std::fs::read_to_string(crate::settings::AppSettings::get_app_data_dir().join("schema.min.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+        let files = Files { one: &one, many: &many, schema: schema.as_ref() };
+        let scenes: Vec<String> = std::env::var("SCENES").map(|v| v.split(';').map(str::to_string).collect()).unwrap_or_else(|_| {
+            ["metadata/terrain/hideouts/beaconofsalvation/decoration.hideout", "metadata/terrain/gallows/act1/1_11/graphs/huntinggroundse_n.dgr"].map(str::to_string).to_vec()
+        });
+        for path in &scenes {
+            let started = std::time::Instant::now();
+            let scene = if path.ends_with(".dgr") { Hideout::level(path, &files) } else { Hideout::load(path, &files) };
+            println!("\n{path}: built in {:.1}s, {} doodad models in {} copies", started.elapsed().as_secs_f32(), scene.doodads.len(), scene.doodads.iter().map(|d| d.placed.len()).sum::<usize>());
+            let (mut with, mut copies, mut particles, mut stateless, mut kept, mut emitters, mut trails) = (0, 0, 0usize, 0.0f64, 0.0f64, 0, 0);
+            let mut busiest: Vec<(usize, usize, String)> = Vec::new();
+            let mut mention = 0;
+            for set in &scene.doodads {
+                let text = |p: &str| one(&p.to_ascii_lowercase()).map(|b| crate::parsers::utils::decode_text_lossy(&b).to_string()).unwrap_or_default();
+                let ao = text(&set.path);
+                let aoc = text(&format!("{}c", set.path));
+                let both = format!("{ao}{aoc}");
+                let low = both.to_ascii_lowercase();
+                if low.contains(".pet") || low.contains(".epk") || low.contains("particleeffects") || low.contains(".trl") {
+                    mention += 1;
+                    let skeleton = low.contains(".ast");
+                    let line = low.lines().find(|l| l.contains(".pet") || l.contains(".epk") || l.contains(".trl")).unwrap_or("").trim().chars().take(140).collect::<String>();
+                    println!("    mentions effects ({} copies, skeleton {skeleton}): {}  {line}", set.placed.len(), set.path);
+                }
+                let mut loader = |p: &str| one(p);
+                let Some(object) = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(&set.path, None, &mut loader) else { continue };
+                let (Some(effects), Some(skeleton)) = (&object.effects, &object.skeleton) else { continue };
+                if !effects.emitters.is_empty() || !effects.trails.is_empty() {
+                    let mut clips: Vec<String> = effects.emitters.iter().map(|e| &e.when).chain(effects.trails.iter().map(|t| &t.when)).map(|w| match w { When::Always => "always".to_string(), When::During { clip, .. } => clip.clone() }).collect();
+                    clips.sort();
+                    clips.dedup();
+                    println!("    effects {} emitters, {} trails, {} copies, clips {:?} of {:?}: {}", effects.emitters.len(), effects.trails.len(), set.placed.len(), clips, skeleton.clips.iter().map(|c| c.name.as_str()).take(6).collect::<Vec<_>>(), set.path);
+                }
+                let always = effects.emitters.iter().filter(|e| matches!(e.when, When::Always)).count() + effects.trails.iter().filter(|t| matches!(t.when, When::Always)).count();
+                if always == 0 {
+                    continue;
+                }
+                with += 1;
+                copies += set.placed.len();
+                emitters += effects.emitters.len();
+                trails += effects.trails.len();
+                // The same moments for every model: ten seconds in, at sixty frames a second for a second.
+                let mut poses = Poses::default();
+                let mut pool = Pool::new(effects);
+                let (mut most, mut spent, mut spent_kept) = (0, 0.0, 0.0);
+                for step in 0..60 {
+                    let clock = Clock { clip: None, length: 0.0, looping: false, now: 10.0 + step as f64 / 60.0 };
+                    let t = std::time::Instant::now();
+                    let frame = sim::frame(effects, skeleton, &clock, &mut poses);
+                    spent += t.elapsed().as_secs_f64();
+                    let t = std::time::Instant::now();
+                    let left = sim::frame_without(effects, skeleton, &clock, &mut poses, &pool.kept);
+                    let _ = pool.update(effects, skeleton, &clock, &mut poses);
+                    spent_kept += t.elapsed().as_secs_f64();
+                    most = most.max(frame.particles + left.particles);
+                }
+                let each = most;
+                particles += each * set.placed.len();
+                stateless += spent * 1000.0 / 60.0 * set.placed.len() as f64;
+                kept += spent_kept * 1000.0 / 60.0 * set.placed.len() as f64;
+                busiest.push((each * set.placed.len(), set.placed.len(), set.path.clone()));
+            }
+            busiest.sort_by(|a, b| b.0.cmp(&a.0));
+            println!("  {mention} doodad models mention effects in their .ao or .aoc");
+            println!("  {with} models with effects that always run, in {copies} copies ({emitters} emitters, {trails} trails)");
+            println!("  {particles} particles alive at most; a frame on the processor: {stateless:.2} ms worked out afresh, {kept:.2} ms with the card keeping them");
+            for (n, placed, path) in busiest.iter().take(8) {
+                println!("    {n:>7} particles  {placed:>4} copies  {path}");
+            }
+        }
+    }
+
+    /// How many of the game's terrain objects carry effects, and how many of those have no skeleton to hang them on.
+    #[test]
+    #[ignore = "needs the game files"]
+    fn terrain_objects_with_effects() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let mut all: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| (p.starts_with("metadata/terrain/") || p.starts_with("metadata/effects/environment/")) && p.ends_with(".ao")).collect();
+        all.sort();
+        // Every `SCAN_STEP`th object (25 unless set): reading them all takes most of an hour.
+        let step = std::env::var("SCAN_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+        println!("{} terrain objects, reading every {step}th", all.len());
+        let (mut with, mut without_skeleton, mut skipped) = (0, 0, 0);
+        let mut examples = Vec::new();
+        for path in all.iter().step_by(step) {
+            let Some(bytes) = one(path) else { skipped += 1; continue };
+            let ao = crate::parsers::utils::decode_text_lossy(&bytes).to_ascii_lowercase();
+            let aoc = one(&format!("{path}c")).map(|b| crate::parsers::utils::decode_text_lossy(&b).to_ascii_lowercase()).unwrap_or_default();
+            let text = format!("{ao}{aoc}");
+            if !(text.contains(".pet") || text.contains(".epk") || text.contains(".trl")) {
+                continue;
+            }
+            with += 1;
+            if !text.contains(".ast") {
+                without_skeleton += 1;
+                if examples.len() < 8 {
+                    examples.push(path.clone());
+                }
+            }
+        }
+        println!("{} read, {with} with effects, {without_skeleton} of those with no skeleton, {skipped} unread", all.len().div_ceil(step));
+        for e in examples {
+            println!("  {e}");
+        }
+    }
 }
