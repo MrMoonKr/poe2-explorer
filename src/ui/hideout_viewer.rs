@@ -246,8 +246,20 @@ pub(crate) struct Kit {
     candidates: Vec<Candidate>,
     /// The `.gft`'s fill tiles by ground type section, as places in `candidates`; they carry `FILL_TAG`, so no slot asks for them.
     pub fills: Vec<(String, Vec<usize>)>,
+    /// The `.gft`'s fill rooms by the same sections: small rooms of tiles and doodads laid over fill as a tile is.
+    pub fill_rooms: Vec<(String, Vec<FillRoom>)>,
     /// The ground type the level's outside and void stand on: its `.gt`'s name, which names a fill section.
     pub outer: Option<String>,
+}
+
+/// A room a `.gft` section offers as fill, with its weight against the section's tiles and the lies it names (none: any).
+pub(crate) struct FillRoom {
+    pub path: String,
+    pub arm: ArmFile,
+    /// Its size in tiles, unturned.
+    pub size: [u32; 2],
+    pub weight: u32,
+    pub rotations: Vec<String>,
 }
 
 /// The tag fill tiles are given among the candidates, which no slot's tag can be.
@@ -289,21 +301,29 @@ impl Kit {
                 Some(Candidate { path: e.tdt_file, header, weight: e.weight.unwrap_or(1).max(1) })
             })
             .collect();
-        // Fill tiles, whose `.arm` fills are not laid.
+        // Fill tiles and fill rooms, by ground type section.
         let gft = setting("FillTiles").and_then(|p| text(&p)).and_then(|t| crate::parsers::text_formats::gft::parse(&t).ok());
-        let mut fills = Vec::new();
+        let (mut fills, mut fill_rooms) = (Vec::new(), Vec::new());
         for section in gft.map(|g| g.sections).unwrap_or_default() {
-            let mut tiles = Vec::new();
-            for file in section.files.iter().filter(|f| f.path.to_ascii_lowercase().ends_with(".tdt")) {
+            let (mut tiles, mut arms) = (Vec::new(), Vec::new());
+            for file in &section.files {
+                if file.path.to_ascii_lowercase().ends_with(".arm") {
+                    let Some(arm) = text(&file.path).and_then(|t| crate::parsers::arm::parse(&t).ok()) else { continue };
+                    let Slot::K(k) = &arm.root_slot else { continue };
+                    let size = [k.width, k.height];
+                    arms.push(FillRoom { path: file.path.clone(), arm, size, weight: file.weight.max(1), rotations: file.rotations.clone() });
+                    continue;
+                }
                 let Ok(mut header) = crate::parsers::tdt::read_tile(&file.path, &|p: &str| (files.one)(p)) else { continue };
                 header.tag = FILL_TAG.to_string();
                 tiles.push(candidates.len());
                 candidates.push(Candidate { path: file.path.clone(), header, weight: file.weight.max(1) });
             }
-            fills.push((section.name, tiles));
+            fills.push((section.name.clone(), tiles));
+            fill_rooms.push((section.name, arms));
         }
         let outer = setting("OuterGroundType").and_then(|p| text(&p)).and_then(|t| crate::parsers::text_formats::gt::parse(&t).ok()).map(|g| g.name);
-        Ok(Kit { tsi, folder: folder.to_string(), rooms, candidates, fills, outer })
+        Ok(Kit { tsi, folder: folder.to_string(), rooms, candidates, fills, fill_rooms, outer })
     }
 
     /// How high the tile set's storeys stand and what its ground is drawn in.
@@ -322,6 +342,11 @@ impl Kit {
     /// The fill tiles of a ground type's section, by name, case ignored.
     pub fn fill(&self, section: &str) -> &[usize] {
         self.fills.iter().find(|(name, _)| name.eq_ignore_ascii_case(section)).map_or(&[], |(_, tiles)| tiles.as_slice())
+    }
+
+    /// The fill rooms of a ground type's section, by name, case ignored.
+    pub fn fill_rooms(&self, section: &str) -> &[FillRoom] {
+        self.fill_rooms.iter().find(|(name, _)| name.eq_ignore_ascii_case(section)).map_or(&[], |(_, rooms)| rooms.as_slice())
     }
 
     /// A setting of the `master.tsi` as a number.

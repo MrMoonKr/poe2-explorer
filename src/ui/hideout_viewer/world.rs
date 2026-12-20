@@ -1,11 +1,11 @@
-//! Levels in 3D: a `.dgr` graph laid out as rooms on its grid of cells, each room's tiles drawn as copies of their `.tgm` cells.
+﻿//! Levels in 3D: a `.dgr` graph laid out as rooms on its grid of cells, each room's tiles drawn as copies of their `.tgm` cells.
 //!
 //! The graph's nodes sit on a grid of cells, `RoomUnitSize` tiles each, that overlap their neighbours by `RoomOverlap`
 //! tiles. Its edges are lines (cliffs, ledges, roads) drawn from cell to cell. A room says which line crosses each of its
 //! sides and how high each corner stands, so a named node takes a room of its tag and every other cell the room whose
 //! sides and corners match the lines through it. Lines that raise the ground (a ledge) raise the corners on their right.
 
-use super::{counted, edge_name, edges_meet, file_name, lay, text_of, Bent, Candidate, Decals, Doodads, DoodadSet, Files, Hideout, Kit, Lie, Meshes, Placement, Terrain, TILE};
+use super::{counted, edge_name, edges_meet, file_name, lay, text_of, Bent, Candidate, Decals, Doodads, DoodadSet, Files, FillRoom, Hideout, Kit, Lie, Meshes, Placement, Terrain, TILE};
 use crate::parsers::arm::{ArmFile, Slot};
 use crate::parsers::level::DgrGraph;
 use crate::parsers::model::pose::Mat4;
@@ -395,7 +395,6 @@ fn raising(rooms: &[Room]) -> HashSet<String> {
     lines
 }
 
-/// A turn and shift in the ground plane, then a height, as the rows of a matrix acting on a point.
 /// Covers each of `spots` with fill tiles of `tiles`, picked by weight and the spot and turned by it, south-west first.
 /// A tile goes where its whole footprint is `free`, shifted back over the spot if it must be, and over another fill tile
 /// only where nothing else fits. Each tile laid, with the spot it was laid for: `(tile, its south-west spot, lie, spot)`.
@@ -441,17 +440,85 @@ fn fill(spots: &[[i64; 2]], tiles: &[usize], candidates: &[Candidate], free: &dy
     laid
 }
 
-/// The tiles a fill slot takes: its section's, or for a forced blank the default section's blank ones.
-fn fill_tiles(kit: &Kit, name: &str) -> Vec<usize> {
+/// The tiles and rooms a fill takes: its section's, else the default section's; a forced blank only the default
+/// section's blank tiles, and no room.
+fn fill_section<'k>(kit: &'k Kit, name: &str) -> (Vec<usize>, &'k [FillRoom]) {
     if name.eq_ignore_ascii_case("forcedblank") {
         let default = kit.fill("default");
         let blank: Vec<usize> = default.iter().copied().filter(|&t| file_name(&kit.candidates[t].path).to_ascii_lowercase().starts_with("blank")).collect();
-        return if blank.is_empty() { default.to_vec() } else { blank };
+        return (if blank.is_empty() { default.to_vec() } else { blank }, &[]);
     }
-    let own = kit.fill(name);
-    if own.is_empty() { kit.fill("default").to_vec() } else { own.to_vec() }
+    let section = if kit.fill(name).is_empty() && kit.fill_rooms(name).is_empty() { "default" } else { name };
+    (kit.fill(section).to_vec(), kit.fill_rooms(section))
 }
 
+/// A fill room laid over fill: which of its section's rooms, how it lies, its south-west spot and the storey it stands on.
+#[derive(Debug, PartialEq)]
+struct FillLaid {
+    room: usize,
+    lie: Lie,
+    at: [i64; 2],
+    storey: i32,
+}
+
+/// A spot's roll, the same every time for the spot.
+fn mix([x, y]: [i64; 2]) -> u64 {
+    let mut h = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (y as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    h ^= h >> 31;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^ (h >> 33)
+}
+
+/// Lays fill rooms over `spots`, south-west first. At each spot a roll over the weights of the section's tiles
+/// (`tile_weight`, all told) and rooms picks a room as often as its weight says; it goes there, its south-west corner on
+/// the spot, lying one of the ways it names, where its whole footprint is `free` and `level` stands it on one storey.
+/// The rooms laid, and the spots they leave to tiles.
+fn fill_with_rooms(spots: &[[i64; 2]], tile_weight: u64, rooms: &[FillRoom], free: &dyn Fn([i64; 2]) -> bool, level: &dyn Fn(&[[i64; 2]]) -> Option<i32>) -> (Vec<FillLaid>, Vec<[i64; 2]>) {
+    let mut spots = spots.to_vec();
+    spots.sort_by_key(|s| (s[1], s[0]));
+    let room_weight: u64 = rooms.iter().map(|r| r.weight.max(1) as u64).sum();
+    let (mut laid, mut covered) = (Vec::new(), HashSet::new());
+    if room_weight > 0 {
+        for &spot in &spots {
+            if covered.contains(&spot) {
+                continue;
+            }
+            let hash = mix(spot);
+            let Some(mut roll) = (hash % (tile_weight + room_weight)).checked_sub(tile_weight) else { continue };
+            let room = rooms
+                .iter()
+                .position(|r| {
+                    let weight = r.weight.max(1) as u64;
+                    roll.checked_sub(weight).map(|rest| roll = rest).is_none()
+                })
+                .unwrap_or(0);
+            let named: Vec<Lie> = rooms[room].rotations.iter().filter_map(|r| Lie::named(r)).collect();
+            let lies = if named.is_empty() { Lie::ALL.to_vec() } else { named };
+            let start = (hash >> 40) as usize % lies.len();
+            for k in 0..lies.len() {
+                let lie = lies[(start + k) % lies.len()];
+                let [w, h] = lie.size(rooms[room].size).map(|v| v as i64);
+                let footprint: Vec<[i64; 2]> = (0..h).flat_map(|j| (0..w).map(move |i| [spot[0] + i, spot[1] + j])).collect();
+                if !footprint.iter().all(|&s| free(s) && !covered.contains(&s)) {
+                    continue;
+                }
+                let Some(storey) = level(&footprint) else { continue };
+                covered.extend(footprint);
+                laid.push(FillLaid { room, lie, at: spot, storey });
+                break;
+            }
+        }
+    }
+    let left = spots.into_iter().filter(|s| !covered.contains(s)).collect();
+    (laid, left)
+}
+
+/// The turn `a` then `b` as one: `b` turns first, as a point sees them.
+fn turned(a: super::Turn, b: super::Turn) -> super::Turn {
+    std::array::from_fn(|i| std::array::from_fn(|j| a[i][0] * b[0][j] + a[i][1] * b[1][j]))
+}
+
+/// A turn and shift in the ground plane, then a height, as the rows of a matrix acting on a point.
 fn matrix(m: super::Turn, o: [f32; 3]) -> Mat4 {
     [[m[0][0], m[1][0], 0.0, 0.0], [m[0][1], m[1][1], 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [o[0], o[1], o[2], 1.0]]
 }
@@ -485,7 +552,8 @@ impl Hideout {
         let grid = Grid::draw(&graph, &raising(&rooms));
         let laid = lay_rooms(&graph, &rooms, &grid, &mut notes);
         level.left_out.extend(notes);
-        level.build_rooms(&rooms, &laid, &kit, files, pitch, &terrain);
+        let extent = grid.size.map(|c| (c as u32 * pitch + overlap) as i64);
+        level.build_rooms(&rooms, &laid, &kit, files, pitch, extent, &terrain);
         level
     }
 
@@ -503,150 +571,22 @@ impl Hideout {
         }
     }
 
-    /// Lays the outer ground type's fill tiles over every spot no room holds, out to `OuterBufferSize` tiles past the
-    /// rooms, each as high as the room nearest it stands. How many were laid.
+    /// Builds every room laid: its tiles, its fill, the doodads and decals it places, each carried into the world where the
+    /// room lies; then the fill outside them. Rooms overlap their neighbours by a tile; a tile's place goes to the room laid there first.
     #[allow(clippy::too_many_arguments)]
-    fn fill_outside(&mut self, kit: &Kit, laid: &[Laid], owner: &HashMap<[i64; 2], usize>, files: &Files, meshes: &mut Meshes, terrain: &Terrain, copies: &mut HashMap<String, (std::sync::Arc<MeshData>, Vec<Mat4>)>, notes: &mut Vec<String>) -> usize {
-        let candidates = kit.candidates.as_slice();
-        let Some(outer) = kit.outer.as_deref() else { return 0 };
-        let tiles = kit.fill(outer);
-        if tiles.is_empty() || owner.is_empty() {
-            notes.push(format!("The tile set has no fill tiles for its outer ground {outer}."));
-            return 0;
-        }
-        let buffer = kit.number("OuterBufferSize").unwrap_or(0.0).max(0.0) as i64;
-        let (x0, x1) = (owner.keys().map(|k| k[0]).min().unwrap_or(0) - buffer, owner.keys().map(|k| k[0]).max().unwrap_or(0) + buffer);
-        let (y0, y1) = (owner.keys().map(|k| k[1]).min().unwrap_or(0) - buffer, owner.keys().map(|k| k[1]).max().unwrap_or(0) + buffer);
-        // Each open spot is as high as the room nearest it, spread out from the rooms' edges.
-        let mut nearest: HashMap<[i64; 2], usize> = HashMap::new();
-        let mut queue: VecDeque<[i64; 2]> = VecDeque::new();
-        for (&spot, &n) in owner {
-            nearest.insert(spot, n);
-            queue.push_back(spot);
-        }
-        while let Some(p) = queue.pop_front() {
-            let n = nearest[&p];
-            for d in STEP {
-                let q = [p[0] + d[0] as i64, p[1] + d[1] as i64];
-                if q[0] < x0 || q[0] > x1 || q[1] < y0 || q[1] > y1 || nearest.contains_key(&q) {
-                    continue;
-                }
-                nearest.insert(q, n);
-                queue.push_back(q);
-            }
-        }
-        let open: Vec<[i64; 2]> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| [x, y])).filter(|s| !owner.contains_key(s)).collect();
-        let placements: Vec<Placement> = fill(&open, tiles, candidates, &|s| !owner.contains_key(&s))
-            .into_iter()
-            .map(|(tile, at, lie, spot)| {
-                let storey = nearest.get(&spot).map_or(0, |&n| laid[n].storey);
-                Placement { tile, at, lie, corners: [storey; 4] }
-            })
-            .collect();
-        let mut scratch = Hideout::empty();
-        let cells = scratch.read_cells(candidates, &placements, files, meshes, terrain.ground.as_deref());
-        for (_, name, mesh, turn, at) in lay(candidates, &placements, &cells, meshes, &mut Bent::new(), terrain.storey) {
-            copies.entry(name).or_insert_with(|| (mesh.clone(), Vec::new())).1.push(matrix(turn, at));
-        }
-        for note in scratch.left_out {
-            if !notes.contains(&note) {
-                notes.push(note);
-            }
-        }
-        placements.len()
-    }
-
-    /// Builds every room laid: its tiles, the doodads and decals it places, each carried into the world where the room lies.
-    /// Rooms overlap their neighbours by a tile; a tile's place goes to the room laid there first.
-    fn build_rooms(&mut self, rooms: &[Room], laid: &[Laid], kit: &Kit, files: &Files, pitch: u32, terrain: &Terrain) {
-        let candidates = kit.candidates.as_slice();
-        let storey = terrain.storey;
-        let mut filled = 0;
-        let (mut meshes, mut bent) = (Meshes::new(), Bent::new());
-        let mut copies: HashMap<String, (std::sync::Arc<MeshData>, Vec<Mat4>)> = HashMap::new();
-        let mut owner: HashMap<[i64; 2], usize> = HashMap::new();
-        let (mut doodads, mut decals) = (Doodads::default(), Decals::default());
-        let mut tiles: HashMap<String, usize> = HashMap::new();
-        let mut used: HashMap<usize, usize> = HashMap::new();
-        let mut notes: Vec<String> = Vec::new();
+    fn build_rooms(&mut self, rooms: &[Room], laid: &[Laid], kit: &Kit, files: &Files, pitch: u32, extent: [i64; 2], terrain: &Terrain) {
+        let mut build = Builder { kit, files, terrain, meshes: Meshes::new(), bent: Bent::new(), copies: HashMap::new(), owner: HashMap::new(), doodads: Doodads::default(), decals: Decals::default(), tiles: HashMap::new(), used: HashMap::new(), notes: Vec::new(), filled: 0, fill_rooms: 0, grounds: HashMap::new(), sections: HashMap::new() };
         for (n, place) in laid.iter().enumerate() {
             let room = &rooms[place.room];
-            *used.entry(place.room).or_default() += 1;
+            *build.used.entry(room.path.clone()).or_default() += 1;
             let (m, o) = place.lie.transform(room.tiles[0] as f32 * TILE, room.tiles[1] as f32 * TILE);
-            let shift = [place.at[0] as f32 * pitch as f32 * TILE + o[0], place.at[1] as f32 * pitch as f32 * TILE + o[1], -(place.storey as f32) * storey];
-            let to_world = matrix(m, shift);
-            let tile_of = |[x, y]: [f32; 2]| -> [i64; 2] {
-                let at = [m[0][0] * x + m[0][1] * y + shift[0], m[1][0] * x + m[1][1] * y + shift[1]];
-                [(at[0] / TILE).floor() as i64, (at[1] / TILE).floor() as i64]
-            };
-            let mut scratch = Hideout::empty();
-            let mut placements: Vec<Placement> = scratch.place(&room.arm, candidates);
-            // The room's fill slots take fill tiles, standing as high as the slots' corners about them.
-            let mut heights: HashMap<[i64; 2], i32> = HashMap::new();
-            for p in &placements {
-                let [w, h] = p.lie.size(candidates[p.tile].header.size).map(|v| v as i64);
-                for (k, d) in [[0, 0], [w, 0], [w, h], [0, h]].into_iter().enumerate() {
-                    heights.insert([p.at[0] + d[0], p.at[1] + d[1]], p.corners[k]);
-                }
-            }
-            let mut slots: HashMap<String, Vec<[i64; 2]>> = HashMap::new();
-            for (row, line) in room.arm.grid.iter().enumerate() {
-                for (col, slot) in line.iter().enumerate() {
-                    if let Slot::F { fill } = slot {
-                        slots.entry(fill.clone().unwrap_or_default()).or_default().push([col as i64, row as i64]);
-                    }
-                }
-            }
-            for (name, spots) in &slots {
-                let free: HashSet<[i64; 2]> = spots.iter().copied().collect();
-                for (tile, at, lie, _) in fill(spots, &fill_tiles(kit, name), candidates, &|s| free.contains(&s)) {
-                    let [w, h] = lie.size(candidates[tile].header.size).map(|v| v as i64);
-                    let around: Vec<i32> = [[0, 0], [w, 0], [w, h], [0, h]].iter().map(|d| heights.get(&[at[0] + d[0], at[1] + d[1]]).copied().unwrap_or(i32::MIN)).collect();
-                    let known = around.iter().copied().filter(|&v| v != i32::MIN).min().unwrap_or(0);
-                    let corners = std::array::from_fn(|k| if around[k] == i32::MIN { known } else { around[k] });
-                    placements.push(Placement { tile, at, lie, corners });
-                    filled += 1;
-                }
-            }
-            // A tile whose every place another room already holds is that room's to draw.
-            placements.retain(|p| {
-                let [w, h] = p.lie.size(candidates[p.tile].header.size);
-                let spots: Vec<[i64; 2]> = (0..h).flat_map(|j| (0..w).map(move |i| (i, j))).map(|(i, j)| tile_of([(p.at[0] as f32 + i as f32 + 0.5) * TILE, (p.at[1] as f32 + j as f32 + 0.5) * TILE])).collect();
-                if spots.iter().all(|s| owner.get(s).is_some_and(|&o| o != n)) {
-                    return false;
-                }
-                spots.into_iter().for_each(|s| {
-                    owner.entry(s).or_insert(n);
-                });
-                true
-            });
-            let cells = scratch.read_cells(candidates, &placements, files, &mut meshes, terrain.ground.as_deref());
-            let parts = lay(candidates, &placements, &cells, &meshes, &mut bent, storey);
-            for (_, name, mesh, tm, to) in &parts {
-                let turn = [[m[0][0] * tm[0][0] + m[0][1] * tm[1][0], m[0][0] * tm[0][1] + m[0][1] * tm[1][1]], [m[1][0] * tm[0][0] + m[1][1] * tm[1][0], m[1][0] * tm[0][1] + m[1][1] * tm[1][1]]];
-                let at = [m[0][0] * to[0] + m[0][1] * to[1] + shift[0], m[1][0] * to[0] + m[1][1] * to[1] + shift[1], to[2] + shift[2]];
-                copies.entry(name.clone()).or_insert_with(|| (mesh.clone(), Vec::new())).1.push(matrix(turn, at));
-            }
-            // The room's own ground, joined, only to stand its doodads and decals on.
-            let ground: Vec<_> = parts.iter().map(|(_, _, mesh, tm, to)| (&**mesh, *tm, *to)).collect();
-            if !ground.is_empty() {
-                scratch.ground = Some(crate::ui::mesh_preview::assemble(&ground));
-            }
-            let keep = |spot: [f32; 2]| owner.get(&tile_of(spot)).is_none_or(|&o| o == n);
-            scratch.stand_doodads(&room.arm, files, &mut doodads, &to_world, &keep);
-            scratch.lay_decals(&room.arm, files, &mut decals, &to_world, &keep);
-            for (path, uses) in scratch.tiles {
-                *tiles.entry(path).or_default() += uses;
-            }
-            for note in scratch.left_out {
-                if !notes.contains(&note) {
-                    notes.push(note);
-                }
-            }
+            let shift = [place.at[0] as f32 * pitch as f32 * TILE + o[0], place.at[1] as f32 * pitch as f32 * TILE + o[1], -(place.storey as f32) * terrain.storey];
+            build.arm(&room.arm, n, m, shift, true);
         }
-        filled += self.fill_outside(kit, laid, &owner, files, &mut meshes, terrain, &mut copies, &mut notes);
-        if filled > 0 {
-            notes.push(format!("{} of the tile set's fills cover its fill slots, void and outside.", counted(filled, "tile")));
+        build.outside(laid, extent);
+        let Builder { copies, doodads, decals, tiles, used, mut notes, filled, fill_rooms, .. } = build;
+        if filled + fill_rooms > 0 {
+            notes.push(format!("{} and {} of the tile set's fills cover its fill slots, void and outside.", counted(filled, "tile"), counted(fill_rooms, "fill room")));
         }
         let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         let mut sets: Vec<DoodadSet> = Vec::new();
@@ -674,7 +614,7 @@ impl Hideout {
         let mut tiles: Vec<(String, usize)> = tiles.into_iter().collect();
         tiles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.tiles = tiles;
-        let mut used: Vec<(String, usize)> = used.into_iter().map(|(r, n)| (rooms[r].path.clone(), n)).collect();
+        let mut used: Vec<(String, usize)> = used.into_iter().collect();
         used.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.rooms = used;
         self.left_out.extend(notes);
@@ -682,6 +622,288 @@ impl Hideout {
         self.left_out.extend(decals.notes());
         self.doodads = doodads.sets;
         self.decals = decals.laid;
+    }
+}
+
+/// What building a level gathers as it goes: the ground's cells as copies, which room holds each tile spot, the doodads
+/// and decals stood, and how often each tile and room is used.
+struct Builder<'a> {
+    kit: &'a Kit,
+    files: &'a Files<'a>,
+    terrain: &'a Terrain,
+    meshes: Meshes,
+    bent: Bent,
+    copies: HashMap<String, (std::sync::Arc<MeshData>, Vec<Mat4>)>,
+    owner: HashMap<[i64; 2], usize>,
+    doodads: Doodads,
+    decals: Decals,
+    tiles: HashMap<String, usize>,
+    used: HashMap<String, usize>,
+    notes: Vec<String>,
+    /// Fill tiles and fill rooms laid.
+    filled: usize,
+    fill_rooms: usize,
+    /// The ground type (`.gt`) the rooms' slot corners name, by corner in world tiles, and each ground's fill section.
+    grounds: HashMap<[i64; 2], String>,
+    sections: HashMap<String, String>,
+}
+
+impl<'a> Builder<'a> {
+    /// The fill section a ground type (`.gt`) names: its own name where the tile set fills it, else `default`.
+    fn section_of(&mut self, gt: Option<&str>) -> String {
+        let Some(gt) = gt else { return "default".to_string() };
+        let (kit, files) = (self.kit, self.files);
+        self.sections
+            .entry(gt.to_ascii_lowercase())
+            .or_insert_with(|| {
+                let name = text_of(gt, files).and_then(|t| crate::parsers::text_formats::gt::parse(&t).ok()).map(|g| g.name);
+                name.filter(|n| !kit.fill(n).is_empty() || !kit.fill_rooms(n).is_empty()).unwrap_or_else(|| "default".to_string())
+            })
+            .clone()
+    }
+
+    /// Builds a room's tiles, the fill over its fill slots and the doodads and decals it places, as room `n`, carried into
+    /// the world by the turn `m` and then `shift`. Over a room's fill go fill rooms as well as tiles; over a fill room's, tiles.
+    fn arm(&mut self, arm: &ArmFile, n: usize, m: super::Turn, shift: [f32; 3], rooms_too: bool) {
+        let kit: &'a Kit = self.kit;
+        let candidates = kit.candidates.as_slice();
+        let to_world = matrix(m, shift);
+        let tile_of = |[x, y]: [f32; 2]| -> [i64; 2] {
+            let at = [m[0][0] * x + m[0][1] * y + shift[0], m[1][0] * x + m[1][1] * y + shift[1]];
+            [(at[0] / TILE).floor() as i64, (at[1] / TILE).floor() as i64]
+        };
+        let mut scratch = Hideout::empty();
+        let mut placements: Vec<Placement> = scratch.place(arm, candidates);
+        // The room's fill slots take fill, standing as high as the slots' corners about them.
+        let mut heights: HashMap<[i64; 2], i32> = HashMap::new();
+        for p in &placements {
+            let [w, h] = p.lie.size(candidates[p.tile].header.size).map(|v| v as i64);
+            for (k, d) in [[0, 0], [w, 0], [w, h], [0, h]].into_iter().enumerate() {
+                heights.insert([p.at[0] + d[0], p.at[1] + d[1]], p.corners[k]);
+            }
+        }
+        // The ground type each slot corner of the room's tiles names, and the same corners in the world for the fill beyond.
+        let mut grounds: HashMap<[i64; 2], String> = HashMap::new();
+        for (row, line) in arm.grid.iter().enumerate() {
+            for (col, slot) in line.iter().enumerate() {
+                let Slot::K(k) = slot else { continue };
+                let at = super::corner(col, row, k);
+                let (w, h) = (k.width as i64, k.height as i64);
+                for (c, d) in k.corners.iter().zip([[0, 0], [w, 0], [w, h], [0, h]]) {
+                    if let Some(gt) = c.ground.as_deref().filter(|g| !g.is_empty()) {
+                        grounds.entry([at[0] + d[0], at[1] + d[1]]).or_insert_with(|| gt.to_string());
+                    }
+                }
+            }
+        }
+        if rooms_too {
+            for (&[x, y], gt) in &grounds {
+                let (x, y) = (x as f32 * TILE, y as f32 * TILE);
+                let at = [m[0][0] * x + m[0][1] * y + shift[0], m[1][0] * x + m[1][1] * y + shift[1]];
+                self.grounds.entry([(at[0] / TILE).round() as i64, (at[1] / TILE).round() as i64]).or_insert_with(|| gt.clone());
+            }
+        }
+        // An `F` slot names its section; an `s` slot, or an `F` naming none, takes the section of the ground about it.
+        let mut slots: HashMap<String, Vec<[i64; 2]>> = HashMap::new();
+        for (row, line) in arm.grid.iter().enumerate() {
+            for (col, slot) in line.iter().enumerate() {
+                let spot = [col as i64, row as i64];
+                let name = match slot {
+                    Slot::F { fill: Some(fill) } => fill.clone(),
+                    Slot::F { fill: None } | Slot::S => {
+                        let gt = [[0, 0], [1, 0], [1, 1], [0, 1]].iter().find_map(|d| grounds.get(&[spot[0] + d[0], spot[1] + d[1]])).cloned();
+                        self.section_of(gt.as_deref())
+                    }
+                    _ => continue,
+                };
+                slots.entry(name).or_default().push(spot);
+            }
+        }
+        let mut sections: Vec<(String, Vec<[i64; 2]>)> = slots.into_iter().collect();
+        sections.sort();
+        let mut fill_rooms: Vec<(&'a FillRoom, FillLaid)> = Vec::new();
+        for (name, spots) in &sections {
+            let free: HashSet<[i64; 2]> = spots.iter().copied().collect();
+            let (tiles, rooms) = fill_section(kit, name);
+            let rooms = if rooms_too { rooms } else { &[] };
+            let tile_weight = tiles.iter().map(|&t| candidates[t].weight.max(1) as u64).sum();
+            // A fill room stands where every slot corner about it that a tile gives stands at one storey.
+            let level = |footprint: &[[i64; 2]]| -> Option<i32> {
+                let mut known = footprint.iter().flat_map(|s| [[0, 0], [1, 0], [1, 1], [0, 1]].map(|d| [s[0] + d[0], s[1] + d[1]])).filter_map(|c| heights.get(&c).copied());
+                match known.next() {
+                    None => Some(0),
+                    Some(first) => known.all(|k| k == first).then_some(first),
+                }
+            };
+            let (laid, left) = fill_with_rooms(spots, tile_weight, rooms, &|s| free.contains(&s), &level);
+            fill_rooms.extend(laid.into_iter().map(|f| (&rooms[f.room], f)));
+            let left: HashSet<[i64; 2]> = left.into_iter().collect();
+            let open: Vec<[i64; 2]> = spots.iter().copied().filter(|s| left.contains(s)).collect();
+            for (tile, at, lie, _) in fill(&open, &tiles, candidates, &|s| left.contains(&s)) {
+                let [w, h] = lie.size(candidates[tile].header.size).map(|v| v as i64);
+                let around: Vec<i32> = [[0, 0], [w, 0], [w, h], [0, h]].iter().map(|d| heights.get(&[at[0] + d[0], at[1] + d[1]]).copied().unwrap_or(i32::MIN)).collect();
+                let known = around.iter().copied().filter(|&v| v != i32::MIN).min().unwrap_or(0);
+                let corners = std::array::from_fn(|k| if around[k] == i32::MIN { known } else { around[k] });
+                placements.push(Placement { tile, at, lie, corners });
+                self.filled += 1;
+            }
+        }
+        // A tile whose every place another room already holds is that room's to draw.
+        let owner = &mut self.owner;
+        placements.retain(|p| {
+            let [w, h] = p.lie.size(candidates[p.tile].header.size);
+            let spots: Vec<[i64; 2]> = (0..h).flat_map(|j| (0..w).map(move |i| (i, j))).map(|(i, j)| tile_of([(p.at[0] as f32 + i as f32 + 0.5) * TILE, (p.at[1] as f32 + j as f32 + 0.5) * TILE])).collect();
+            if spots.iter().all(|s| owner.get(s).is_some_and(|&o| o != n)) {
+                return false;
+            }
+            spots.into_iter().for_each(|s| {
+                owner.entry(s).or_insert(n);
+            });
+            true
+        });
+        let cells = scratch.read_cells(candidates, &placements, self.files, &mut self.meshes, self.terrain.ground.as_deref());
+        let parts = lay(candidates, &placements, &cells, &self.meshes, &mut self.bent, self.terrain.storey);
+        for (_, name, mesh, tm, to) in &parts {
+            let at = [m[0][0] * to[0] + m[0][1] * to[1] + shift[0], m[1][0] * to[0] + m[1][1] * to[1] + shift[1], to[2] + shift[2]];
+            self.copies.entry(name.clone()).or_insert_with(|| (mesh.clone(), Vec::new())).1.push(matrix(turned(m, *tm), at));
+        }
+        // The room's own ground, joined, only to stand its doodads and decals on.
+        let ground: Vec<_> = parts.iter().map(|(_, _, mesh, tm, to)| (&**mesh, *tm, *to)).collect();
+        if !ground.is_empty() {
+            scratch.ground = Some(crate::ui::mesh_preview::assemble(&ground));
+        }
+        let owner = &self.owner;
+        let keep = |spot: [f32; 2]| owner.get(&tile_of(spot)).is_none_or(|&o| o == n);
+        scratch.stand_doodads(arm, self.files, &mut self.doodads, &to_world, &keep);
+        scratch.lay_decals(arm, self.files, &mut self.decals, &to_world, &keep);
+        for (path, uses) in scratch.tiles {
+            *self.tiles.entry(path).or_default() += uses;
+        }
+        for note in scratch.left_out {
+            if !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
+        for (room, laid) in fill_rooms {
+            self.fill_room(room, &laid, n, m, shift);
+        }
+    }
+
+    /// Builds a fill room laid over fill, as room `n`, where the room or ground it fills is carried by `m` and `shift`.
+    fn fill_room(&mut self, room: &FillRoom, laid: &FillLaid, n: usize, m: super::Turn, shift: [f32; 3]) {
+        let (mf, of) = laid.lie.transform(room.size[0] as f32 * TILE, room.size[1] as f32 * TILE);
+        let o = [of[0] + laid.at[0] as f32 * TILE, of[1] + laid.at[1] as f32 * TILE];
+        let at = [m[0][0] * o[0] + m[0][1] * o[1] + shift[0], m[1][0] * o[0] + m[1][1] * o[1] + shift[1], shift[2] - laid.storey as f32 * self.terrain.storey];
+        *self.used.entry(room.path.clone()).or_default() += 1;
+        self.fill_rooms += 1;
+        self.arm(&room.arm, n, turned(m, mf), at, false);
+    }
+
+    /// Lays fill over every spot no room holds, out to `OuterBufferSize` tiles past the rooms, each as high as the room
+    /// nearest it stands: the default section's tiles and rooms within the graph's `extent` in tiles (its void cells), the
+    /// outer ground type's past it.
+    fn outside(&mut self, laid: &[Laid], extent: [i64; 2]) {
+        let kit: &'a Kit = self.kit;
+        let candidates = kit.candidates.as_slice();
+        if self.owner.is_empty() {
+            return;
+        }
+        let owner = std::mem::take(&mut self.owner);
+        let buffer = kit.number("OuterBufferSize").unwrap_or(0.0).max(0.0) as i64;
+        let (x0, x1) = (owner.keys().map(|k| k[0]).min().unwrap_or(0) - buffer, owner.keys().map(|k| k[0]).max().unwrap_or(0) + buffer);
+        let (y0, y1) = (owner.keys().map(|k| k[1]).min().unwrap_or(0) - buffer, owner.keys().map(|k| k[1]).max().unwrap_or(0) + buffer);
+        // Each open spot is as high as the room nearest it, spread out from the rooms' edges.
+        let mut nearest: HashMap<[i64; 2], usize> = HashMap::new();
+        let mut queue: VecDeque<[i64; 2]> = VecDeque::new();
+        for (&spot, &n) in &owner {
+            nearest.insert(spot, n);
+            queue.push_back(spot);
+        }
+        while let Some(p) = queue.pop_front() {
+            let n = nearest[&p];
+            for d in STEP {
+                let q = [p[0] + d[0] as i64, p[1] + d[1] as i64];
+                if q[0] < x0 || q[0] > x1 || q[1] < y0 || q[1] > y1 || nearest.contains_key(&q) {
+                    continue;
+                }
+                nearest.insert(q, n);
+                queue.push_back(q);
+            }
+        }
+        let storey_at = |s: [i64; 2]| nearest.get(&s).map_or(0, |&n| laid.get(n).map_or(0, |l| l.storey));
+        let level = |footprint: &[[i64; 2]]| {
+            let first = storey_at(footprint[0]);
+            footprint.iter().all(|&s| storey_at(s) == first).then_some(first)
+        };
+        let within = |s: [i64; 2]| (0..extent[0]).contains(&s[0]) && (0..extent[1]).contains(&s[1]);
+        let open: Vec<[i64; 2]> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| [x, y])).filter(|s| !owner.contains_key(s)).collect();
+        // A void spot takes the section of the ground at the room corner nearest it.
+        let mut ground: HashMap<[i64; 2], String> = HashMap::new();
+        let mut queue: VecDeque<[i64; 2]> = VecDeque::new();
+        for (&point, gt) in &self.grounds {
+            ground.insert(point, gt.clone());
+            queue.push_back(point);
+        }
+        while let Some(p) = queue.pop_front() {
+            for d in STEP {
+                let q = [p[0] + d[0] as i64, p[1] + d[1] as i64];
+                if q[0] < x0 || q[0] > x1 + 1 || q[1] < y0 || q[1] > y1 + 1 || ground.contains_key(&q) {
+                    continue;
+                }
+                let gt = ground[&p].clone();
+                ground.insert(q, gt);
+                queue.push_back(q);
+            }
+        }
+        let mut by_section: HashMap<String, Vec<[i64; 2]>> = HashMap::new();
+        for &spot in open.iter().filter(|&&s| within(s)) {
+            let section = self.section_of(ground.get(&spot).map(String::as_str));
+            by_section.entry(section).or_default().push(spot);
+        }
+        let mut groups: Vec<(String, Vec<[i64; 2]>)> = by_section.into_iter().collect();
+        groups.sort();
+        match kit.outer.as_deref() {
+            Some(outer) => groups.push((outer.to_string(), open.iter().copied().filter(|&s| !within(s)).collect())),
+            None => self.notes.push("The tile set names no outer ground, so nothing is laid past its rooms.".to_string()),
+        }
+        let mut fills: Vec<(&'a FillRoom, FillLaid)> = Vec::new();
+        let mut placements: Vec<Placement> = Vec::new();
+        for (name, spots) in groups {
+            let (tiles, rooms) = fill_section(kit, &name);
+            if spots.is_empty() {
+                continue;
+            }
+            if tiles.is_empty() && rooms.is_empty() {
+                self.notes.push(format!("The tile set has no fill for its ground {name}."));
+                continue;
+            }
+            let free: HashSet<[i64; 2]> = spots.iter().copied().collect();
+            let tile_weight = tiles.iter().map(|&t| candidates[t].weight.max(1) as u64).sum();
+            let (laid_rooms, left) = fill_with_rooms(&spots, tile_weight, rooms, &|s| free.contains(&s), &level);
+            fills.extend(laid_rooms.into_iter().map(|f| (&rooms[f.room], f)));
+            let left: HashSet<[i64; 2]> = left.into_iter().collect();
+            let open: Vec<[i64; 2]> = spots.into_iter().filter(|s| left.contains(s)).collect();
+            placements.extend(fill(&open, &tiles, candidates, &|s| left.contains(&s)).into_iter().map(|(tile, at, lie, spot)| Placement { tile, at, lie, corners: [storey_at(spot); 4] }));
+        }
+        self.filled += placements.len();
+        let mut scratch = Hideout::empty();
+        let cells = scratch.read_cells(candidates, &placements, self.files, &mut self.meshes, self.terrain.ground.as_deref());
+        for (_, name, mesh, turn, at) in lay(candidates, &placements, &cells, &self.meshes, &mut self.bent, self.terrain.storey) {
+            self.copies.entry(name).or_insert_with(|| (mesh.clone(), Vec::new())).1.push(matrix(turn, at));
+        }
+        for (path, uses) in scratch.tiles {
+            *self.tiles.entry(path).or_default() += uses;
+        }
+        for note in scratch.left_out {
+            if !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
+        self.owner = owner;
+        // Each fill room laid outside counts as a room of its own, past the level's, so no room's doodads give way to it.
+        for (k, (room, f)) in fills.iter().enumerate() {
+            self.fill_room(room, f, laid.len() + k, crate::ui::mesh_preview::UNTURNED, [0.0; 3]);
+        }
     }
 }
 
@@ -716,6 +938,45 @@ mod tests {
         let covered: HashSet<[i64; 2]> = laid.iter().flat_map(|l| (0..3).flat_map(move |j| (0..3).map(move |i| [l.1[0] + i, l.1[1] + j]))).collect();
         assert!(open.iter().all(|s| covered.contains(s)));
         assert!(!covered.iter().any(|&s| room(s)));
+    }
+
+    #[test]
+    fn fill_rooms_take_free_level_ground_and_leave_the_rest_to_tiles() {
+        let room = |size, rotations: &[&str]| FillRoom { path: String::new(), arm: ArmFile::default(), size, weight: 1, rotations: rotations.iter().map(|r| r.to_string()).collect() };
+        // With no tile weight every free spot rolls a room: a 2 by 3 room, laid only unturned, tiles a 4 by 6 field in four.
+        let field: Vec<[i64; 2]> = (0..6).flat_map(|y| (0..4).map(move |x| [x, y])).collect();
+        let inside: HashSet<[i64; 2]> = field.iter().copied().collect();
+        let (laid, left) = fill_with_rooms(&field, 0, &[room([2, 3], &["I"])], &|s| inside.contains(&s), &|_| Some(2));
+        assert_eq!(laid.iter().map(|l| l.at).collect::<Vec<_>>(), [[0, 0], [2, 0], [0, 3], [2, 3]]);
+        assert!(laid.iter().all(|l| l.storey == 2 && l.lie == Lie::default()));
+        assert!(left.is_empty());
+        // Where the ground under it is not level, or the room does not fit, the spots go to tiles.
+        let (laid, left) = fill_with_rooms(&field, 0, &[room([2, 3], &["I"])], &|s| inside.contains(&s), &|_| None);
+        assert!(laid.is_empty());
+        assert_eq!(left.len(), field.len());
+        let strip: Vec<[i64; 2]> = (0..4).map(|x| [x, 0]).collect();
+        let (laid, left) = fill_with_rooms(&strip, 0, &[room([2, 3], &["I"])], &|s| s[1] == 0, &|_| Some(0));
+        assert!(laid.is_empty() && left.len() == 4);
+        // Turned a quarter it lies 3 by 2, and fits a strip 3 high.
+        let (laid, _) = fill_with_rooms(&field, 0, &[room([3, 2], &["R90"])], &|s| inside.contains(&s), &|_| Some(0));
+        assert!(laid.iter().all(|l| l.lie.turns == 1));
+        assert_eq!(laid.len(), 4);
+        // With the tiles' weight far above the rooms', almost every spot is left to tiles.
+        let (laid, left) = fill_with_rooms(&field, 1_000_000, &[room([1, 1], &[])], &|s| inside.contains(&s), &|_| Some(0));
+        assert!(laid.len() < 2 && left.len() + laid.len() == field.len());
+    }
+
+    #[test]
+    fn a_fill_room_turned_inside_a_turned_room_lands_where_both_turns_take_it() {
+        let quarter = Lie { mirrored: false, turns: 1 }.transform(1.0, 1.0).0;
+        let half = turned(quarter, quarter);
+        assert_eq!(half, Lie { mirrored: false, turns: 2 }.transform(1.0, 1.0).0);
+        // `b` turns first: a mirror then a quarter turn is the room's quarter turn of a mirrored fill room.
+        let mirror = Lie { mirrored: true, turns: 0 }.transform(1.0, 1.0).0;
+        let p = [1.0, 2.0];
+        let both = turned(quarter, mirror);
+        let step = |m: super::super::Turn, p: [f32; 2]| [m[0][0] * p[0] + m[0][1] * p[1], m[1][0] * p[0] + m[1][1] * p[1]];
+        assert_eq!(step(both, p), step(quarter, step(mirror, p)));
     }
 
     #[test]
