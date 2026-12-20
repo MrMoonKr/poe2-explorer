@@ -621,12 +621,12 @@ impl Hideout {
     /// A hideout room's fill: the tiles over its fill slots go on to `placements`, and the fill rooms laid over them come
     /// back built, as parts of the room's ground, with each one's room and where it lies, for its doodads and decals.
     #[allow(clippy::type_complexity)]
-    pub(super) fn fill_hideout<'k>(&mut self, kit: &'k Kit, files: &Files, arm: &ArmFile, placements: &mut Vec<Placement>, terrain: &Terrain) -> (Vec<super::Part>, Vec<(&'k ArmFile, Mat4)>) {
+    pub(super) fn fill_hideout<'k>(&mut self, kit: &'k Kit, files: &Files, arm: &ArmFile, placements: &mut Vec<Placement>, terrain: &Terrain) -> (Vec<super::Part>, Vec<super::FillBuilt<'k>>) {
         let candidates = kit.candidates.as_slice();
         let mut sections = Sections::default();
         let (rooms, _, filled) = fill_slots(kit, files, arm, placements, true, &mut sections);
         let (mut meshes, mut bent) = (Meshes::new(), Bent::new());
-        let (mut parts, mut placed) = (Vec::new(), Vec::new());
+        let (mut parts, mut built) = (Vec::new(), Vec::new());
         let mut tiles: HashMap<String, usize> = self.tiles.drain(..).collect();
         for (room, laid) in &rooms {
             let (mf, of) = laid.lie.transform(room.size[0] as f32 * TILE, room.size[1] as f32 * TILE);
@@ -635,7 +635,10 @@ impl Hideout {
             let mut inner = scratch.place(&room.arm, candidates);
             fill_slots(kit, files, &room.arm, &mut inner, false, &mut sections);
             let cells = scratch.read_cells(candidates, &inner, files, &mut meshes, terrain.ground.as_deref());
-            for (i, name, mesh, tm, to) in lay(candidates, &inner, &cells, &meshes, &mut bent, terrain.storey) {
+            let own = lay(candidates, &inner, &cells, &meshes, &mut bent, terrain.storey);
+            let ground: Vec<_> = own.iter().map(|(_, _, mesh, tm, to)| (&**mesh, *tm, *to)).collect();
+            let ground = (!ground.is_empty()).then(|| crate::ui::mesh_preview::assemble(&ground));
+            for (i, name, mesh, tm, to) in own {
                 let at = [mf[0][0] * to[0] + mf[0][1] * to[1] + shift[0], mf[1][0] * to[0] + mf[1][1] * to[1] + shift[1], to[2] + shift[2]];
                 parts.push((i, name, mesh, turned(mf, tm), at));
             }
@@ -647,14 +650,14 @@ impl Hideout {
                     self.left_out.push(note);
                 }
             }
-            placed.push((&room.arm, matrix(mf, shift)));
+            built.push(super::FillBuilt { arm: &room.arm, placements: inner, to_room: matrix(mf, shift), ground });
         }
         self.tiles = tiles.into_iter().collect();
         self.tiles.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         if filled + rooms.len() > 0 {
             self.left_out.push(format!("{} and {} of the tile set's fills cover its fill slots.", counted(filled, "tile"), counted(rooms.len(), "fill room")));
         }
-        (parts, placed)
+        (parts, built)
     }
 }
 
@@ -710,7 +713,7 @@ impl Hideout {
     /// room lies; then the fill outside them. Rooms overlap their neighbours by a tile; a tile's place goes to the room laid there first.
     #[allow(clippy::too_many_arguments)]
     fn build_rooms(&mut self, rooms: &[Room], laid: &[Laid], kit: &Kit, files: &Files, pitch: u32, extent: [i64; 2], terrain: &Terrain) {
-        let mut build = Builder { kit, files, terrain, meshes: Meshes::new(), bent: Bent::new(), copies: HashMap::new(), owner: HashMap::new(), doodads: Doodads::default(), decals: Decals::default(), tiles: HashMap::new(), used: HashMap::new(), notes: Vec::new(), filled: 0, fill_rooms: 0, grounds: HashMap::new(), sections: Sections::default() };
+        let mut build = Builder { kit, files, terrain, meshes: Meshes::new(), bent: Bent::new(), copies: HashMap::new(), owner: HashMap::new(), doodads: Doodads::default(), decals: Decals::default(), tiles: HashMap::new(), used: HashMap::new(), notes: Vec::new(), filled: 0, fill_rooms: 0, grounds: HashMap::new(), sections: Sections::default(), objects: Default::default() };
         for (n, place) in laid.iter().enumerate() {
             let room = &rooms[place.room];
             *build.used.entry(room.path.clone()).or_default() += 1;
@@ -719,7 +722,10 @@ impl Hideout {
             build.arm(&room.arm, n, m, shift, true);
         }
         build.outside(laid, extent);
-        let Builder { copies, doodads, decals, tiles, used, mut notes, filled, fill_rooms, .. } = build;
+        let Builder { copies, mut doodads, decals, tiles, used, mut notes, filled, fill_rooms, objects, .. } = build;
+        let (sets, objects_notes) = objects.into_parts();
+        doodads.sets.extend(sets);
+        notes.extend(objects_notes);
         if filled + fill_rooms > 0 {
             notes.push(format!("{} and {} of the tile set's fills cover its fill slots, void and outside.", counted(filled, "tile"), counted(fill_rooms, "fill room")));
         }
@@ -781,6 +787,8 @@ struct Builder<'a> {
     /// The ground type (`.gt`) the rooms' slot corners name, by corner in world tiles, and each ground's fill section.
     grounds: HashMap<[i64; 2], String>,
     sections: Sections,
+    /// Each tile's own objects, stood as the rooms' tiles are laid.
+    objects: super::TileObjects,
 }
 
 impl<'a> Builder<'a> {
@@ -818,6 +826,7 @@ impl<'a> Builder<'a> {
             });
             true
         });
+        self.objects.stand(candidates, &placements, self.files, &to_world, self.terrain.storey);
         let cells = scratch.read_cells(candidates, &placements, self.files, &mut self.meshes, self.terrain.ground.as_deref());
         let parts = lay(candidates, &placements, &cells, &self.meshes, &mut self.bent, self.terrain.storey);
         for (_, name, mesh, tm, to) in &parts {
@@ -943,6 +952,7 @@ impl<'a> Builder<'a> {
             placements.extend(fill(&open, &tiles, candidates, &|s| left.contains(&s)).into_iter().map(|(tile, at, lie, spot)| Placement { tile, at, lie, corners: [storey_at(spot); 4] }));
         }
         self.filled += placements.len();
+        self.objects.stand(candidates, &placements, self.files, &crate::parsers::model::pose::IDENTITY, self.terrain.storey);
         let mut scratch = Hideout::empty();
         let cells = scratch.read_cells(candidates, &placements, self.files, &mut self.meshes, self.terrain.ground.as_deref());
         for (_, name, mesh, turn, at) in lay(candidates, &placements, &cells, &self.meshes, &mut self.bent, self.terrain.storey) {

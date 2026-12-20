@@ -203,10 +203,19 @@ impl Hideout {
                 hideout.room = Some(room);
                 let mut placements = hideout.place(&arm, &kit.candidates);
                 // The room's fill slots take the tile set's fill tiles and fill rooms; the rooms come built, to join its ground.
-                let (fill_parts, fill_rooms) = hideout.fill_hideout(&kit, files, &arm, &mut placements, &terrain);
+                let (fill_parts, mut fill_rooms) = hideout.fill_hideout(&kit, files, &arm, &mut placements, &terrain);
                 hideout.build(&kit.candidates, &placements, files, &terrain, fill_parts);
-                hideout.place_doodads(&arm, files, &fill_rooms);
-                hideout.place_decals(&arm, files, &fill_rooms);
+                hideout.place_doodads(&arm, files, &mut fill_rooms);
+                hideout.place_decals(&arm, files, &mut fill_rooms);
+                // Each tile's own objects, the room's and its fill rooms'.
+                let mut objects = TileObjects::default();
+                objects.stand(&kit.candidates, &placements, files, &crate::parsers::model::pose::IDENTITY, terrain.storey);
+                for fill in &fill_rooms {
+                    objects.stand(&kit.candidates, &fill.placements, files, &fill.to_room, terrain.storey);
+                }
+                let (sets, notes) = objects.into_parts();
+                hideout.doodads.extend(sets);
+                hideout.left_out.extend(notes);
             }
             Err(why) => hideout.left_out.push(why),
         }
@@ -262,6 +271,15 @@ pub(crate) struct FillRoom {
     pub size: [u32; 2],
     pub weight: u32,
     pub rotations: Vec<String>,
+}
+
+/// A fill room built into a hideout's room: its room, its tiles, where it lies in the room, and its own ground in its own
+/// units, to stand its doodads on.
+struct FillBuilt<'k> {
+    arm: &'k ArmFile,
+    placements: Vec<Placement>,
+    to_room: crate::parsers::model::pose::Mat4,
+    ground: Option<MeshData>,
 }
 
 /// The tag fill tiles are given among the candidates, which no slot's tag can be.
@@ -430,11 +448,14 @@ impl Hideout {
     }
 
     /// Loads each doodad the room names once and stands every copy on the ground where the room puts it.
-    fn place_doodads(&mut self, arm: &ArmFile, files: &Files, fill_rooms: &[(&ArmFile, crate::parsers::model::pose::Mat4)]) {
+    fn place_doodads(&mut self, arm: &ArmFile, files: &Files, fill_rooms: &mut [FillBuilt]) {
         let mut doodads = Doodads::default();
         self.stand_doodads(arm, files, &mut doodads, &crate::parsers::model::pose::IDENTITY, &|_| true);
-        for (room, to_room) in fill_rooms {
-            self.stand_doodads(room, files, &mut doodads, to_room, &|_| true);
+        // A fill room's doodads stand on its own ground, found in its own units, then are carried into the room.
+        for fill in fill_rooms.iter_mut() {
+            let scratch = Hideout { ground: fill.ground.take(), ..Self::empty() };
+            scratch.stand_doodads(fill.arm, files, &mut doodads, &fill.to_room, &|_| true);
+            fill.ground = scratch.ground;
         }
         self.left_out.extend(doodads.notes("the room's"));
         self.doodads = doodads.sets;
@@ -587,11 +608,13 @@ impl Hideout {
     }
 
     /// Lays each of the room's decals on the ground, a piece of its atlas picked by its tag.
-    fn place_decals(&mut self, arm: &ArmFile, files: &Files, fill_rooms: &[(&ArmFile, crate::parsers::model::pose::Mat4)]) {
+    fn place_decals(&mut self, arm: &ArmFile, files: &Files, fill_rooms: &mut [FillBuilt]) {
         let mut decals = Decals::default();
         self.lay_decals(arm, files, &mut decals, &crate::parsers::model::pose::IDENTITY, &|_| true);
-        for (room, to_room) in fill_rooms {
-            self.lay_decals(room, files, &mut decals, to_room, &|_| true);
+        for fill in fill_rooms.iter_mut() {
+            let scratch = Hideout { ground: fill.ground.take(), ..Self::empty() };
+            scratch.lay_decals(fill.arm, files, &mut decals, &fill.to_room, &|_| true);
+            fill.ground = scratch.ground;
         }
         self.left_out.extend(decals.notes());
         self.decals = decals.laid;
@@ -688,11 +711,17 @@ fn doodad_spot(doodad: &crate::parsers::arm::Doodad) -> [f32; 2] {
 
 /// The doodad's turn (the room's quaternion x, y, z, w, or its angle about the up axis in older rooms), its scale, then its spot.
 fn doodad_matrix(doodad: &crate::parsers::arm::Doodad, at: [f32; 3]) -> crate::parsers::model::pose::Mat4 {
-    let half = doodad.radians1 * 0.5;
-    let q = match (doodad.trig1, doodad.trig2, doodad.trig3, doodad.trig4) {
-        (Some(x), Some(y), Some(z), Some(w)) if x * x + y * y + z * z + w * w > 1e-6 => [x, y, z, w],
-        _ => [0.0, 0.0, half.sin(), half.cos()],
+    let quaternion = match (doodad.trig1, doodad.trig2, doodad.trig3, doodad.trig4) {
+        (Some(x), Some(y), Some(z), Some(w)) => [x, y, z, w],
+        _ => [0.0; 4],
     };
+    turn_matrix(quaternion, doodad.radians1, doodad.scale, at)
+}
+
+/// A turn given as a quaternion x, y, z, w (or, where that is empty, as an angle about the up axis), a scale, then a spot.
+fn turn_matrix(quaternion: [f32; 4], radians: f32, scale: f32, at: [f32; 3]) -> crate::parsers::model::pose::Mat4 {
+    let half = radians * 0.5;
+    let q = if quaternion.iter().map(|v| v * v).sum::<f32>() > 1e-6 { quaternion } else { [0.0, 0.0, half.sin(), half.cos()] };
     let length = q.iter().map(|v| v * v).sum::<f32>().sqrt();
     let [x, y, z, w] = q.map(|v| v / length);
     // The turn as it acts on a column vector; a point here is a row, so each row of the matrix is a column of the turn.
@@ -701,9 +730,120 @@ fn doodad_matrix(doodad: &crate::parsers::arm::Doodad, at: [f32; 3]) -> crate::p
         [2.0 * (x * y + w * z), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x)],
         [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), 1.0 - 2.0 * (x * x + y * y)],
     ];
-    let scale = if doodad.scale.is_finite() && doodad.scale > 0.0 { doodad.scale } else { 1.0 };
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let row = |i: usize| [turn[0][i] * scale, turn[1][i] * scale, turn[2][i] * scale, 0.0];
     [row(0), row(1), row(2), [at[0], at[1], at[2], 1.0]]
+}
+
+/// Where a tile's own objects may be kept: the `.tmd` beside its mesh, and the one beside its `.tdt`.
+fn tile_object_files(candidate: &Candidate, files: &Files) -> Vec<String> {
+    use crate::parsers::text_formats::tgt::{parse, Section};
+    let mut paths = Vec::new();
+    if let [tgt] = candidate.header.tgts.as_slice() {
+        let root = text_of(tgt, files).and_then(|t| parse(&t).ok()).map(|t| match t.section {
+            Section::V1(v1) => v1.tile_mesh.strip_suffix(".tgm").unwrap_or(&v1.tile_mesh).to_string(),
+            Section::V3(v3) => v3.tile_mesh_root,
+        });
+        paths.extend(root.map(|r| format!("{r}.tmd")));
+    }
+    if let Some(stem) = candidate.path.strip_suffix(".tdt").or_else(|| candidate.path.strip_suffix(".TDT")) {
+        paths.push(format!("{stem}.tmd"));
+    }
+    paths
+}
+
+/// The model a tile object draws: its `.ao`'s, else its `.fmt`.
+fn object_mesh(object: &crate::parsers::text_formats::tmd::TileObject, files: &Files) -> Option<(String, MeshData)> {
+    if !object.ao.is_empty() {
+        let path = links::normalize(&object.ao);
+        return doodad_mesh(&path, files).map(|m| (path, m));
+    }
+    let path = links::normalize(&object.fmt);
+    let model = (files.one)(&path).and_then(|b| crate::parsers::model::parse_model(&path, &b).ok())?;
+    crate::ui::mesh_preview::extract(&model).filter(|m| m.triangle_count() > 0).map(|m| (path, m))
+}
+
+/// Where a tile's own object stands in the room the tile is placed in: turned with the tile, and lifted as the tile's
+/// cells are, by how far its slot's corners stand above the tile's own (between them where they differ).
+fn object_matrix(object: &crate::parsers::text_formats::tmd::TileObject, candidate: &Candidate, placement: &Placement, storey: f32) -> crate::parsers::model::pose::Mat4 {
+    let subtile = TILE / crate::parsers::arm::SUBTILES_PER_TILE;
+    let [w, h] = candidate.header.size;
+    let (m, o) = placement.lie.transform(w as f32 * TILE, h as f32 * TILE);
+    let [fw, fh] = placement.lie.size(candidate.header.size).map(|v| v as f32 * TILE);
+    let own = placement.lie.corners(candidate.header.corners.map(i32::from));
+    let c: [i32; 4] = std::array::from_fn(|k| placement.corners[k] - own[k]);
+    let spot = object.spot.unwrap_or_else(|| object.subtile.map(|v| (v as f32 + 0.5) * subtile));
+    let at = [m[0][0] * spot[0] + m[0][1] * spot[1] + o[0], m[1][0] * spot[0] + m[1][1] * spot[1] + o[1]];
+    let (u, v) = ((at[0] / fw).clamp(0.0, 1.0), (at[1] / fh).clamp(0.0, 1.0));
+    let lift = c[0] as f32 * (1.0 - u) * (1.0 - v) + c[1] as f32 * u * (1.0 - v) + c[2] as f32 * u * v + c[3] as f32 * (1.0 - u) * v;
+    let turned = turn_matrix(object.turn, object.radians, object.scale, [spot[0], spot[1], object.height]);
+    let tile = [[m[0][0], m[1][0], 0.0, 0.0], [m[0][1], m[1][1], 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [o[0] + placement.at[0] as f32 * TILE, o[1] + placement.at[1] as f32 * TILE, -lift * storey, 1.0]];
+    crate::parsers::model::pose::mul(&turned, &tile)
+}
+
+/// Each tile's own objects read once, and the models they draw, as doodads.
+#[derive(Default)]
+struct TileObjects {
+    by_tile: HashMap<String, std::sync::Arc<Vec<crate::parsers::text_formats::tmd::TileObject>>>,
+    doodads: Doodads,
+}
+
+impl TileObjects {
+    /// Stands each placed tile's own objects where the tile lies, at the storey its slot lifts it to, carried by `to_world`.
+    fn stand(&mut self, candidates: &[Candidate], placements: &[Placement], files: &Files, to_world: &crate::parsers::model::pose::Mat4, storey: f32) {
+        // The tiles not yet read, their `.tmd` files fetched together.
+        let mut new: Vec<usize> = placements.iter().map(|p| p.tile).filter(|&t| !self.by_tile.contains_key(&candidates[t].path.to_ascii_lowercase())).collect();
+        new.sort_unstable();
+        new.dedup();
+        let wanted: Vec<(usize, Vec<String>)> = new.into_iter().map(|t| (t, tile_object_files(&candidates[t], files))).collect();
+        let paths: Vec<String> = wanted.iter().flat_map(|(_, p)| p.iter().cloned()).collect();
+        let mut read = (files.many)(&paths).into_iter();
+        for (tile, paths) in wanted {
+            let objects = paths
+                .iter()
+                .filter_map(|_| read.next().flatten())
+                .filter_map(|b| crate::parsers::text_formats::tmd::parse(&crate::parsers::utils::decode_text_lossy(&b)).ok())
+                .flat_map(|f| f.objects)
+                .collect();
+            self.by_tile.insert(candidates[tile].path.to_ascii_lowercase(), std::sync::Arc::new(objects));
+        }
+        for placement in placements {
+            let candidate = &candidates[placement.tile];
+            let objects = self.by_tile[&candidate.path.to_ascii_lowercase()].clone();
+            if objects.is_empty() {
+                continue;
+            }
+            // An object of an invisible kind (a walking blocker, say) is not drawn by the game either.
+            for object in objects.iter().filter(|o| !o.stub.to_ascii_lowercase().contains("invisible")) {
+                let key = if object.ao.is_empty() { &object.fmt } else { &object.ao };
+                let path = links::normalize(key);
+                if path.is_empty() || self.doodads.unread.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                    continue;
+                }
+                let set = match self.doodads.sets.iter().position(|s| s.path.eq_ignore_ascii_case(&path)) {
+                    Some(set) => set,
+                    None => match object_mesh(object, files) {
+                        Some((path, mesh)) => {
+                            self.doodads.sets.push(DoodadSet { path, mesh: std::sync::Arc::new(mesh), placed: Vec::new() });
+                            self.doodads.sets.len() - 1
+                        }
+                        None => {
+                            self.doodads.unread.push(path);
+                            continue;
+                        }
+                    },
+                };
+                let placed = crate::parsers::model::pose::mul(&object_matrix(object, candidate, placement, storey), to_world);
+                self.doodads.sets[set].placed.push(placed);
+            }
+        }
+    }
+
+    /// The models stood, to join the rooms' doodads, and what could not be.
+    fn into_parts(self) -> (Vec<DoodadSet>, Vec<String>) {
+        let notes = self.doodads.notes("the tiles' own");
+        (self.doodads.sets, notes)
+    }
 }
 
 /// The ground's triangles by the tile they lie over, to find the ground's height under a point.
@@ -1072,6 +1212,27 @@ mod tests {
         let heights = Heights::new(&ground);
         assert_eq!(heights.top(100.0, 100.0), Some(-40.0));
         assert_eq!(heights.top(400.0, 400.0), None);
+    }
+
+    #[test]
+    fn a_tile_object_turns_and_rises_with_its_tile() {
+        let object = crate::parsers::text_formats::tmd::TileObject { subtile: [0, 0], spot: Some([50.0, 100.0]), height: -10.0, radians: 0.0, turn: [0.0, 0.0, 0.0, 1.0], flag: false, scale: 1.0, ao: String::new(), name: String::new(), fmt: String::new(), stub: String::new() };
+        let header = TdtHeader { version: 15, tgts: Vec::new(), tag: String::new(), size: [2, 1], edges: Default::default(), base: None, corners: [0; 4] };
+        let candidate = Candidate { path: String::new(), header, weight: 1 };
+        // Unturned at (3, 4) on a slot a storey up: it keeps its spot in the tile, carried to the slot and lifted.
+        let flat = Placement { tile: 0, at: [3, 4], lie: Lie::default(), corners: [1; 4] };
+        let m = object_matrix(&object, &candidate, &flat, 100.0);
+        assert_eq!(m[3], [3.0 * TILE + 50.0, 4.0 * TILE + 100.0, -10.0 - 100.0, 1.0]);
+        // A quarter turn clockwise takes the tile's south edge to its west: the spot 50 east and 100 north lands 100 east
+        // and 50 north of the 1 by 2 footprint's south-west corner once turned, as a cell's corner does.
+        let turned = Placement { tile: 0, at: [0, 0], lie: Lie { mirrored: false, turns: 1 }, corners: [0; 4] };
+        let (t, o) = turned.lie.transform(2.0 * TILE, TILE);
+        let expect = [t[0][0] * 50.0 + t[0][1] * 100.0 + o[0], t[1][0] * 50.0 + t[1][1] * 100.0 + o[1]];
+        let m = object_matrix(&object, &candidate, &turned, 100.0);
+        assert!((m[3][0] - expect[0]).abs() < 1e-3 && (m[3][1] - expect[1]).abs() < 1e-3);
+        assert!((0.0..=TILE).contains(&m[3][0]) && (0.0..=2.0 * TILE).contains(&m[3][1]));
+        // Its own axes turn with the tile.
+        assert!((m[0][0] - t[0][0]).abs() < 1e-6 && (m[0][1] - t[1][0]).abs() < 1e-6);
     }
 
     /// `cargo test --release hideouts_real_data -- --ignored --nocapture`
