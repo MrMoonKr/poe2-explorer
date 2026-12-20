@@ -526,6 +526,12 @@ struct FlightPipelines {
     /// Group 2 of the flown cards: the effect's settings, then the particles, their flights and their order.
     cards_layout: wgpu::BindGroupLayout,
     cards: [wgpu::RenderPipeline; 3],
+    /// The same cards drawn at half size, gathering colour and what still shows behind (`SceneTargets::low`).
+    low_cards: [wgpu::RenderPipeline; 3],
+    /// Lays the half-size effects over the picture.
+    composite: wgpu::RenderPipeline,
+    composite_layout: wgpu::BindGroupLayout,
+    composite_sampler: wgpu::Sampler,
 }
 
 impl FlightPipelines {
@@ -597,7 +603,68 @@ impl FlightPipelines {
             })
             .collect();
         let cards = made?.try_into().map_err(|_| "three blends make three pipelines".to_string())?;
-        Ok(Self { simulate, advance, pool_layout, lay, lay_layout, begin, sort, flight_layout, order_layout, cards_layout, cards })
+        // At half size the alpha keeps how much of what is behind still shows: a blend dims it by the card's alpha,
+        // an added card leaves it.
+        use wgpu::BlendFactor::{One, OneMinusSrcAlpha, Zero};
+        let behind = |dims: bool| wgpu::BlendComponent { src_factor: Zero, dst_factor: if dims { OneMinusSrcAlpha } else { One }, operation: wgpu::BlendOperation::Add };
+        let low_blends = [(blends[0].color, true), (blends[1].color, false), (blends[2].color, true)].map(|(color, dims)| wgpu::BlendState { color, alpha: behind(dims) });
+        let mut low_defines = vec!["FLOWN", "LOW_RES"];
+        if samples > 1 {
+            low_defines.push("MULTISAMPLED");
+        }
+        let low_module = render::module(device, "effect", &low_defines)?;
+        let made: Result<Vec<_>, String> = low_blends
+            .iter()
+            .map(|blend| {
+                render::pipeline(
+                    device,
+                    PipelineParts {
+                        label: "preview flown cards at half size",
+                        layout: &cards_pipeline_layout,
+                        module: &low_module,
+                        vertex_entry: "vs_main",
+                        fragment_entry: "fs_main",
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        buffers: &[],
+                        target: Some((SCENE_FORMAT, Some(*blend))),
+                        depth: None,
+                        cull: None,
+                        samples: 1,
+                    },
+                )
+            })
+            .collect();
+        let low_cards = made?.try_into().map_err(|_| "three blends make three pipelines".to_string())?;
+        let composite_layout = layout(
+            "preview effects composite",
+            &[
+                wgpu::BindGroupLayoutEntry { binding: 0, visibility: fragment, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None },
+                wgpu::BindGroupLayoutEntry { binding: 1, visibility: fragment, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+            ],
+        );
+        let composite_module = render::module(device, "effect_composite", &[])?;
+        let over = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: One, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent { src_factor: Zero, dst_factor: One, operation: wgpu::BlendOperation::Add },
+        };
+        let composite = render::pipeline(
+            device,
+            PipelineParts {
+                label: "preview effects composite",
+                layout: &pipeline_layout("preview effects composite", &[&composite_layout]),
+                module: &composite_module,
+                vertex_entry: "vs_screen",
+                fragment_entry: "fs_main",
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                buffers: &[],
+                target: Some((SCENE_FORMAT, Some(over))),
+                depth: Some(render::depth(wgpu::CompareFunction::Always, false)),
+                cull: None,
+                samples,
+            },
+        )?;
+        let composite_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("preview effects composite"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        Ok(Self { simulate, advance, pool_layout, lay, lay_layout, begin, sort, flight_layout, order_layout, cards_layout, cards, low_cards, composite, composite_layout, composite_sampler })
     }
 }
 
@@ -1991,13 +2058,34 @@ impl Preview {
             let inputs = picture.inputs.as_ref().expect("made with the targets");
             let corners = picture.models.as_ref().and_then(|m| m.corners.as_ref());
 
+            // The big kept cards first, at half size, to be laid over the picture once the rest are drawn.
+            let low = |d: &gpu::EffectDraw| d.low && d.pooled && d.model.is_none() && d.look.bend.is_none();
+            let composite = match &kept_group {
+                Some((flight, cards_group)) if planned.iter().any(|(d, ..)| low(d)) => {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("preview effects at half size"), color_attachments: &[Some(targets.low_attachment())], ..Default::default() });
+                    pass.set_bind_group(0, &picture.frame_group, &[]);
+                    pass.set_bind_group(3, inputs, &[]);
+                    for (draw, _, group, at) in planned.iter().filter(|(d, ..)| low(d)) {
+                        pass.set_pipeline(&flight.low_cards[blend_mode(draw)]);
+                        pass.set_bind_group(1, group, &[]);
+                        pass.set_bind_group(2, cards_group, &[*at]);
+                        let (first, count) = (draw.first as u32 * 6, draw.count as u32 * 6);
+                        pass.draw(first..first + count, 0..1);
+                    }
+                    let entries = [wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets.low) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&flight.composite_sampler) }];
+                    Some((*flight, device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview effects composite"), layout: &flight.composite_layout, entries: &entries })))
+                }
+                _ => None,
+            };
+            mark!(self.profiler, encoder, "effects at half size");
+
             // Haze comes last, over a copy of everything drawn before it.
             for bending in [false, true] {
                 if bending {
                     mark!(self.profiler, encoder, "effects");
                 }
-                let these: Vec<_> = planned.iter().filter(|(d, ..)| d.look.bend.is_some() == bending).collect();
-                if these.is_empty() {
+                let these: Vec<_> = planned.iter().filter(|(d, ..)| d.look.bend.is_some() == bending && !(composite.is_some() && low(d))).collect();
+                if these.is_empty() && (bending || composite.is_none()) {
                     continue;
                 }
                 if bending {
@@ -2047,6 +2135,11 @@ impl Preview {
                         }
                         _ => {}
                     }
+                }
+                if let (false, Some((flight, group))) = (bending, &composite) {
+                    pass.set_pipeline(&flight.composite);
+                    pass.set_bind_group(0, group, &[]);
+                    pass.draw(0..3, 0..1);
                 }
             }
         }
@@ -2126,7 +2219,7 @@ mod tests {
             vertices.extend_from_slice(&[1.0, 0.0, -1.0]);
         }
         assert_eq!(vertices.len(), 6 * VERTEX);
-        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, flown: false, pooled: false, blend, look, cells: [1.0, 1.0], textures: Vec::new() };
+        let draw = gpu::EffectDraw { first: 0, count: 6, model: None, flown: false, pooled: false, low: false, blend, look, cells: [1.0, 1.0], textures: Vec::new() };
         EffectScene { vertices, instances: Vec::new(), particles: Vec::new(), physics: Vec::new(), models: Arc::from(Vec::new()), draws: vec![draw], time: 0.0, pool: None }
     }
 
@@ -2335,7 +2428,7 @@ mod tests {
     fn flown(particles: Vec<f32>, accel: [f32; 3], blend: Blend) -> EffectScene {
         let count = particles.len() / PARTICLE;
         let physics = vec![accel[0], accel[1], accel[2], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let draw = gpu::EffectDraw { first: 0, count, model: None, flown: true, pooled: false, blend, look: Look { lit: false, ..Look::default() }, cells: [1.0, 1.0], textures: Vec::new() };
+        let draw = gpu::EffectDraw { first: 0, count, model: None, flown: true, pooled: false, low: false, blend, look: Look { lit: false, ..Look::default() }, cells: [1.0, 1.0], textures: Vec::new() };
         EffectScene { vertices: Vec::new(), instances: Vec::new(), particles, physics, models: Arc::from(Vec::new()), draws: vec![draw], time: 5.0, pool: None }
     }
 
@@ -2861,9 +2954,28 @@ mod tests {
             let draws = vec![Draw { first: 0, count: mesh.indices.len(), material: None, tint: [0.6, 0.6, 0.6], darkest: 0.3, hidden: false }];
             let clip_name = clip.map_or("-", |c| skeleton.clips[c].name.as_str());
             println!("\n{path}: clip {clip_name} ({length:.2} s), {} emitters, {} trails, {} triangles of model, {width}x{height}", effects.emitters.len(), effects.trails.len(), mesh.indices.len() / 3);
-            for mode in ["kept", "flown", "processor"] {
+            // The textures the effects sample, as the window would load them; `BENCH_TEXTURES=0` draws them white.
+            let materials: crate::ui::mesh_preview::Materials = if std::env::var("BENCH_TEXTURES").is_ok_and(|v| v == "0") {
+                crate::ui::mesh_preview::Materials::new()
+            } else {
+                let mut wanted = Vec::new();
+                let mut poses = sim::Poses::default();
+                for step in (0..WARM + FRAMES).step_by(10) {
+                    let clock = sim::Clock { clip, length, looping: true, now: step as f64 / 60.0 };
+                    let frame = sim::frame(effects, skeleton, &clock, &mut poses);
+                    let shown = Shown { frame: &frame, looks: &effects.looks, meshes: &effects.meshes, pool: None };
+                    MeshPreview::effect_scene(&shown, &cam, false, &crate::ui::mesh_preview::Materials::new(), &mut wanted);
+                }
+                let materials: crate::ui::mesh_preview::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
+                println!("    {} textures, {} read", materials.len(), materials.values().filter(|m| m.is_some()).count());
+                materials
+            };
+            // How many times over the effects' cards cover the picture, by the look's first texture, from the processor's cards.
+            let mut covered: HashMap<String, (f64, usize)> = HashMap::new();
+            let modes: Vec<String> = std::env::var("BENCH_MODES").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_else(|_| ["kept", "flown", "processor"].map(str::to_string).to_vec());
+            for mode in modes.iter().map(String::as_str) {
                 let flies = mode != "processor";
-                let mut pool = (mode == "kept").then(|| crate::ui::effects::pool::Pool::new(effects));
+                let mut pool = (mode == "kept" || mode == "full").then(|| crate::ui::effects::pool::Pool::new(effects));
                 let mut preview = Preview::new(&state, Status::default());
                 preview.profiler = Profiler::new(&state.device, &state.queue);
                 let mut poses = sim::Poses::default();
@@ -2887,8 +2999,30 @@ mod tests {
                     lap(0, &mut cpu);
                     let kept_count: usize = pooled.iter().flat_map(|p| &p.runs).map(|r| r.count).sum();
                     let shown = Shown { frame: &frame, looks: &effects.looks, meshes: &effects.meshes, pool: pooled.as_ref() };
-                    let scene_effects = MeshPreview::effect_scene(&shown, &cam, flies, &crate::ui::mesh_preview::Materials::new(), &mut Vec::new());
+                    let mut scene_effects = MeshPreview::effect_scene(&shown, &cam, flies, &materials, &mut Vec::new());
+                    if mode == "full" {
+                        scene_effects.draws.iter_mut().for_each(|d| d.low = false);
+                    }
                     lap(1, &mut cpu);
+                    if !flies && step >= WARM {
+                        let screen = (width * height) as f64;
+                        for draw in scene_effects.draws.iter().filter(|d| d.model.is_none() && !d.flown && !d.pooled) {
+                            let corners = &scene_effects.vertices[draw.first * VERTEX..(draw.first + draw.count) * VERTEX];
+                            let area: f64 = corners
+                                .chunks_exact(VERTEX * 3)
+                                .filter_map(|t| {
+                                    let p: Vec<egui::Pos2> = (0..3).map(|i| cam.project([t[i * VERTEX], t[i * VERTEX + 1], t[i * VERTEX + 2]]).map(|(p, _)| p)).collect::<Option<_>>()?;
+                                    let a = ((p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y)).abs() as f64 * 0.5;
+                                    Some(a.min(screen))
+                                })
+                                .sum();
+                            let texture = draw.look.layers.iter().find_map(|l| l.texture.as_deref()).map_or("(no texture)", |t| t.rsplit('/').next().unwrap_or(t));
+                            let label = format!("{texture}{}{}", if draw.look.bend.is_some() { " haze" } else { "" }, match draw.blend { Blend::Additive => " add", Blend::Alpha => " alpha", Blend::Premultiplied => " premul" });
+                            let entry = covered.entry(label).or_default();
+                            entry.0 += area / screen / FRAMES as f64;
+                            entry.1 = entry.1.max(draw.count / 6);
+                        }
+                    }
                     let model_triangles: usize = scene_effects.draws.iter().filter_map(|d| d.model.map(|m| d.count * scene_effects.models.get(m).map_or(0, |m| m.corners.len() / 3))).sum();
                     if step >= WARM {
                         most_model_triangles = most_model_triangles.max(model_triangles);
@@ -2896,7 +3030,7 @@ mod tests {
                     }
                     if step == WARM {
                         let d = &scene_effects.draws;
-                        println!("    draws: {} flown, {} cards, {} models, {} haze; {} card triangles", d.iter().filter(|d| d.flown).count(), d.iter().filter(|d| !d.flown && d.model.is_none()).count(), d.iter().filter(|d| d.model.is_some()).count(), d.iter().filter(|d| d.look.bend.is_some()).count(), scene_effects.vertices.len() / VERTEX / 3);
+                        println!("    draws: {} at half size, {} flown, {} cards, {} models, {} haze; {} card triangles", d.iter().filter(|d| d.low).count(), d.iter().filter(|d| d.flown).count(), d.iter().filter(|d| !d.flown && d.model.is_none()).count(), d.iter().filter(|d| d.model.is_some()).count(), d.iter().filter(|d| d.look.bend.is_some()).count(), scene_effects.vertices.len() / VERTEX / 3);
                     }
                     let sent = (scene_effects.vertices.len() + scene_effects.instances.len() + scene_effects.particles.len() + scene_effects.physics.len()) * 4;
                     let sent = sent + pooled.as_ref().map_or(0, |p| if p.full { p.records.len() * 4 } else { p.dirty.len() * crate::ui::effects::pool::RECORD * 4 });
@@ -2959,16 +3093,23 @@ mod tests {
                 assert!(lock(&preview.status).failed.is_none(), "{:?}", lock(&preview.status).failed);
                 let stats = |list: &[f64]| (list.iter().sum::<f64>() / list.len().max(1) as f64, list.iter().copied().fold(0.0, f64::max));
                 let mean_particles = sizes.iter().map(|s| s.0).sum::<usize>() / sizes.len().max(1);
-                println!("  {}: {mean_particles} particles on average, {particles} at most; {:.2} MB sent at most a frame; at most {model_instances} model particles of {most_model_triangles} triangles", match mode { "kept" => "the card keeps the particles", "flown" => "the card flies them from birth", _ => "the processor makes the cards" }, bytes as f64 / 1e6);
+                println!("  {}: {mean_particles} particles on average, {particles} at most; {:.2} MB sent at most a frame; at most {model_instances} model particles of {most_model_triangles} triangles", match mode { "kept" => "the card keeps the particles", "full" => "kept, all at full size", "flown" => "the card flies them from birth", _ => "the processor makes the cards" }, bytes as f64 / 1e6);
                 for (name, list) in cpu.iter().map(|(n, l)| (format!("cpu {n}"), l)).chain(gpu_times.iter().map(|(n, l)| (format!("gpu {n}"), l))) {
                     let (mean, max) = stats(list);
                     println!("    {name:<34} {mean:>7.3} ms  (max {max:.3})");
                 }
             }
+            if !covered.is_empty() {
+                let mut looks: Vec<_> = covered.into_iter().collect();
+                looks.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
+                println!("  cards cover the picture {:.1} times over on average; the most:", looks.iter().map(|l| l.1 .0).sum::<f64>());
+                for (label, (times, cards)) in looks.iter().take(6) {
+                    println!("    {times:>6.2}x  {label} (at most {cards} cards)");
+                }
+            }
         }
     }
 
-    /// The effects of `effects` at `now` as the window draws them, the card keeping what it can in `pool` when given.
     /// `effects` at `now` with every particle made by the processor, cards and models alike.
     fn processor_effects(effects: &crate::ui::effects::Effects, skeleton: &crate::parsers::model::pose::Skeleton, cam: &Camera, now: f64) -> EffectScene {
         use crate::ui::effects::{sim, Shown};
@@ -2978,6 +3119,7 @@ mod tests {
         crate::ui::mesh_preview::MeshPreview::effect_scene(&shown, cam, false, &crate::ui::mesh_preview::Materials::new(), &mut Vec::new())
     }
 
+    /// The effects of `effects` at `now` as the window draws them, the card keeping what it can in `pool` when given.
     fn kept_effects(effects: &crate::ui::effects::Effects, skeleton: &crate::parsers::model::pose::Skeleton, cam: &Camera, now: f64, pool: Option<&mut crate::ui::effects::pool::Pool>) -> EffectScene {
         use crate::ui::effects::{sim, Shown};
         let clock = sim::Clock { clip: None, length: 0.0, looping: false, now };
@@ -3202,5 +3344,61 @@ mod tests {
         println!("kept lit {lit}, processor lit {drawn}, apart {apart}");
         assert!(drawn > 300, "the processor's particles cover only {} pixels", drawn);
         assert!(apart * 20 < drawn, "{} of {} pixels differ from the processor's particles", apart, drawn);
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn big_kept_cards_at_half_size_look_as_they_do_at_full_size_and_hide_behind_the_scene() {
+        use crate::parsers::effects::curve::Curve;
+        use crate::ui::effects::pool::Pool;
+        use crate::ui::effects::spec::{Count, Emitter, Shape};
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        if !device_flies(&state) {
+            return;
+        }
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(WIDTH as f32, HEIGHT as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        // Big soft puffs from a sphere about the middle, half in front of the square and half behind it.
+        let emitter = Emitter {
+            count: Count::Rate(Curve::constant(20.0)),
+            continuous: true,
+            cycle: 1.0,
+            life: [1.0, 2.0],
+            looks: vec![0],
+            card: 4.0,
+            size: Curve::constant(1.0),
+            shape: Shape::Sphere { radius: 1.5, filled: 1.0 },
+            along: Curve::constant(0.2),
+            when: crate::ui::effects::When::Always,
+            anchor: crate::ui::effects::Anchor { bones: vec![(0, [0.0; 3])] },
+            ..Emitter::default()
+        };
+        let mut look = Look { lit: false, blend: Blend::Alpha, soft_edge: true, ..Look::default() };
+        look.alpha_life = Some(Curve::constant(0.5));
+        let effects = crate::ui::effects::Effects { looks: vec![look], emitters: vec![emitter], ..crate::ui::effects::Effects::default() };
+        let ast = crate::parsers::model::ast::AstFile {
+            header: crate::parsers::model::ast::Header { version: 12, num_bones: 1, unk1: 0, num_animations: 0, unk3: 0, unk4: 0, num_lights: 0 },
+            bones: vec![crate::parsers::model::ast::Bone { sibling: None, child: None, transform: crate::parsers::model::pose::IDENTITY, unk1: Some(0), name: "root".into() }],
+            lights: Vec::new(),
+            animations: Vec::new(),
+            bundle: None,
+        };
+        let skeleton = crate::parsers::model::pose::Skeleton::from_ast(&ast);
+        let half = kept_effects(&effects, &skeleton, &cam, 4.0, Some(&mut Pool::new(&effects)));
+        assert!(half.draws.iter().all(|d| d.low), "cards this big are drawn at half size");
+        let mut full = kept_effects(&effects, &skeleton, &cam, 4.0, Some(&mut Pool::new(&effects)));
+        full.draws.iter_mut().for_each(|d| d.low = false);
+        let half = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, half, "low_half");
+        let full = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, full, "low_full");
+        let plain = shoot_on(&state, &mut Preview::new(&state, Status::default()), &cam, EffectScene { vertices: Vec::new(), instances: Vec::new(), particles: Vec::new(), physics: Vec::new(), models: Arc::from(Vec::new()), draws: Vec::new(), time: 0.0, pool: None }, "low_plain");
+        let differ = |a: &Shot, b: &Shot, by: u8| a.0.chunks(4).zip(b.0.chunks(4)).filter(|(p, q)| p.iter().zip(q.iter()).any(|(x, y)| x.abs_diff(*y) > by)).count();
+        let lit = differ(&full, &plain, 10);
+        let apart = differ(&half, &full, 24);
+        println!("lit {lit}, half size against full size {apart}, by more than 2: {}", differ(&half, &full, 2));
+        assert!(lit > 1000, "the puffs cover only {} pixels", lit);
+        assert!(apart * 20 < lit, "{} of {} pixels differ between half and full size", apart, lit);
     }
 }

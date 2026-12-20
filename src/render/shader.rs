@@ -25,6 +25,7 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("ground", include_str!("shaders/ground.wgsl")),
     ("backdrop", include_str!("shaders/backdrop.wgsl")),
     ("present", include_str!("shaders/present.wgsl")),
+    ("effect_composite", include_str!("shaders/effect_composite.wgsl")),
     ("effect", include_str!("shaders/effect.wgsl")),
     ("particle", include_str!("shaders/particle.wgsl")),
     ("decal", include_str!("shaders/decal.wgsl")),
@@ -38,7 +39,7 @@ pub const LIBRARY: &[(&str, &str)] = &[
 
 /// Shaders the renderer compiles on their own, as opposed to files only ever pulled into others.
 #[cfg(test)]
-pub const ENTRY_POINTS: &[&str] = &["mesh", "shadow", "ground", "backdrop", "present", "effect", "particle_sim", "particle_pool", "particle_sort", "decal", "occlusion", "bloom"];
+pub const ENTRY_POINTS: &[&str] = &["mesh", "shadow", "ground", "backdrop", "present", "effect", "effect_composite", "particle_sim", "particle_pool", "particle_sort", "decal", "occlusion", "bloom"];
 
 fn source(name: &str) -> Option<&'static str> {
     LIBRARY.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)
@@ -142,7 +143,7 @@ mod tests {
         for name in ["mesh", "shadow"] {
             check(name, &["SKINNED"]).unwrap_or_else(|e| panic!("{} (skinned):\n{}", name, e));
         }
-        for defines in [&["MODEL"][..], &["MULTISAMPLED"], &["MODEL", "MULTISAMPLED"], &["FLOWN"], &["FLOWN", "MULTISAMPLED"]] {
+        for defines in [&["MODEL"][..], &["MULTISAMPLED"], &["MODEL", "MULTISAMPLED"], &["FLOWN"], &["FLOWN", "MULTISAMPLED"], &["FLOWN", "LOW_RES"], &["FLOWN", "LOW_RES", "MULTISAMPLED"]] {
             check("effect", defines).unwrap_or_else(|e| panic!("effect {:?}:\n{}", defines, e));
         }
         for defines in [&["MULTISAMPLED"][..], &["MULTIPLY"], &["MULTIPLY", "MULTISAMPLED"]] {

@@ -5,6 +5,9 @@
 // MULTISAMPLED: the picture's depth has more than one sample a pixel.
 // FLOWN: the cards the graphics card flies itself (`particle_sim`), made here from each particle, six corners a card,
 // in the order `particle_sort` left them.
+// LOW_RES: drawn into a picture half the size, with no depth of its own: each pixel tests itself against the full
+// picture's depth, and the colour gathered there and how much of what is behind still shows are laid over the picture
+// afterwards (`effect_composite`).
 // A material whose graphs leave lighting on has its albedo lit as the game lights a particle with no specular
 // (its TWEAK_Gloss and TWEAK_SpecColour at zero): the key light with its shadow, the fill and the sky. Glow is added after.
 #include "frame"
@@ -68,6 +71,15 @@ struct Effect {
 #else
 @group(3) @binding(2) var scene_depth: texture_depth_2d;
 #endif
+
+// The full picture's pixel under this one.
+fn full_pixel(p: vec2<f32>) -> vec2<i32> {
+#ifdef LOW_RES
+    return vec2<i32>(p * 2.0);
+#else
+    return vec2<i32>(p);
+#endif
+}
 
 #ifdef MODEL
 const MODEL: bool = true;
@@ -251,6 +263,11 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     let down = dpdy(in.uv);
     let world_dx = dpdx(in.world);
     let world_dy = dpdy(in.world);
+#ifdef LOW_RES
+    if (in.position.z >= textureLoad(scene_depth, full_pixel(in.position.xy), 0)) {
+        discard;
+    }
+#endif
     let screen = effect.screen.xy;
     let layers = i32(effect.modes.x + 0.5);
     let bend = i32(effect.bend.x + 0.5);
@@ -401,7 +418,7 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     colour *= in.colour.rgb;
     alpha *= clamp(in.colour.a * effect.amounts.y, 0.0, 1.0);
     if (effect.soft.x > 0.0) {
-        let scene_d = linear_depth(textureLoad(scene_depth, vec2<i32>(in.position.xy), 0));
+        let scene_d = linear_depth(textureLoad(scene_depth, full_pixel(in.position.xy), 0));
         let frag_d = linear_depth(in.position.z);
         // The game's DepthDistance measures the gap along the view ray, not along the view axis.
         let gap = length(in.world - frame.eye.xyz) * (scene_d / max(frag_d, 1e-5) - 1.0);

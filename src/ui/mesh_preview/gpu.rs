@@ -38,6 +38,8 @@ pub(super) struct EffectDraw {
     pub flown: bool,
     /// A run of the particles the card keeps from frame to frame (`EffectScene::pool`), in the order it sorts them.
     pub pooled: bool,
+    /// Drawn at half size and laid over the picture afterwards: big cards that cover much of it.
+    pub low: bool,
     pub blend: Blend,
     pub look: Look,
     pub cells: [f32; 2],

@@ -185,6 +185,13 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
     - 확인: `kept_particles_flown_on_frame_by_frame_land_where_they_would_from_birth`(프레임마다 이어서 날린 그림 = 새로 만든 풀 = 태어난 때부터 날린 그림, 다른 픽셀 0개).
     - 벤치(`kept`/`processor`, CPU `simulate`): Dredgefiend `death_bwd_01` 3.34 → 0.05 ms(대부분 모델 파티클), CrazedCannibalPicts `teleport_01` 1.14 → 0.07 ms(모두 뼈에 묶인 이미터), Atziri `fire_spear_01` 0.138 → 0.045 ms, Owl `tornado_start_01` 0.354 → 0.038 ms. GPU 비행·정렬·인스턴스는 Dredgefiend에서 0.34 ms.
     - CrazedCannibalPicts는 풀에서 입자가 더 많습니다(약 5,900개, 프로세서는 3,500개). 초당 1,583개에 수명 1–3초인 이미터라 동시에 4,000개가 넘게 살아 있는데, `sim::frame`은 이미터 하나의 탄생을 `MAX_BIRTHS`(3,000)에서 자르고 그때 가장 새로 태어난 것부터 버립니다. 풀은 프레임마다 조금씩 물으므로 자르지 않습니다.
+  - 큰 카드는 절반 크기로 그립니다(2026-12-20, `effect.wgsl`의 `LOW_RES` 변형, [effect_composite.wgsl](src/render/shaders/effect_composite.wgsl)).
+    - 채우기 측정: 벤치가 이제 실제 텍스처를 읽고(`BENCH_TEXTURES=0`이면 흰색), 프로세서 카드로 모양마다 화면을 몇 번 덮는지 셉니다. Owl `tornado_start_01`은 `SIM_wispy_01` 연기 한 모양이 141장으로 화면을 37번 덮습니다. 렌더 머티리얼의 `LEGACY/Graphs/28_09_2024/Scale.fxgraph`가 입자 크기에 26.56을 곱하는 게임 데이터 그대로라 카드 반폭이 약 4 m입니다. 조명은 이펙트 그리기의 약 25%라, 비용은 채우기와 블렌딩입니다.
+    - 풀의 런마다 카드가 닿을 수 있는 최대 반폭(`pool::Run::reach`: 이미터 크기 × 수명 크기 × 모양의 크기 곡선 최대 × 늘어남)을 두고, 카메라가 보는 곳까지의 거리에서 40픽셀을 넘으면(`LOW_RES_PIXELS`) 그 런을 절반 크기로 그립니다. 모델과 아지랑이는 제외합니다.
+    - 절반 크기 그림(`SceneTargets::low`, RGBA16F)을 (0, 0, 0, 1)로 지우고, 색은 평소 블렌드로 모으며 알파에는 뒤가 얼마나 보이는지(투과율)를 둡니다. 알파·프리멀티 블렌드는 `(1 − α)`를 곱하고 덧셈 블렌드는 그대로 둡니다. 깊이 첨부가 없으므로 픽셀마다 전체 그림 깊이(`full_pixel`: 좌표 × 2)와 비교해 뒤면 버립니다. 부드러운 입자도 같은 좌표로 읽습니다.
+    - 나머지 이펙트를 그린 뒤 같은 패스 끝에서 전체 화면 삼각형이 쌍선형으로 읽어 `색 + 그림 × 투과율`로 얹습니다(색 One, SrcAlpha; 그림의 알파는 그대로). 그래서 절반 크기 카드는 같은 패스의 다른 이펙트보다 위에 놓입니다. 아지랑이는 그 뒤입니다.
+    - 확인: `big_kept_cards_at_half_size_look_as_they_do_at_full_size_and_hide_behind_the_scene`(사각형 앞뒤의 큰 반투명 카드: 24단계 넘게 다른 픽셀 0개, 2단계 넘게 다른 픽셀 10,087개 중 408개).
+    - 벤치(`kept`/`full`, 1280x720, 텍스처 포함): Owl 4.25 → 1.58 ms(절반 크기 0.97 + 나머지 0.60), CrazedCannibalPicts 2.02 → 0.66 ms, Dredgefiend 1.36 → 1.20 ms.
   - 아직 없는 것: 트레일의 GPU 경로, 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
   - 측정(2026-12-20): `cargo test --release effects_gpu_bench -- --ignored --nocapture`가 실제 몬스터 이펙트를 헤드리스로 1280x720에 120프레임 그리고, 단계마다 CPU 시간과 GPU 타임스탬프(`Profiler`, `TIMESTAMP_QUERY_INSIDE_ENCODERS`)를 냅니다. `BENCH_OBJECTS="경로@클립;…"`로 대상을, `BENCH_SCAN=n`으로 n번째 몬스터마다 입자가 가장 많은 클립을 찾습니다. 텍스처는 읽지 않습니다(흰색), 그래서 채우기 비용은 실제보다 낮게 나옵니다.
     - RTX 3060(Vulkan) 결과:

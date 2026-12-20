@@ -18,6 +18,8 @@ pub struct SceneTargets {
     /// The bloom's bright parts at half size and each smaller mip, one view a mip to draw into, and all of them to read.
     pub bloom_mips: Vec<wgpu::TextureView>,
     pub bloom: wgpu::TextureView,
+    /// Effects drawn at half size: the colour they gather, and in alpha how much of what is behind still shows.
+    pub low: wgpu::TextureView,
 }
 
 /// How many mips the bloom's chain has: as many as the game gathers (five), or fewer for a small picture.
@@ -46,8 +48,21 @@ impl SceneTargets {
             usage: attachment | read,
             view_formats: &[],
         });
+        let low = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene effects at half size"),
+                size: wgpu::Extent3d { width: extent.width.div_ceil(2), height: extent.height.div_ceil(2), depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_FORMAT,
+                usage: attachment | read,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
         let bloom_mips = (0..mips).map(|mip| bloom_texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: mip, mip_level_count: Some(1), ..Default::default() })).collect();
         Self {
+            low,
             bloom_mips,
             bloom: bloom_texture.create_view(&Default::default()),
             size,
@@ -68,6 +83,12 @@ impl SceneTargets {
             Some(view) => wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: Some(&self.colour), ops },
             None => wgpu::RenderPassColorAttachment { view: &self.colour, depth_slice: None, resolve_target: None, ops },
         }
+    }
+
+    /// The half-size effects, cleared to nothing gathered and everything behind showing.
+    pub fn low_attachment(&self) -> wgpu::RenderPassColorAttachment<'_> {
+        let ops = wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store };
+        wgpu::RenderPassColorAttachment { view: &self.low, depth_slice: None, resolve_target: None, ops }
     }
 
     /// Depth cleared to the far plane and kept for later passes.

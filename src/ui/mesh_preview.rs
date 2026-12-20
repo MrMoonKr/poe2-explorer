@@ -1175,6 +1175,8 @@ struct Camera {
     eye: [f32; 3],
     focal: f32,
     center: Pos2,
+    /// How far the eye is from what it looks at.
+    distance: f32,
 }
 
 /// The way a yaw and a pitch look, down onto the model from above for a pitch over zero.
@@ -1193,7 +1195,7 @@ impl Camera {
         let up = norm(cross(right, fwd));
         let eye = [target[0] - fwd[0] * dist, target[1] - fwd[1] * dist, target[2] - fwd[2] * dist];
         let focal = rect.height() / (2.0 * (22.5_f32).to_radians().tan());
-        Self { right, up, fwd, eye, focal, center: rect.center() }
+        Self { right, up, fwd, eye, focal, center: rect.center(), distance: dist }
     }
 
     fn project(&self, p: [f32; 3]) -> Option<(Pos2, f32)> {
@@ -1247,7 +1249,11 @@ impl MeshPreview {
         let pieces = sim::triangles(shown.frame, shown.meshes, cam.right, cam.up, cam.fwd, cam.eye, !flies);
         let flown = if flies { sim::particles(shown.frame) } else { sim::Particles::default() };
         let pool = shown.pool.filter(|_| flies);
-        // Each run as (first, count, model, flown, pooled, look, blend, cells).
+        // A kept card run whose cards may reach more than this many pixels either side, seen from as far as the
+        // camera stands from what it looks at, is drawn at half size.
+        const LOW_RES_PIXELS: f32 = 40.0;
+        let low = |r: &crate::ui::effects::pool::Run| r.model.is_none() && shown.looks[r.look].bend.is_none() && r.reach / cam.distance.max(1.0) * cam.focal > LOW_RES_PIXELS;
+        // Each run as (first, count, model, flown, pooled, low, look, blend, cells).
         let runs = pieces
             .runs
             .iter()
@@ -1255,17 +1261,17 @@ impl MeshPreview {
             .chain(flown.runs.iter().map(|run| (run, true)))
             .map(|(run, flown)| {
                 let batch = &shown.frame.batches[run.batch];
-                (run.first, run.count, run.model, flown, false, batch.look, batch.blend, batch.cells)
+                (run.first, run.count, run.model, flown, false, false, batch.look, batch.blend, batch.cells)
             })
             .chain(pool.into_iter().flat_map(|p| p.runs.iter().filter(|r| r.count > 0)).scan(0usize, |corners, r| {
                 // As many models as the processor would draw at most, the farthest first.
                 let each = r.model.and_then(|m| shown.meshes.get(m)).map_or(0, |m| m.corners.len().max(1));
                 let count = sim::MAX_MODEL_VERTICES.saturating_sub(*corners).checked_div(each).map_or(r.count, |room| r.count.min(room));
                 *corners += count * each;
-                Some((r.first, count, r.model, false, true, r.look, r.blend, r.cells))
+                Some((r.first, count, r.model, false, true, low(r), r.look, r.blend, r.cells))
             }).filter(|run| run.1 > 0));
         let draws = runs
-            .map(|(first, count, model, flown, pooled, look_at, blend, cells)| {
+            .map(|(first, count, model, flown, pooled, low, look_at, blend, cells)| {
                 let look = &shown.looks[look_at];
                 let textures = look
                     .layers
@@ -1283,7 +1289,7 @@ impl MeshPreview {
                         }
                     })
                     .collect();
-                gpu::EffectDraw { first, count, model, flown, pooled, blend, look: look.clone(), cells, textures }
+                gpu::EffectDraw { first, count, model, flown, pooled, low, blend, look: look.clone(), cells, textures }
             })
             .collect();
         let physics = if flies { shown.frame.physics.clone() } else { Vec::new() };
@@ -1662,7 +1668,7 @@ mod tests {
 
     #[test]
     fn projects_points_in_front_of_the_camera() {
-        let cam = Camera { right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], fwd: [0.0, 0.0, 1.0], eye: [0.0, 0.0, -10.0], focal: 100.0, center: Pos2::new(50.0, 50.0) };
+        let cam = Camera { right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], fwd: [0.0, 0.0, 1.0], eye: [0.0, 0.0, -10.0], focal: 100.0, center: Pos2::new(50.0, 50.0), distance: 10.0 };
         let (p, z) = cam.project([1.0, 2.0, 0.0]).unwrap();
         assert!((z - 10.0).abs() < 1e-6);
         assert!((p.x - 60.0).abs() < 1e-4 && (p.y - 30.0).abs() < 1e-4);

@@ -45,6 +45,8 @@ pub struct Run {
     pub cells: [f32; 2],
     /// The particle model each is drawn as, or `None` for cards.
     pub model: Option<usize>,
+    /// About the most a card of the run reaches either side of its middle, in centimetres.
+    pub reach: f32,
     pub first: usize,
     pub count: usize,
 }
@@ -82,6 +84,7 @@ pub struct Pool {
     last: Option<(Option<usize>, f64)>,
     runs: Vec<(usize, Blend, [f32; 2], Option<usize>)>,
     alive: Vec<usize>,
+    reaches: Vec<f32>,
     /// Each drawn look of each kept emitter, by its table.
     tables_of: HashMap<(usize, usize), u32>,
     tables: Arc<Vec<f32>>,
@@ -100,6 +103,19 @@ fn next_id() -> u64 {
 /// Whether the pool keeps emitter `e`: one with a look that is drawn.
 fn keeps(e: &Emitter, effects: &Effects) -> bool {
     e.looks.iter().any(|&l| effects.looks[l].left_out.is_none())
+}
+
+/// About the most a card of emitter `e` drawn with `look` reaches either side of its middle, in centimetres: its
+/// largest size over its cycle and life, stretched as far as it may be.
+fn reach(e: &Emitter, look: &Look) -> f32 {
+    let life = (0..=16).map(|i| i as f32 / 16.0).fold(0.0f32, |most, f| {
+        let size: f32 = look.size_life.iter().map(|c| c.at(f)).product();
+        let xyz = look.size_xyz.as_ref().map_or(1.0, |xyz| xyz[0].at(f).max(xyz[1].at(f)));
+        let stretch = e.stretch.as_ref().map_or(1.0, |c| c.at(f));
+        most.max(size * xyz * stretch)
+    });
+    let stretch = if e.face == Face::Motion && e.stretch.is_none() { 3.0 } else { 1.0 };
+    e.card * e.size.max().max(0.0) * e.life_size.as_ref().map_or(1.0, |c| c.max().max(0.0)) * look.size_range[1].max(look.size_range[0]) * life * stretch
 }
 
 /// How a particle is placed on its points, as `particle_pool` reads it.
@@ -156,6 +172,7 @@ impl Pool {
             last: None,
             runs: Vec::new(),
             alive: Vec::new(),
+            reaches: Vec::new(),
             tables_of,
             tables: Arc::new(tables),
             physics: Arc::new(physics),
@@ -174,16 +191,19 @@ impl Pool {
         !self.kept.iter().any(|k| *k)
     }
 
-    fn run(&mut self, look: usize, blend: Blend, cells: [f32; 2], model: Option<usize>) -> u32 {
+    fn run(&mut self, look: usize, blend: Blend, cells: [f32; 2], model: Option<usize>, reach: f32) -> u32 {
         let key = (look, blend, cells, model);
-        match self.runs.iter().position(|r| *r == key) {
-            Some(at) => at as u32,
+        let at = match self.runs.iter().position(|r| *r == key) {
+            Some(at) => at,
             None => {
                 self.runs.push(key);
                 self.alive.push(0);
-                (self.runs.len() - 1) as u32
+                self.reaches.push(0.0);
+                self.runs.len() - 1
             }
-        }
+        };
+        self.reaches[at] = self.reaches[at].max(reach);
+        at as u32
     }
 
     fn slot(&mut self) -> Option<usize> {
@@ -259,7 +279,7 @@ impl Pool {
                 let b = sim::born(e, &mut dice, phase, &pose, &mut pts);
                 for &l in e.looks.iter().filter(|&&l| effects.looks[l].left_out.is_none()) {
                     let look = &effects.looks[l];
-                    let run = self.run(l, e.blend.unwrap_or(look.blend), e.frames, e.mesh);
+                    let run = self.run(l, e.blend.unwrap_or(look.blend), e.frames, e.mesh, reach(e, look));
                     let Some(slot) = self.slot() else { break };
                     self.generation = self.generation.wrapping_add(1).max(1);
                     let table = self.tables_of[&(ei, l)];
@@ -312,8 +332,9 @@ impl Pool {
             .runs
             .iter()
             .zip(&self.alive)
-            .map(|(&(look, blend, cells, model), &count)| {
-                let run = Run { look, blend, cells, model, first, count };
+            .zip(&self.reaches)
+            .map(|((&(look, blend, cells, model), &count), &reach)| {
+                let run = Run { look, blend, cells, model, reach, first, count };
                 first += count;
                 run
             })
