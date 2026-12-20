@@ -507,7 +507,9 @@ pub struct AnimationState {
     /// Times the clip has wrapped, so effects carry on across a loop.
     laps: i64,
     poses: Poses,
-    effect_frame: Option<(Clock, sim::Frame)>,
+    effect_frame: Option<(Clock, sim::Frame, Option<crate::ui::effects::pool::Frame>)>,
+    /// The particles the graphics card keeps from frame to frame, when it flies them.
+    pool: Option<crate::ui::effects::pool::Pool>,
     /// The box the camera frames: the bind pose and the clip's first pose together, since some objects are posed far from where they are modelled.
     view: Option<([f32; 3], [f32; 3])>,
 }
@@ -528,6 +530,7 @@ impl Default for AnimationState {
             laps: 0,
             poses: Poses::default(),
             effect_frame: None,
+            pool: None,
             view: None,
         }
     }
@@ -591,7 +594,7 @@ impl AnimatedObjectViewer {
             joints: &frame.joints,
             links: &object.links,
             version: frame.version,
-            effects: object.effects.as_ref().zip(anim.effect_frame.as_ref()).map(|(effects, (_, frame))| Shown { frame, looks: &effects.looks, meshes: &effects.meshes }),
+            effects: object.effects.as_ref().zip(anim.effect_frame.as_ref()).map(|(effects, (_, frame, pool))| Shown { frame, looks: &effects.looks, meshes: &effects.meshes, pool: pool.as_ref() }),
             bounds: anim.view,
         });
         MeshPreview::show_posed(ui, id, mesh, motion.as_ref(), preview, materials, wanted);
@@ -635,8 +638,17 @@ impl AnimatedObjectViewer {
                 Clock { clip: None, length: 0.0, looping: false, now: ui.input(|i| i.time) }
             }
         };
-        if anim.effect_frame.as_ref().is_none_or(|(known, _)| *known != clock) {
-            anim.effect_frame = Some((clock, sim::frame(effects, skeleton, &clock, &mut anim.poses)));
+        if anim.effect_frame.as_ref().is_none_or(|(known, ..)| *known != clock) {
+            // The card keeps the particles it can from frame to frame; the rest are worked out afresh each frame.
+            if !MeshPreview::flies(ui.ctx()) {
+                anim.pool = None;
+            } else if anim.pool.as_ref().is_none_or(|p| !p.is_for(effects)) {
+                anim.pool = Some(crate::ui::effects::pool::Pool::new(effects)).filter(|p| !p.is_empty());
+            }
+            let kept = anim.pool.as_ref().map_or(&[][..], |p| &p.kept[..]);
+            let frame = sim::frame_without(effects, skeleton, &clock, &mut anim.poses, kept);
+            let pooled = anim.pool.as_mut().map(|p| p.update(effects, skeleton, &clock, &mut anim.poses));
+            anim.effect_frame = Some((clock, frame, pooled));
         }
     }
 
@@ -700,8 +712,10 @@ impl AnimatedObjectViewer {
         ui.horizontal(|ui| {
             ui.strong("Effects");
             ui.checkbox(&mut anim.effects, "Show");
-            if let Some((_, frame)) = anim.effect_frame.as_ref().filter(|_| anim.effects) {
-                ui.label(RichText::new(format!("{} particles", frame.particles)).weak().small());
+            if let Some((_, frame, pool)) = anim.effect_frame.as_ref().filter(|_| anim.effects) {
+                let kept: usize = pool.iter().flat_map(|p| &p.runs).map(|r| r.count).sum();
+                let text = if kept > 0 { format!("{} particles, {} kept on the card", frame.particles + kept, kept) } else { format!("{} particles", frame.particles) };
+                ui.label(RichText::new(text).weak().small());
             }
         });
         if !on_card {

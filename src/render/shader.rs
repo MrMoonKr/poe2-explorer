@@ -30,13 +30,15 @@ pub const LIBRARY: &[(&str, &str)] = &[
     ("decal", include_str!("shaders/decal.wgsl")),
     ("occlusion", include_str!("shaders/occlusion.wgsl")),
     ("bloom", include_str!("shaders/bloom.wgsl")),
+    ("particle_flight", include_str!("shaders/particle_flight.wgsl")),
     ("particle_sim", include_str!("shaders/particle_sim.wgsl")),
+    ("particle_pool", include_str!("shaders/particle_pool.wgsl")),
     ("particle_sort", include_str!("shaders/particle_sort.wgsl")),
 ];
 
 /// Shaders the renderer compiles on their own, as opposed to files only ever pulled into others.
 #[cfg(test)]
-pub const ENTRY_POINTS: &[&str] = &["mesh", "shadow", "ground", "backdrop", "present", "effect", "particle_sim", "particle_sort", "decal", "occlusion", "bloom"];
+pub const ENTRY_POINTS: &[&str] = &["mesh", "shadow", "ground", "backdrop", "present", "effect", "particle_sim", "particle_pool", "particle_sort", "decal", "occlusion", "bloom"];
 
 fn source(name: &str) -> Option<&'static str> {
     LIBRARY.iter().find(|(n, _)| *n == name).map(|(_, text)| *text)

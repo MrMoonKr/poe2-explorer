@@ -36,6 +36,8 @@ pub(super) struct EffectDraw {
     pub model: Option<usize>,
     /// A run of `particles` the card flies, sorts and turns into cards itself, rather than card vertices.
     pub flown: bool,
+    /// A run of the particles the card keeps from frame to frame (`EffectScene::pool`), in the order it sorts them.
+    pub pooled: bool,
     pub blend: Blend,
     pub look: Look,
     pub cells: [f32; 2],
@@ -52,6 +54,8 @@ pub(super) struct EffectScene {
     pub models: Arc<[ParticleMesh]>,
     pub draws: Vec<EffectDraw>,
     pub time: f32,
+    /// The particles the card keeps from frame to frame, when the device flies particles.
+    pub pool: Option<crate::ui::effects::pool::Frame>,
 }
 
 /// What one picture is drawn from, borrowed from the preview.

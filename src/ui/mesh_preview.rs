@@ -1235,20 +1235,32 @@ impl MeshPreview {
         state.gpu && gpu::problem(ctx).is_none()
     }
 
+    /// Whether the graphics card flies particles itself, and so can keep them from frame to frame.
+    pub fn flies(ctx: &egui::Context) -> bool {
+        gpu::flies(ctx)
+    }
+
     /// The effects as triangles facing the camera, each run with its look and the textures its layers sample.
     /// `flies`: the graphics card flies and turns the plain cards itself, from each particle's birth.
     fn effect_scene(shown: &crate::ui::effects::Shown, cam: &Camera, flies: bool, materials: &Materials, wanted: &mut Vec<String>) -> gpu::EffectScene {
         use crate::ui::effects::sim;
         let pieces = sim::triangles(shown.frame, shown.meshes, cam.right, cam.up, cam.fwd, cam.eye, !flies);
         let flown = if flies { sim::particles(shown.frame) } else { sim::Particles::default() };
-        let draws = pieces
+        let pool = shown.pool.filter(|_| flies);
+        // Each run as (first, count, model, flown, pooled, look, blend, cells).
+        let runs = pieces
             .runs
             .iter()
             .map(|run| (run, false))
             .chain(flown.runs.iter().map(|run| (run, true)))
             .map(|(run, flown)| {
                 let batch = &shown.frame.batches[run.batch];
-                let look = &shown.looks[batch.look];
+                (run.first, run.count, run.model, flown, false, batch.look, batch.blend, batch.cells)
+            })
+            .chain(pool.into_iter().flat_map(|p| p.runs.iter().filter(|r| r.count > 0).map(|r| (r.first, r.count, None, false, true, r.look, r.blend, r.cells))));
+        let draws = runs
+            .map(|(first, count, model, flown, pooled, look_at, blend, cells)| {
+                let look = &shown.looks[look_at];
                 let textures = look
                     .layers
                     .iter()
@@ -1265,11 +1277,11 @@ impl MeshPreview {
                         }
                     })
                     .collect();
-                gpu::EffectDraw { first: run.first, count: run.count, model: run.model, flown, blend: batch.blend, look: look.clone(), cells: batch.cells, textures }
+                gpu::EffectDraw { first, count, model, flown, pooled, blend, look: look.clone(), cells, textures }
             })
             .collect();
         let physics = if flies { shown.frame.physics.clone() } else { Vec::new() };
-        gpu::EffectScene { vertices: pieces.vertices, instances: pieces.instances, particles: flown.data, physics, models: shown.meshes.clone(), draws, time: shown.frame.time }
+        gpu::EffectScene { vertices: pieces.vertices, instances: pieces.instances, particles: flown.data, physics, models: shown.meshes.clone(), draws, time: shown.frame.time, pool: pool.cloned() }
     }
 
     pub fn show(ui: &mut egui::Ui, id: u64, mesh: &MeshData, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {

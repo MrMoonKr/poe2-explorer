@@ -1,6 +1,7 @@
 //! The particles and trails an animated object carries, found through its client components and played on its bones.
 
 pub mod look;
+pub mod pool;
 pub mod sim;
 pub mod spec;
 pub mod timeline;
@@ -51,6 +52,8 @@ pub struct Shown<'a> {
     pub frame: &'a sim::Frame,
     pub looks: &'a [Look],
     pub meshes: &'a std::sync::Arc<[ParticleMesh]>,
+    /// The particles the graphics card keeps, which `frame` leaves out.
+    pub pool: Option<&'a pool::Frame>,
 }
 
 /// A model particles are drawn as: three corners to a triangle, each a position and texture coordinates.

@@ -45,7 +45,7 @@ pub struct Poses {
 }
 
 impl Poses {
-    fn at(&mut self, skeleton: &Skeleton, clock: &Clock, t: f64) -> Arc<Vec<Mat4>> {
+    pub(super) fn at(&mut self, skeleton: &Skeleton, clock: &Clock, t: f64) -> Arc<Vec<Mat4>> {
         let tick = (t * TICKS).round() as i64;
         self.known
             .entry((clock.clip, tick))
@@ -120,7 +120,7 @@ pub struct Frame {
 }
 
 /// One emitter's motion as the card plays it: what `flight` follows, plus the turbulence and the ground it bounces off.
-fn physics(e: &Emitter) -> [f32; PHYSICS] {
+pub(super) fn physics(e: &Emitter) -> [f32; PHYSICS] {
     [e.accel[0], e.accel[1], e.accel[2], e.drag, e.wind[0], e.wind[1], e.wind[2], e.turbulence, e.floor as u8 as f32, 0.0, 0.0, 0.0]
 }
 
@@ -132,10 +132,10 @@ fn mix64(mut z: u64) -> u64 {
 }
 
 /// The same particle draws the same numbers every frame.
-struct Dice(u64);
+pub(super) struct Dice(u64);
 
 impl Dice {
-    fn new(parts: &[u64]) -> Self {
+    pub(super) fn new(parts: &[u64]) -> Self {
         Self(parts.iter().fold(0x1234_5678, |h, p| mix64(h ^ p)))
     }
 
@@ -172,7 +172,7 @@ impl Dice {
     }
 }
 
-fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(super) fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
@@ -385,7 +385,7 @@ fn life_scale(look: &Look, f: f32, luck: f32) -> [f32; 3] {
     }
 }
 
-fn shade(look: &Look, f: f32) -> ([f32; 4], f32) {
+pub(super) fn shade(look: &Look, f: f32) -> ([f32; 4], f32) {
     let mut c = look.colour_life.as_ref().map_or([1.0; 4], |c| c.at(f));
     c = [c[0] * look.tint[0], c[1] * look.tint[1], c[2] * look.tint[2], c[3]];
     if let Some(b) = &look.brightness_life {
@@ -395,8 +395,70 @@ fn shade(look: &Look, f: f32) -> ([f32; 4], f32) {
     (c, look.alpha_life.as_ref().map_or(1.0, |a| a.at(f).clamp(0.0, 4.0)))
 }
 
-fn times(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+pub(super) fn times(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     std::array::from_fn(|i| a[i] * b[i])
+}
+
+/// What a particle takes at birth and keeps all its life: where it starts and how it is sent, and every number its dice give.
+pub(super) struct Born {
+    pub at: [f32; 3],
+    pub v0: [f32; 3],
+    /// Its size from the emitter's size over the cycle.
+    pub size: f32,
+    /// Where in the life size's variance it falls, in `[-1, 1]`; 0 with no life size.
+    pub size_luck_signed: f32,
+    pub tint: [f32; 4],
+    pub roll: f32,
+    pub spin: f32,
+    pub seed: f32,
+    /// Where in each look's size range it falls, and in its roll range.
+    pub size_luck: f32,
+    pub look_roll: f32,
+    /// The phase of the processor's wobble, for an emitter with turbulence.
+    pub wobble: f32,
+    pub turned: Option<[[f32; 3]; 3]>,
+}
+
+/// The rest of a particle's dice after its life, in the order they have always been rolled, so every path draws the same particle.
+pub(super) fn born(e: &Emitter, dice: &mut Dice, phase: f32, pose: &[Mat4], pts: &mut Vec<[f32; 3]>) -> Born {
+    let (at, dir) = spawn(e, pose, dice, pts);
+    let mut v0 = scale(spread(dir, e.cone, dice), e.along.varied(phase, dice.signed()));
+    if let Some(local) = &e.local {
+        let v = std::array::from_fn(|i| local[i].varied(phase, dice.signed()));
+        let first = e.anchor.bones.first().and_then(|(bone, _)| pose.get(*bone));
+        v0 = add(v0, spread(first.map_or(v, |m| turn(m, v)), e.cone, dice));
+    }
+    if let Some(world) = &e.world {
+        let v = std::array::from_fn(|i| world[i].varied(phase, dice.signed()));
+        v0 = add(v0, spread(v, e.cone, dice));
+    }
+    let wobble = if e.turbulence > 0.0 { dice.roll() * 100.0 } else { 0.0 };
+    let size = e.size.varied(phase, dice.signed()).max(0.0);
+    let size_luck_signed = if e.life_size.is_some() { dice.signed() } else { 0.0 };
+    let tint = e.tint.as_ref().map_or([1.0; 4], |c| c.at(phase));
+    let roll = dice.between(e.roll);
+    let spin = dice.between(e.spin);
+    let seed = dice.roll();
+    let size_luck = dice.roll();
+    let look_roll = dice.roll();
+    let turned = e.mesh.map(|_| if e.tumble { dice.turning() } else { STILL });
+    Born { at, v0, size, size_luck_signed, tint, roll, spin, seed, size_luck, look_roll, wobble, turned }
+}
+
+/// Births between `from` and `to` (both included) of emitter `ei`, as `(time, id, phase in the cycle)`.
+pub(super) fn births_between(e: &Emitter, ei: usize, clock: &Clock, clip_name: Option<&str>, from: f64, to: f64) -> Vec<(f64, u64, f32)> {
+    let mut born = Vec::new();
+    for (start, end) in windows(&e.when, e.cycle, !e.continuous, clock, clip_name) {
+        for (k, begin) in cycles(e, start, end, from, to).into_iter().rev() {
+            births(e, ei as u64, k, begin, from.max(start), to.min(end.unwrap_or(f64::MAX)), &mut born);
+        }
+    }
+    born
+}
+
+/// A particle's life in seconds, the first number its dice give.
+pub(super) fn life_of(e: &Emitter, dice: &mut Dice) -> f32 {
+    dice.between(e.life).max(0.02)
 }
 
 struct Builder<'a> {
@@ -418,7 +480,13 @@ impl Builder<'_> {
 }
 
 /// Every particle and trail alive at `clock.now`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut Poses) -> Frame {
+    frame_without(effects, skeleton, clock, poses, &[])
+}
+
+/// `frame`, less the emitters `left` marks, which something else keeps.
+pub fn frame_without(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut Poses, left: &[bool]) -> Frame {
     let clip_name = clock.clip.and_then(|c| skeleton.clips.get(c)).map(|c| c.name.as_str());
     let now = clock.now;
     let mut b = Builder { effects, batches: Vec::new(), index: HashMap::new() };
@@ -429,52 +497,35 @@ pub fn frame(effects: &Effects, skeleton: &Skeleton, clock: &Clock, poses: &mut 
     for (ei, e) in effects.emitters.iter().enumerate() {
         let longest = e.life[1].max(e.life[0]) as f64;
         keep = keep.max(longest);
-        let mut born = Vec::new();
-        for (start, end) in windows(&e.when, e.cycle, !e.continuous, clock, clip_name) {
-            for (k, begin) in cycles(e, start, end, now - longest, now).into_iter().rev() {
-                births(e, ei as u64, k, begin, (now - longest).max(start), now.min(end.unwrap_or(f64::MAX)).min(now), &mut born);
-            }
+        if left.get(ei).copied().unwrap_or(false) {
+            continue;
         }
-        for (t, id, phase) in born {
+        for (t, id, phase) in births_between(e, ei, clock, clip_name, now - longest, now) {
             let mut dice = Dice::new(&[id]);
-            let life = dice.between(e.life).max(0.02);
+            let life = life_of(e, &mut dice);
             let age = (now - t) as f32;
             if !(0.0..life).contains(&age) {
                 continue;
             }
             let f = age / life;
             let pose = if e.locked { present.clone() } else { poses.at(skeleton, clock, t) };
-            let (at, dir) = spawn(e, &pose, &mut dice, &mut pts_buf);
-            let mut v0 = scale(spread(dir, e.cone, &mut dice), e.along.varied(phase, dice.signed()));
-            if let Some(local) = &e.local {
-                let v = std::array::from_fn(|i| local[i].varied(phase, dice.signed()));
-                let first = e.anchor.bones.first().and_then(|(bone, _)| pose.get(*bone));
-                v0 = add(v0, spread(first.map_or(v, |m| turn(m, v)), e.cone, &mut dice));
-            }
-            if let Some(world) = &e.world {
-                let v = std::array::from_fn(|i| world[i].varied(phase, dice.signed()));
-                v0 = add(v0, spread(v, e.cone, &mut dice));
-            }
+            let Born { at, v0, size, size_luck_signed, tint, roll, spin, seed, size_luck, look_roll, wobble, turned } = born(e, &mut dice, phase, &pose, &mut pts_buf);
             let (moved, velocity) = flight(e, v0, age);
             let mut centre = add(at, moved);
             if e.turbulence > 0.0 {
-                let wobble = e.turbulence * 0.08 * age.min(1.0);
-                let s = dice.roll() * 100.0;
-                centre = add(centre, [(age * 2.1 + s).sin() * wobble, (age * 1.7 + s * 1.3).sin() * wobble, (age * 2.5 + s * 0.7).sin() * wobble]);
+                let reach = e.turbulence * 0.08 * age.min(1.0);
+                let s = wobble;
+                centre = add(centre, [(age * 2.1 + s).sin() * reach, (age * 1.7 + s * 1.3).sin() * reach, (age * 2.5 + s * 0.7).sin() * reach]);
             }
             if e.floor {
                 centre[2] = centre[2].min(0.0);
             }
-            let size = e.size.varied(phase, dice.signed()).max(0.0) * e.life_size.as_ref().map_or(1.0, |c| c.varied(f, dice.signed()).max(0.0));
-            let tint = e.tint.as_ref().map_or([1.0; 4], |c| c.at(phase));
+            let size = size * e.life_size.as_ref().map_or(1.0, |c| c.varied(f, size_luck_signed).max(0.0));
             let colour = times(tint, e.life_colour.as_ref().map_or([1.0; 4], |c| c.at(f)));
             let stretch = e.stretch.as_ref().map_or(1.0, |c| c.at(f).max(0.05));
-            let roll = dice.between(e.roll) + dice.between(e.spin) * age;
-            let seed = dice.roll();
+            let roll = roll + spin * age;
             let cell = if e.frame_rate > 0.0 { (f * e.frames[0] * e.frames[1] * e.frame_rate).floor() } else { -1.0 };
-            let size_luck = dice.roll();
-            let look_roll = dice.roll();
-            let mesh = e.mesh.map(|m| (m, if e.tumble { dice.turning() } else { STILL }));
+            let mesh = e.mesh.zip(turned);
             for &look_at in e.looks.iter().filter(|&&at| effects.looks[at].left_out.is_none()) {
                 let look = &effects.looks[look_at];
                 let scale_xyz = life_scale(look, f, size_luck);

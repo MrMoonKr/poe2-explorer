@@ -174,7 +174,14 @@ SPIR-V를 wgpu에 그대로 올리지 않는 이유:
   - `effect.wgsl`의 `FLOWN` 변형이 정점 번호로 정렬된 입자를 읽어 카드 모서리 여섯 개를 만듭니다(카메라를 향함, 지면에 누움, 움직임 방향으로 늘어남). 그룹 2에 이펙트 설정과 입자·비행·순서 스토리지 버퍼를 함께 둡니다(바인드 그룹이 4개까지라서).
   - 컴퓨트나 정점 셰이더의 스토리지 버퍼가 없는 장치(`DownlevelFlags::COMPUTE_SHADERS`, `VERTEX_STORAGE`)에서는 예전처럼 CPU가 카드 정점을 만들고 정렬합니다(`gpu::flies`).
   - 아직 CPU 경로: 모델 파티클과 트레일(리본)은 CPU 닫힌 식 위치를 씁니다. 움직임 방향 카드의 늘어남 길이도 CPU 속도로 정합니다.
-  - 아직 없는 것: 게임의 상태를 가진 GPU 파티클(`nodes/gpuparticles.ffx`: 프레임마다 이어서 적분), 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
+  - 상태를 가진 GPU 파티클(2026-12-20, [effects/pool.rs](src/ui/effects/pool.rs), [particle_pool.wgsl](src/render/shaders/particle_pool.wgsl)): 카드를 그리고 뼈에 묶이지 않은 이미터(`!locked`, 모델 파티클이 아님)의 입자는 그래픽 카드가 프레임마다 이어서 적분합니다.
+    - CPU `Pool`은 이번 프레임에 새로 태어난 입자만 계산합니다(`sim::births_between`, `sim::born`: 예전과 같은 주사위 순서). 칸마다 28 float 기록(태어난 자리와 때, 발사 속도, 수명, 크기·회전·색의 주사위, 표 번호, 플립북, 런, 세대)을 쓰고, 죽은 칸은 빈 칸 목록으로 돌려씁니다. 바뀐 칸만 이어진 구간으로 올립니다.
+    - 수명 곡선은 `Curve::varied(t, luck) = at(t) + variance·luck`로 나뉘므로 (이미터, 모양)마다 64표본 표(행당 12 float: 크기, 늘어남, 색, 페이드)로 굽고, 셰이더가 선형 보간으로 읽습니다.
+    - 컴퓨트 `advance`: 상태의 세대가 기록과 다르면 태어난 자리에서 다시 시작하고, 상태의 시각부터 지금까지 [particle_flight.wgsl](src/render/shaders/particle_flight.wgsl)의 `fly`(태어난 때부터 적분하는 `particle_sim`과 같은 함수)로 날립니다. 표를 읽어 `Particle`과 `Flight`를 써서 기존 정렬과 `FLOWN` 카드를 그대로 씁니다. 빈 칸은 런 1e9로 맨 뒤에 정렬됩니다.
+    - 첫 프레임, 클립이 바뀔 때, 시간이 뒤로 가거나 0.25초 넘게 건너뛸 때는 처음부터 다시 만듭니다.
+    - 확인: `kept_particles_flown_on_frame_by_frame_land_where_they_would_from_birth`(프레임마다 이어서 날린 그림 = 새로 만든 풀 = 태어난 때부터 날린 그림, 다른 픽셀 0개).
+    - 벤치(`kept`/`flown`/`processor`, CPU 시간): Atziri `fire_spear_01` 0.144 → 0.041 ms, Owl `tornado_start_01` 0.313 → 0.084 ms. Dredgefiend는 입자 대부분(13,500개)이 모델 파티클이고, CrazedCannibalPicts는 모두(3,620개) 뼈에 묶인 이미터라 그대로입니다.
+  - 아직 없는 것: 모델 파티클과 뼈에 묶인 이미터의 상태 풀, 장면 충돌(`collision`, `cullbyscenecolliders`), 전역 바람장(`windeffects.ffx`), 입자끼리의 정렬을 넘은 OIT.
   - 측정(2026-12-20): `cargo test --release effects_gpu_bench -- --ignored --nocapture`가 실제 몬스터 이펙트를 헤드리스로 1280x720에 120프레임 그리고, 단계마다 CPU 시간과 GPU 타임스탬프(`Profiler`, `TIMESTAMP_QUERY_INSIDE_ENCODERS`)를 냅니다. `BENCH_OBJECTS="경로@클립;…"`로 대상을, `BENCH_SCAN=n`으로 n번째 몬스터마다 입자가 가장 많은 클립을 찾습니다. 텍스처는 읽지 않습니다(흰색), 그래서 채우기 비용은 실제보다 낮게 나옵니다.
     - RTX 3060(Vulkan) 결과:
 
