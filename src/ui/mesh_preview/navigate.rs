@@ -40,12 +40,12 @@ impl Frame {
     }
 }
 
-/// The views the number keys and the gizmo's balls give: name, key, yaw and pitch. With -Z up, +X lies on the left of the front view, so the right view looks from -X.
+/// The views the number keys and the gizmo's balls give: name, key, yaw and pitch. As Blender's, the right view looks from the right of the front view: with -Z up that is +X, a model's left side (it faces -Y and holds its R_ bones at -X).
 const VIEWS: [(&str, &str, f32, f32); 6] = [
     ("Front", "1", 0.0, 0.0),
     ("Back", "Ctrl 1", PI, 0.0),
-    ("Right", "3", -FRAC_PI_2, 0.0),
-    ("Left", "Ctrl 3", FRAC_PI_2, 0.0),
+    ("Right", "3", FRAC_PI_2, 0.0),
+    ("Left", "Ctrl 3", -FRAC_PI_2, 0.0),
     ("Top", "7", 0.0, FRAC_PI_2),
     ("Bottom", "Ctrl 7", 0.0, -FRAC_PI_2),
 ];
@@ -172,7 +172,8 @@ impl Pose {
     }
 
     fn orbit(&mut self, d: Vec2) {
-        self.turn(d.x * 0.01, d.y * 0.01);
+        // Dragging right carries the camera left round the model, so the model turns the way the pointer goes.
+        self.turn(-d.x * 0.01, d.y * 0.01);
     }
 
     /// Moves the turning point so the scene follows the pointer.
@@ -415,8 +416,8 @@ mod tests {
     fn each_ball_is_the_view_from_its_end_of_the_axis() {
         let gizmo = Gizmo::lay_out(rect(), &frame().camera(&Pose::default(), rect()), true);
         let view_of = |axis: usize, positive: bool| VIEWS[gizmo.balls.iter().find(|b| b.axis == axis && b.positive == positive).unwrap().view].0;
-        // The game's up is -Z, so the top view looks from -Z, the front from -Y, and +X is on the front view's left.
-        assert_eq!([view_of(2, false), view_of(2, true), view_of(1, false), view_of(0, false)], ["Top", "Bottom", "Front", "Right"]);
+        // The game's up is -Z, so the top view looks from -Z, the front from -Y, and +X is on the front view's right.
+        assert_eq!([view_of(2, false), view_of(2, true), view_of(1, false), view_of(0, true)], ["Top", "Bottom", "Front", "Right"]);
     }
 
     #[test]

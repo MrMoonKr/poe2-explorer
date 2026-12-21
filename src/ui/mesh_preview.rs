@@ -1207,10 +1207,12 @@ fn look(yaw: f32, pitch: f32, z_up: bool) -> [f32; 3] {
 impl Camera {
     fn orbit(pose: &navigate::Pose, z_up: bool, target: [f32; 3], dist: f32, rect: Rect) -> Self {
         let fwd = look(pose.yaw, pose.pitch, z_up);
-        // Taken from the yaw alone, the right stays level even looking straight down.
+        // Taken from the yaw alone, the right stays level even looking straight down. The game's space is left-handed
+        // (a model facing -Y with -Z up has its R_ bones at -X), as is the picture's right, up and forward, so the
+        // right is up x forward: with right x forward, as for a right-handed space, every model was drawn mirrored.
         let (cy, sy) = (pose.yaw.cos(), pose.yaw.sin());
-        let right = if z_up { [-cy, -sy, 0.0] } else { [cy, 0.0, -sy] };
-        let up = norm(cross(right, fwd));
+        let right = if z_up { [cy, sy, 0.0] } else { [-cy, 0.0, sy] };
+        let up = norm(cross(fwd, right));
         let eye = [target[0] - fwd[0] * dist, target[1] - fwd[1] * dist, target[2] - fwd[2] * dist];
         let focal = rect.height() / (2.0 * (22.5_f32).to_radians().tan());
         Self { right, up, fwd, eye, focal, center: rect.center(), distance: dist }
@@ -1573,7 +1575,8 @@ impl MeshPreview {
             let corners = [mesh.indices[tri * 3] as usize, mesh.indices[tri * 3 + 1] as usize, mesh.indices[tri * 3 + 2] as usize];
             if let ([Some(Some(a)), Some(Some(b)), Some(Some(c))], false) = (corners.map(|i| projected.get(i)), hidden(tri)) {
                 let area = (b.0.x - a.0.x) * (c.0.y - a.0.y) - (b.0.y - a.0.y) * (c.0.x - a.0.x);
-                if !(state.cull && area > 0.0) {
+                // The game's front faces wind clockwise on the screen: with y growing down, a positive area.
+                if !(state.cull && area < 0.0) {
                     let world = corners.map(|i| positions[i]);
                     let [pa, pb, pc] = world;
                     let (ab, ac) = ([pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]], [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]]);

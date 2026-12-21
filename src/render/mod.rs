@@ -123,7 +123,7 @@ pub fn pipeline(device: &wgpu::Device, parts: PipelineParts) -> Result<wgpu::Ren
             label: Some(parts.label),
             layout: Some(parts.layout),
             vertex: wgpu::VertexState { module: parts.module, entry_point: Some(parts.vertex_entry), compilation_options: Default::default(), buffers: parts.buffers },
-            primitive: wgpu::PrimitiveState { topology: parts.topology, cull_mode: parts.cull, front_face: wgpu::FrontFace::Ccw, ..Default::default() },
+            primitive: wgpu::PrimitiveState { topology: parts.topology, cull_mode: parts.cull, front_face: wgpu::FrontFace::Cw, ..Default::default() },
             depth_stencil: parts.depth,
             multisample: wgpu::MultisampleState { count: parts.samples, ..Default::default() },
             fragment: Some(wgpu::FragmentState {
