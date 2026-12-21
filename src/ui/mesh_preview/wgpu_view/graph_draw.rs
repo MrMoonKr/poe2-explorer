@@ -22,6 +22,21 @@ pub(super) fn debug() -> f32 {
     *DEBUG
 }
 
+/// The faces a model particle leaves undrawn: the engine's back faces, or `PE_MESH_CULL` (none, front, back) to look into it.
+fn mesh_cull() -> Option<wgpu::Face> {
+    match std::env::var("PE_MESH_CULL").as_deref() {
+        Ok("none") => None,
+        Ok("front") => Some(wgpu::Face::Front),
+        _ => Some(wgpu::Face::Back),
+    }
+}
+
+/// `PE_GRAPH_ONLY`: when set, only the effects whose compiled material's path holds it are drawn.
+pub fn only() -> Option<&'static str> {
+    static ONLY: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("PE_GRAPH_ONLY").ok().filter(|v| !v.is_empty()));
+    ONLY.as_deref()
+}
+
 /// A float as a half, rounded to the nearest.
 fn half(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -268,7 +283,9 @@ impl Graphs {
             Some(wgpu::VertexBufferLayout { array_stride: (CORNER * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &corner_attributes }),
             Some(wgpu::VertexBufferLayout { array_stride: (INSTANCE * 4) as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &instance_attributes }),
         ];
-        let make = |vertex: &wgpu::ShaderModule, buffers: &[Option<wgpu::VertexBufferLayout>]| -> Result<[wgpu::RenderPipeline; 3], String> {
+        // Which faces go undrawn. A material pass starts from the engine's ccw, turning away the faces that are not clockwise on the
+        // screen (immo-poe's FaceCull, from the Vulkan backend); the cards' render_default says none, the models' render_mesh nothing.
+        let make = |vertex: &wgpu::ShaderModule, buffers: &[Option<wgpu::VertexBufferLayout>], cull: Option<wgpu::Face>| -> Result<[wgpu::RenderPipeline; 3], String> {
             let made: Result<Vec<wgpu::RenderPipeline>, String> = blends
                 .iter()
                 .map(|blend| {
@@ -278,7 +295,7 @@ impl Graphs {
                             label: Some("preview compiled material"),
                             layout: Some(&pipeline_layout),
                             vertex: wgpu::VertexState { module: vertex, entry_point: Some("main"), compilation_options: Default::default(), buffers },
-                            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+                            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: cull, ..Default::default() },
                             depth_stencil: Some(render::depth(wgpu::CompareFunction::Less, false)),
                             multisample: wgpu::MultisampleState { count: self.samples, ..Default::default() },
                             fragment: Some(wgpu::FragmentState { module: &pixel, entry_point: Some("main"), compilation_options: Default::default(), targets: &targets }),
@@ -290,8 +307,8 @@ impl Graphs {
                 .collect();
             made?.try_into().map_err(|_| "three blends make three pipelines".to_string())
         };
-        let pipelines = make(&vertex, &[])?;
-        let meshes = match built.mesh.as_ref().map_err(Clone::clone).and_then(|text| module(&format!("{} model vertex", built.path), text)).and_then(|m| make(&m, &model_buffers)) {
+        let pipelines = make(&vertex, &[], None)?;
+        let meshes = match built.mesh.as_ref().map_err(Clone::clone).and_then(|text| module(&format!("{} model vertex", built.path), text)).and_then(|m| make(&m, &model_buffers, mesh_cull())) {
             Ok(m) => Some(m),
             Err(why) => {
                 eprintln!("{}: model particles drawn by their look, as its compiled shader cannot draw them: {why}", built.path);

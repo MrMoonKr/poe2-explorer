@@ -132,11 +132,14 @@ struct Use {
     offset: [f32; 3],
     /// For an object, the one animation of its own it plays, lower case; `None` plays every one.
     clip: Option<String>,
+    /// For an object stretched between two bones, the bone it reaches to: what it carries then plays on the line from
+    /// the bone `patterns` names to this one, as on a group of those two bones.
+    to: Option<String>,
 }
 
 impl Use {
     fn new(patterns: String, path: String, when: When) -> Self {
-        Self { patterns, path, when, socket: None, offset: [0.0; 3], clip: None }
+        Self { patterns, path, when, socket: None, offset: [0.0; 3], clip: None, to: None }
     }
 }
 
@@ -262,10 +265,12 @@ impl Wiring {
 
     fn attach(&mut self, clip: &str, event: &Value) {
         let Some(path) = event.get("filename").and_then(Value::as_str).filter(|p| p.to_ascii_lowercase().ends_with(".ao")) else { return };
-        let bone = ["/from/parent_bone", "/from/socket", "/from/bone"].iter().find_map(|at| event.pointer(at).and_then(Value::as_str)).unwrap_or("<root>");
+        let bone_at = |end: &str| ["parent_bone", "socket", "bone"].iter().find_map(|k| event.pointer(&format!("/{end}/{k}")).and_then(Value::as_str)).filter(|b| !b.is_empty());
+        let bone = bone_at("from").unwrap_or("<root>");
+        let to = bone_at("to").map(str::to_string);
         let offset = event.pointer("/offset/translation").and_then(Value::as_array).map(|a| std::array::from_fn(|i| a.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32)).unwrap_or([0.0; 3]);
         let animation = event.get("animation").and_then(Value::as_str).filter(|a| !a.is_empty()).map(str::to_ascii_lowercase);
-        self.uses.push(Use { offset, clip: animation, ..Use::new(bone.to_string(), path.to_string(), during(clip, event)) });
+        self.uses.push(Use { offset, clip: animation, to, ..Use::new(bone.to_string(), path.to_string(), during(clip, event)) });
     }
 
     /// An object the clip leaves in the world, as a muzzle flash is: drawn where the body stands when it is made, at its `offset` along the ground and `height` above it, and moving with the body after, as nothing here keeps it in place.
@@ -419,6 +424,8 @@ struct Library<'l, 'a> {
     graphs: Graphs,
     looks: Vec<Look>,
     known_looks: HashMap<String, Option<usize>>,
+    /// The looks of model particles drawn by their compiled shaders, by look and face: placed by the engine's graphs.
+    model_looks: HashMap<(usize, String), usize>,
     meshes: Vec<ParticleMesh>,
     known_meshes: HashMap<String, Option<usize>>,
     parts: HashMap<String, Result<Vec<Part>, String>>,
@@ -437,6 +444,26 @@ impl Library<'_, '_> {
         });
         self.known_looks.insert(key, look);
         look
+    }
+
+    /// Look `look` of material `path` as model particles of a pass with face `face` draw it: compiled with the
+    /// engine's graphs placing each model where it can be, else `look` itself.
+    fn model_look(&mut self, look: usize, path: &str, face: &str) -> usize {
+        if self.looks[look].shader.is_none() {
+            return look;
+        }
+        if let Some(&known) = self.model_looks.get(&(look, face.to_string())) {
+            return known;
+        }
+        let found = match graph::build_model(&links::normalize(path), face, self.loader) {
+            Some(built) => {
+                self.looks.push(Look { shader: Some(graph::Shader(built)), ..self.looks[look].clone() });
+                self.looks.len() - 1
+            }
+            None => look,
+        };
+        self.model_looks.insert((look, face.to_string()), found);
+        found
     }
 
     pub(crate) fn mesh(&mut self, path: &str) -> Option<usize> {
@@ -501,7 +528,7 @@ impl Effects {
             name: Some(h.name.as_str()),
             blade: h.blade.filter(|_| h.first > 0).map(|ends| Anchor { bones: ends.iter().map(|&end| (h.first - 1, end)).collect() }),
         }));
-        let mut library = Library { loader, graphs: Graphs::default(), looks: Vec::new(), known_looks: HashMap::new(), meshes: Vec::new(), known_meshes: HashMap::new(), parts: HashMap::new(), packs: HashMap::new() };
+        let mut library = Library { loader, graphs: Graphs::default(), looks: Vec::new(), known_looks: HashMap::new(), model_looks: HashMap::new(), meshes: Vec::new(), known_meshes: HashMap::new(), parts: HashMap::new(), packs: HashMap::new() };
         let mut out = Effects::default();
         for (own, wiring) in wirings.iter().enumerate() {
             out.play(wiring.uses.clone(), own, &targets, &mut library);
@@ -513,6 +540,16 @@ impl Effects {
 
     /// Where a use plays: on the groups it names among its own object's bones, else on the object held at its socket, else at the socket itself.
     fn anchor<'t>(u: &Use, own: usize, targets: &'t [Target]) -> (Option<&'t str>, Vec<(String, Anchor)>) {
+        if let Some(to) = &u.to {
+            // The object's own rig is stretched from one bone to the other, so its bones lie on that line.
+            let from = targets[own].anchors(&u.patterns, u.offset);
+            let end = targets[own].anchors(to, [0.0; 3]);
+            if let (Some((a, from)), Some((b, end))) = (from.first(), end.first()) {
+                if let (Some(&from), Some(&end)) = (from.bones.first(), end.bones.first()) {
+                    return (targets[own].name, vec![(format!("{a} to {b}"), Anchor { bones: vec![from, end] })]);
+                }
+            }
+        }
         let found = targets[own].anchors(&u.patterns, u.offset);
         if !found.is_empty() {
             return (targets[own].name, found);
@@ -632,6 +669,23 @@ impl Effects {
 
     pub fn is_empty(&self) -> bool {
         self.notes.is_empty()
+    }
+
+    /// The emitters of one effect file, each played always on `anchor`, to look at it alone.
+    #[cfg(test)]
+    pub(crate) fn of_file(path: &str, anchor: Anchor, loader: &mut Loader<'_>) -> Self {
+        let mut library = Library { loader, graphs: Graphs::default(), looks: Vec::new(), known_looks: HashMap::new(), model_looks: HashMap::new(), meshes: Vec::new(), known_meshes: HashMap::new(), parts: HashMap::new(), packs: HashMap::new() };
+        let mut out = Effects::default();
+        for part in library.parts(&links::normalize(path)).unwrap_or_default() {
+            if let Part::Emitter(mut e) = part {
+                e.anchor = anchor.clone();
+                out.emitters.push(*e);
+            }
+        }
+        out.notes.push(Note { path: path.to_string(), on: String::new(), when: When::Always, drawn: out.emitters.len(), problem: None });
+        out.looks = library.looks;
+        out.meshes = library.meshes.into();
+        out
     }
 }
 
@@ -852,5 +906,21 @@ mod tests {
         assert!(in_clip(Some("core_lightning_01"), &lightning) && in_clip(Some("core_lightning_01"), &When::Always));
         assert!(!in_clip(Some("core_lightning_01"), &fire));
         assert!(in_clip(None, &fire));
+    }
+
+    #[test]
+    fn an_object_stretched_between_two_bones_plays_on_the_line_between_them() {
+        let mut wiring = Wiring::default();
+        wiring.attach("cast", &serde_json::json!({ "type": "AttachedAnimatedObjectEventType", "time": 0.0, "filename": "Metadata/S/surgeWave.ao", "animation": "surgeWave_Fire_01", "from": { "parent_bone": "aux_position" }, "to": { "parent_bone": "neck_jntBnd" }, "speed_type": "Stretch" }));
+        assert_eq!((wiring.uses[0].patterns.as_str(), wiring.uses[0].to.as_deref()), ("aux_position", Some("neck_jntBnd")));
+        let mut skeleton = Skeleton::default();
+        for name in ["root", "aux_position", "neck_jntBnd"] {
+            skeleton.attach(name, &Skeleton::default(), None, crate::parsers::model::pose::IDENTITY, &[]);
+        }
+        let empty = Wiring::default();
+        let targets = [Target { resolver: Resolver { skeleton: &skeleton, wiring: &empty }, first: 0, at: None, name: None, blade: None }];
+        let inner = Use { path: "Metadata/S/surgeWave_Fire_01.pet".to_string(), ..wiring.uses[0].clone() };
+        let (_, found) = Effects::anchor(&inner, 0, &targets);
+        assert_eq!(found, vec![("aux_position to neck_jntBnd".to_string(), Anchor { bones: vec![(1, [0.0; 3]), (2, [0.0; 3])] })]);
     }
 }

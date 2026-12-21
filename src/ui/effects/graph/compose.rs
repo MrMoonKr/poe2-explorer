@@ -240,7 +240,7 @@ const TEMPLATE_SEMANTICS: [(&str, &str); 9] = [
 ];
 
 /// Extension points the template fills itself, so they are kept even when no graph reads them.
-pub const TEMPLATE_POINTS: [&str; 26] = [
+pub const TEMPLATE_POINTS: [&str; 27] = [
     "VertexPosition",
     "VertexNormal",
     "VertexTangent",
@@ -260,6 +260,7 @@ pub const TEMPLATE_POINTS: [&str; 26] = [
     "ParticlesRender::VertexCustomData",
     "ParticlesRender::VertexParticleInverseMass",
     "ParticlesRender::VertexParticleAngularVelocity",
+    "ParticlesRender::VertexParticleAlongDirection",
     "ParticlesRender::VertexEmitterUVs",
     "ParticlesRender::ParticlePhase",
     "ParticlesRender::ParticleDuration",

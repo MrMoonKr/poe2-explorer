@@ -316,7 +316,7 @@ impl Pool {
                         b.tint[0], b.tint[1], b.tint[2], b.tint[3],
                         table as f32, variance, b.seed, face,
                         rate, flipbook, e.card, run as f32,
-                        f32::from_bits(self.generation), stretches, e.locked as u8 as f32, 0.0,
+                        f32::from_bits(self.generation), stretches, e.locked as u8 as f32, e.lock_flags as f32,
                         x[0], x[1], x[2], 0.0,
                         y[0], y[1], y[2], 0.0,
                         z[0], z[1], z[2], 0.0,

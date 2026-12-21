@@ -173,9 +173,86 @@ pub fn build(path: &str, loader: &mut Loader<'_>) -> Option<Arc<Built>> {
     built.ok()
 }
 
+/// The engine's particle graphs' folder.
+const ENGINE_GRAPHS: &str = "Metadata/EngineGraphs/GpuParticles/";
+
+/// The engine's `face_lock` names in its enum's order; `None` is nought.
+pub const FACES: [&str; 38] = [
+    "None", "Camera", "Camera_Z", "Camera_Fixed", "Camera_Velocity", "Camera_Emitter", "Camera_Along", "Velocity", "Velocity_Fixed",
+    "Velocity_Camera", "Emitter", "Emitter_Fixed", "Emitter_Camera", "EmitterShape", "EmitterShape_Fixed", "EmitterShape_Camera", "Along",
+    "Along_Fixed", "Along_Camera", "X", "X_Fixed", "Y", "Y_Fixed", "Z", "Z_Fixed", "Z_Camera", "Z_Velocity", "Z_Emitter", "Z_Along", "Old_X",
+    "Old_Y", "Old_Along_Camera", "Old_Camera_Along", "Old_Camera_Emitter", "Old_Camera_Velocity", "Old_Emitter_Camera", "Old_EmitterShape_Camera",
+    "Old_Velocity_Camera",
+];
+
+/// Whether a pass of this face is turned and sized by `render_transform.fxgraph`: the first four faces, and those from
+/// there on whose own graph only turns the particle. The rest place the vertex themselves.
+pub fn takes_transform(face: &str) -> bool {
+    const TURNED_ONLY: [&str; 20] = [
+        "Velocity", "Velocity_Fixed", "Emitter", "Emitter_Fixed", "EmitterShape", "EmitterShape_Fixed", "Along", "Along_Fixed", "X", "X_Fixed", "Y",
+        "Y_Fixed", "Z", "Z_Fixed", "Z_Camera", "Z_Velocity", "Z_Emitter", "Z_Along", "Old_X", "Old_Y",
+    ];
+    FACES.iter().position(|f| *f == face).is_none_or(|at| at < 4) || TURNED_ONLY.contains(&face)
+}
+
+/// The engine graphs that place a model particle of a pass with this face before its material runs, in the engine's
+/// order: the face's own graph, then `render_transform` where the face takes it. (The engine's graphs before them,
+/// which read its own particle buffers, are stood in for by the template.)
+pub fn placing_graphs(face: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if face != "None" {
+        out.push(format!("{ENGINE_GRAPHS}face_{}.fxgraph", face.to_ascii_lowercase()));
+    }
+    if takes_transform(face) {
+        out.push(format!("{ENGINE_GRAPHS}render_transform.fxgraph"));
+    }
+    out
+}
+
+/// The material at `path` compiled for drawing model particles of a pass with face `face`: its model vertex shader
+/// leaves the placing to the engine's graphs, put before the material's. `None` as for `build`.
+pub fn build_model(path: &str, face: &str, loader: &mut Loader<'_>) -> Option<Arc<Built>> {
+    let key = format!("{}|model {}", path.to_ascii_lowercase(), face.to_ascii_lowercase());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = cache.built.get(&key) {
+        return known.as_ref().ok().cloned();
+    }
+    if !cache.tried {
+        cache.tried = true;
+        cache.shaders = Shaders::load(loader);
+    }
+    let built = match cache.shaders.as_mut() {
+        Some(shaders) => build_placed(shaders, path, &placing_graphs(face), loader).map(Arc::new),
+        None => Err("the game ships no shader library".to_string()),
+    };
+    if let Err(why) = &built {
+        eprintln!("{path}: its model particles ({face}) not compiled from the engine's graphs: {why}");
+    }
+    cache.built.insert(key, built.clone());
+    built.ok()
+}
+
 fn build_with(shaders: &mut Shaders, path: &str, loader: &mut Loader<'_>) -> Result<Built, String> {
-    let material = shaders.material(path, loader).ok_or("no material")?;
-    let composed = shaders.compose(&material, template::RENDER, loader).map_err(|e| e.to_string())?;
+    build_placed(shaders, path, &[], loader)
+}
+
+/// `path`'s material after the engine graphs `engine`, which place the vertex when there are any.
+fn build_placed(shaders: &mut Shaders, path: &str, engine: &[String], loader: &mut Loader<'_>) -> Result<Built, String> {
+    let mut material = shaders.material(path, loader).ok_or("no material")?;
+    let mut placing = Vec::new();
+    for g in engine {
+        let graph = shaders.graph(g, loader).ok_or_else(|| format!("the engine graph {g} is not in the index"))?;
+        placing.push(graph::Instance { parent: g.clone(), graph, custom: HashMap::new() });
+    }
+    let template = if engine.is_empty() { template::RENDER.to_string() } else { format!("#define PE_ENGINE_PLACES\n{}", template::RENDER) };
+    // `PE_SKIP_GRAPHS`: graphs of the material left out, by words of their paths, to look into what each one does.
+    if let Ok(skip) = std::env::var("PE_SKIP_GRAPHS") {
+        let words: Vec<String> = skip.split(',').map(|w| w.trim().to_ascii_lowercase()).filter(|w| !w.is_empty()).collect();
+        material.instances.retain(|i| !words.iter().any(|w| i.parent.to_ascii_lowercase().contains(w)));
+    }
+    placing.append(&mut material.instances);
+    material.instances = placing;
+    let composed = shaders.compose(&material, &template, loader).map_err(|e| e.to_string())?;
     let vertex = compile::compile(&composed.hlsl, compile::Stage::Vertex, "vs_main")?;
     let pixel = compile::compile(&composed.hlsl, compile::Stage::Pixel, "ps_main")?;
     let mesh = compile::compile(&composed.hlsl, compile::Stage::Vertex, "vs_mesh");
@@ -233,5 +310,32 @@ mod tests {
             println!("{part}: {} slots, {} textures {:?}, {} curves, {} handed over, blend {:?}, unlit {}", composed.slots.len(), composed.textures.len(), composed.textures.iter().map(|t| t.path.clone()).collect::<Vec<_>>(), composed.luts.len(), composed.varyings, composed.blend, composed.unlit);
         }
         assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+    }
+
+    #[test]
+    fn the_engines_placing_graphs_follow_its_faces() {
+        assert_eq!(placing_graphs("Along"), vec!["Metadata/EngineGraphs/GpuParticles/face_along.fxgraph", "Metadata/EngineGraphs/GpuParticles/render_transform.fxgraph"]);
+        assert_eq!(placing_graphs("None"), vec!["Metadata/EngineGraphs/GpuParticles/render_transform.fxgraph"]);
+        // A face whose own graph places the vertex is not transformed again.
+        assert_eq!(placing_graphs("Camera_Velocity"), vec!["Metadata/EngineGraphs/GpuParticles/face_camera_velocity.fxgraph"]);
+        assert!(takes_transform("Camera_Fixed") && takes_transform("Z_Along") && !takes_transform("Old_Velocity_Camera"));
+    }
+
+    /// The surge's cone, a model particle facing `Along`, compiled with the engine's graphs placing it. Writes the
+    /// shader to `FX_OUT` when it is set.
+    #[test]
+    #[ignore]
+    fn a_model_particle_is_placed_by_the_engines_graphs_real_data() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let mut loader = |p: &str| {
+            crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()))
+        };
+        let mut shaders = Shaders::load(&mut loader).expect("the game's shader library");
+        let built = build_placed(&mut shaders, "Art/particles/spell_surges/MAT/surgeWaveFIRE_Render.mat", &placing_graphs("Along"), &mut loader).expect("compiled");
+        let mesh = built.mesh.expect("a model vertex shader");
+        if let Ok(dir) = std::env::var("FX_OUT") {
+            std::fs::write(format!("{dir}/surge_placed_vs_mesh.wgsl"), &mesh).unwrap();
+        }
+        println!("{} lines; {} slots", mesh.lines().count(), built.slots.len());
     }
 }

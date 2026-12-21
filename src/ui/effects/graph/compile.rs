@@ -62,7 +62,10 @@ pub fn compile(hlsl: &str, stage: Stage, entry: &str) -> Result<Compiled, String
 /// SPIR-V read by naga, checked and written as WGSL.
 pub fn from_spirv(words: &[u32]) -> Result<Compiled, String> {
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let module = naga::front::spv::parse_u8_slice(&bytes, &naga::front::spv::Options::default()).map_err(|e| format!("SPIR-V: {e}"))?;
+    // The template's clip space is already wgpu's, y up, as the program's own shaders have it: naga is not to flip it as
+    // it would Vulkan's.
+    let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
+    let module = naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| format!("SPIR-V: {e}"))?;
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("naga: {}", e.emit_to_string("")))?;

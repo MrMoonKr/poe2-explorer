@@ -622,7 +622,7 @@ impl FlightPipelines {
         );
         let lay_layout = layout(
             "preview particle models",
-            &[uniform_entry(0, compute, false), storage_entry(2, compute, true), storage_entry(4, compute, true), storage_entry(5, compute, false), storage_entry(6, compute, false), storage_entry(8, compute, true), storage_entry(9, compute, false)],
+            &[uniform_entry(0, compute, false), storage_entry(2, compute, true), storage_entry(4, compute, true), storage_entry(5, compute, false), storage_entry(6, compute, false), storage_entry(8, compute, true), storage_entry(9, compute, false), storage_entry(10, compute, false)],
         );
         let order_layout = layout("preview particle order", &[uniform_entry(0, compute, true), storage_entry(1, compute, true), storage_entry(2, compute, true), storage_entry(3, compute, false)]);
         let cards_layout = layout("preview flown cards", &[uniform_entry(0, fragment, true), storage_entry(1, vertex, true), storage_entry(2, vertex, true), storage_entry(3, vertex, true)]);
@@ -2109,6 +2109,7 @@ impl Preview {
                             (6, bound(&flights, n * FLIGHT_STRIDE)),
                             (8, bound(&order, padded_bytes)),
                             (9, bound(instances, instance_bytes)),
+                            (10, bound(&renders, n * graph_draw::RENDER_BYTES)),
                         ];
                         let entries: Vec<wgpu::BindGroupEntry> = entries.into_iter().map(|(binding, resource)| wgpu::BindGroupEntry { binding, resource }).collect();
                         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("preview particle models"), layout: &flight.lay_layout, entries: &entries })
@@ -2277,6 +2278,9 @@ impl Preview {
                 pass.set_bind_group(0, &picture.frame_group, &[]);
                 pass.set_bind_group(3, inputs, &[]);
                 for (draw, range, group, at) in these {
+                    if graph_draw::only().is_some_and(|only| !draw.look.shader.as_ref().is_some_and(|s| s.0.path.contains(only))) {
+                        continue;
+                    }
                     // Drawn by the material's own compiled shader, when it could be made for this kind of particle.
                     let compiled = (graph_draws.get(at), graph_particles.as_ref(), self.graphs.as_ref());
                     if let (Some((built, material_group, offset)), Some(particles), Some(graphs)) = compiled {
@@ -3378,6 +3382,148 @@ mod tests {
         };
         let scene = gpu::scene(view, |_| None);
         Shot(capture_on(state, preview, &scene, [WIDTH, HEIGHT], name))
+    }
+
+    /// Fireball's surge cone, its model particles drawn by their material compiled with the engine's placing graphs, on
+    /// a line of two bones from the ground to where a neck would be, a picture at each of several moments
+    /// (`%TEMP%\ggpk_wgpu_cone_<ms>.png`). `cargo test --release --bin player-effects -- --ignored cone_frames_real_data --nocapture`
+    #[test]
+    #[ignore = "needs a graphics card and the game"]
+    fn cone_frames_real_data() {
+        use crate::ui::effects::{pool::Pool, sim, Anchor, Effects, Shown};
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        if !device_flies(&state) {
+            return;
+        }
+        crate::ui::effects::graph::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (reader, steam, index) = crate::parsers::real_install();
+        let mut loader = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let pet = std::env::var("CONE_PET").unwrap_or_else(|_| "Metadata/Effects/Spells/spell_surges/FX/surgeWave_Fire_01.pet".to_string());
+        let mut effects = Effects::of_file(&pet, Anchor { bones: vec![(0, [0.0; 3]), (1, [0.0; 3])] }, &mut loader);
+        // The cone alone: the emitters drawn as models.
+        effects.emitters.retain(|e| e.mesh.is_some());
+        assert!(!effects.emitters.is_empty(), "{pet} has no model emitter");
+        for e in &effects.emitters {
+            let shaders: Vec<String> = e.looks.iter().map(|&l| effects.looks[l].shader.as_ref().map_or("no shader".to_string(), |s| format!("{} (model {})", s.0.path, if s.0.mesh.is_ok() { "compiled" } else { "not compiled" }))).collect();
+            println!("emitter: face {} locks {:#x} life {:?} looks {:?}", e.face_lock, e.lock_flags, e.life, shaders);
+        }
+        // Up is -z: a root on the ground and a neck a metre and a half above it.
+        let height = 150.0;
+        let mut neck = crate::parsers::model::pose::IDENTITY;
+        neck[3][2] = -height;
+        let bone = |name: &str, child: Option<u8>, transform| crate::parsers::model::ast::Bone { sibling: None, child, transform, unk1: Some(0), name: name.into() };
+        let ast = crate::parsers::model::ast::AstFile {
+            header: crate::parsers::model::ast::Header { version: 12, num_bones: 2, unk1: 0, num_animations: 0, unk3: 0, unk4: 0, num_lights: 0 },
+            bones: vec![bone("aux_position", Some(1), crate::parsers::model::pose::IDENTITY), bone("neck_jntBnd", None, neck)],
+            lights: Vec::new(),
+            animations: Vec::new(),
+            bundle: None,
+        };
+        let skeleton = crate::parsers::model::pose::Skeleton::from_ast(&ast);
+        {
+            let pose = &skeleton.bind;
+            let points: Vec<[f32; 3]> = effects.emitters[0].anchor.bones.iter().map(|(b, _)| [pose[*b][3][0], pose[*b][3][1], pose[*b][3][2]]).collect();
+            let radius_at = |z0: f32| effects.meshes[0].corners.iter().filter(|c| (c.0[2] - z0).abs() < 5.0).map(|c| (c.0[0] * c.0[0] + c.0[1] * c.0[1]).sqrt()).fold(0.0f32, f32::max);
+            let v_at = |z0: f32| effects.meshes[0].corners.iter().filter(|c| (c.0[2] - z0).abs() < 5.0).map(|c| c.1[1]).fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(v), b.max(v)));
+            println!("mesh radius at z 0: {} (v {:?}), at z -50: {}, at z -100: {} (v {:?})", radius_at(0.0), v_at(0.0), radius_at(-50.0), radius_at(-100.0), v_at(-100.0));
+            println!("bone points {points:?}; shape {:?}; size {:?}; mesh z from {:?}", effects.emitters[0].shape, effects.emitters[0].size, effects.meshes[0].corners.iter().map(|c| c.0[2]).fold((f32::MAX, f32::MIN), |(a, b), z| (a.min(z), b.max(z))));
+        }
+        let (width, height_px) = (320u32, 400u32);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height_px as f32));
+        let pitch = std::env::var("CONE_PITCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05);
+        let pose = navigate::Pose { yaw: 0.6, pitch, ..navigate::Pose::default() };
+        let cam = Camera::orbit(&pose, true, [0.0, 0.0, -height * 0.5], 1100.0, rect);
+        println!("camera up {:?} (the neck is at -z), right {:?}, forward {:?}", cam.up, cam.right, cam.fwd);
+        // The textures the draws name, read as the window reads them.
+        let mut materials = crate::ui::mesh_preview::Materials::new();
+        let scene_at = |pool: &mut Pool, now: f64, materials: &crate::ui::mesh_preview::Materials, wanted: &mut Vec<String>| {
+            let clock = sim::Clock { clip: None, length: 0.0, looping: false, now };
+            let mut poses = sim::Poses::default();
+            let frame = sim::frame_without(&effects, &skeleton, &clock, &mut poses, &pool.kept.clone());
+            let pooled = pool.update(&effects, &skeleton, &clock, &mut poses);
+            let shown = Shown { frame: &frame, looks: &effects.looks, meshes: &effects.meshes, pool: Some(&pooled) };
+            crate::ui::mesh_preview::MeshPreview::effect_scene(&shown, &cam, true, materials, wanted)
+        };
+        let mut wanted = Vec::new();
+        let _ = scene_at(&mut Pool::new(&effects), 0.3, &materials, &mut wanted);
+        println!("textures wanted {wanted:?}");
+        for (name, material) in crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted) {
+            materials.insert(name, material.map(Arc::new));
+        }
+        // A dark wall behind the bones.
+        let corner = |a: f32, b: f32| [0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b + cam.fwd[k] * 300.0 - if k == 2 { height * 0.5 } else { 0.0 });
+        let mut wall = empty();
+        wall.positions = vec![corner(-600.0, -600.0), corner(600.0, -600.0), corner(600.0, 600.0), corner(-600.0, 600.0)];
+        wall.normals = vec![cam.fwd.map(|v| -v); 4];
+        wall.indices = vec![0, 1, 2, 0, 2, 3];
+        let wall = wall.finish();
+        // A green marker at the neck, to read which way the picture is up.
+        let mut marker = empty();
+        let mark = |a: f32, b: f32| [0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b - cam.fwd[k] * 150.0);
+        marker.positions = vec![mark(-6.0, -6.0), mark(6.0, -6.0), mark(6.0, 6.0), mark(-6.0, 6.0)];
+        marker.normals = vec![cam.fwd.map(|v| -v); 4];
+        marker.indices = vec![0, 1, 2, 0, 2, 3];
+        let marker = marker.finish();
+        let mut at_neck = crate::parsers::model::pose::IDENTITY;
+        at_neck[3][2] = -height;
+        let at_neck = [at_neck, crate::parsers::model::pose::IDENTITY];
+        let mut pool = Pool::new(&effects);
+        let mut preview = Preview::new(&state, Status::default());
+        let moments = [0.05, 0.15, 0.3, 0.45, 0.6, 0.8, 1.0];
+        let mut lit = Vec::new();
+        for step in 0..=60 {
+            let now = step as f64 / 60.0;
+            let shoot = moments.iter().any(|m| (m - now).abs() < 1e-3 + 0.5 / 60.0 && (m - now) >= -0.5 / 60.0);
+            let effects_scene = scene_at(&mut pool, now, &materials, &mut Vec::new());
+            if !shoot {
+                continue;
+            }
+            let runs: Vec<(usize, Option<usize>, bool)> = effects_scene.pool.as_ref().map_or(Vec::new(), |p| p.runs.iter().map(|r| (r.count, r.model, effects.looks[r.look].shader.is_some())).collect());
+            println!("t {now:.2}: draws {:?}, pool runs (count, model, compiled) {runs:?}", effects_scene.draws.iter().map(|d| (d.count, d.model, d.pooled)).collect::<Vec<_>>());
+            let view = gpu::View {
+                mesh: &wall,
+                positions: &wall.positions,
+                normals: &wall.normals,
+                tangents: &wall.tangents,
+                pose: 1,
+                draws: vec![Draw { first: 0, count: 6, material: None, tint: [0.05, 0.05, 0.06], darkest: 0.3, hidden: false }],
+                cam: &cam,
+                rect,
+                lit: false,
+                cull: false,
+                wireframe: false,
+                dark: true,
+                key: cam.fwd.map(|v| -v),
+                fill: cam.right,
+                up: [0.0, 0.0, -1.0],
+                flat_light: cam.fwd.map(|v| -v),
+                centre: [0.0, 0.0, -height * 0.5],
+                target: [0.0, 0.0, -height * 0.5],
+                radius: 300.0,
+                reach: 300.0,
+                z_up: true,
+                floor: f32::NAN,
+                step: 100.0,
+                line: egui::Color32::GRAY,
+                effects: Some(effects_scene),
+                skinning: None,
+                extras: vec![gpu::Extra { mesh: &marker, draws: vec![Draw { first: 0, count: 6, material: None, tint: [0.1, 0.9, 0.1], darkest: 0.3, hidden: false }], placed: &at_neck }],
+                decals: Vec::new(),
+                lighting: None,
+            };
+            let scene = gpu::scene(view, |_| None);
+            let pixels = capture_on(&state, &mut preview, &scene, [width, height_px], &format!("cone_{:04}", (now * 1000.0).round() as u32));
+            // Rows that are brighter than the wall, top to bottom, to read the cone's shape from.
+            let row_lit = |y: u32| (0..width).filter(|&x| pixels[((y * width + x) * 4) as usize..][..3].iter().any(|&c| c > 40)).count();
+            let rows: Vec<usize> = (0..height_px).step_by(25).map(row_lit).collect();
+            let brightest = pixels.chunks(4).filter(|p| p[1] <= p[0].max(p[2]) + 4).map(|p| p[0].max(p[1]).max(p[2])).max().unwrap_or(0);
+            println!("t {now:.2}: lit pixels by row {rows:?}, brightest {brightest}");
+            lit.push(rows.iter().sum::<usize>());
+        }
+        assert!(lit.iter().any(|&n| n > 0), "the cone draws nothing");
     }
 
     #[test]

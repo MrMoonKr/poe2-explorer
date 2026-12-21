@@ -8,11 +8,16 @@
 //! `LocalTransform` the template turns it to face the camera and moves it to the particle, and from `WorldTransform` on
 //! it is in the world. `VertexProjectedPosition` is in clip space from `ProjectionTransform` on.
 //!
+//! A model particle compiled with the engine's placing graphs (`PE_ENGINE_PLACES`, see `build_model`) is not placed
+//! here: its vertex stays in the model's own space through `LocalTransform`, and the face's graph and
+//! `render_transform` turn, size and move it at `WorldTransform` by the particle's rotation, scale and position, as the
+//! engine's own draw does.
+//!
 //! Groups: 0 the picture's frame (as `frame.wgsl`), 1 the particles, 2 the material (bound by name, as compiled), 3 what
 //! is behind and its depth.
 
 /// Floats one particle takes in `pe_render`, as `RenderParticle` reads them.
-pub const RENDER_PARTICLE: usize = 28;
+pub const RENDER_PARTICLE: usize = 36;
 
 pub const RENDER: &str = r#"
 struct PeFrame
@@ -57,6 +62,10 @@ struct RenderParticle
 	float4 card;
 	// x its atlas cell, y its custom data, z its inverse mass, w its size.
 	float4 extra;
+	// xyz the way it goes along its emitter's shape (`ParticleAlongDirection`).
+	float4 along;
+	// xyz its scale as a model's, a multiple of the model's own size, with its emitter's locks laid on.
+	float4 model;
 };
 [[vk::binding(0, 1)]] StructuredBuffer<RenderParticle> pe_render;
 [[vk::binding(1, 1)]] StructuredBuffer<uint> pe_order;
@@ -96,6 +105,12 @@ void PeEngineValues()
 	prev_world_transform = world_transform;
 	frame_delta_time = float4(1.0f / 60.0f, 0, 1, 0);
 	exposure = 1.0f;
+	// The scene's depth is read as the engine reads it (`depth_sampler`, which stands in for nothing behind), at the
+	// picture's own resolution: a soft particle fades only against what is there.
+	depth_sampler_type = 1.0f;
+	frame_resolution = float4(1024.0f, 1024.0f, 1.0f / 1024.0f, 1.0f / 1024.0f);
+	frame_to_dynamic_scale = float4(1, 1, 1, 1);
+	pass_downscale = 1;
 }
 
 struct PeVaryings
@@ -135,6 +150,7 @@ void PeStartVertex(RenderParticle p, uint index, uint vertex_id)
 	ep_ParticlesRender__VertexEmitterPhase = p.card.z;
 	ep_ParticlesRender__VertexCustomData = p.extra.y;
 	ep_ParticlesRender__VertexParticleInverseMass = p.extra.z;
+	ep_ParticlesRender__VertexParticleAlongDirection = p.along.xyz;
 	ep_VertexColor = p.colour;
 }
 
@@ -236,6 +252,14 @@ PeVaryings vs_mesh(PeMeshCorner c, uint vertex_id : SV_VertexID, uint instance_i
 	float3 side = abs(c.normal.z) < 0.99f ? float3(0, 0, 1) : float3(1, 0, 0);
 	ep_VertexTangent = float4(normalize(cross(side, c.normal)), 1);
 	ep_VertexBinormal = cross(c.normal, ep_VertexTangent.xyz);
+#ifdef PE_ENGINE_PLACES
+	ep_ParticlesRender__VertexParticleScale = p.model.xyz;
+	// The corner in the model's own space, in centimetres, left there for the engine's graphs to place.
+	ep_VertexPosition = float4(c.position, 1);
+	graph_vertex_init();
+	graph_local();
+	return PeFinishVertex(p, index);
+#else
 	graph_vertex_init();
 	// The corner in the model's own space, in centimetres.
 	ep_VertexPosition = float4(c.position, 1);
@@ -250,6 +274,7 @@ PeVaryings vs_mesh(PeMeshCorner c, uint vertex_id : SV_VertexID, uint instance_i
 	float3 b = ep_VertexBinormal;
 	ep_VertexBinormal = normalize(c.axis_x * b.x + c.axis_y * b.y + c.axis_z * b.z);
 	return PeFinishVertex(p, index);
+#endif
 }
 #endif
 

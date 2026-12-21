@@ -20,7 +20,8 @@ struct Record {
     // x atlas cells it plays over its life (0 none), y the look's flipbook cells (0 none), z the emitter's card size,
     // w its run.
     cells: vec4<f32>,
-    // x its generation (the bits of a u32), y 1 when it stretches with its speed, z 1 when it moves with its bones.
+    // x its generation (the bits of a u32), y 1 when it stretches with its speed, z 1 when it moves with its bones,
+    // w its emitter's lock bits (the engine's `PARTICLE_LOCK_FLAG_*`), as a whole number.
     tag: vec4<f32>,
     // The rows its model is turned by.
     turn_x: vec4<f32>,
@@ -94,7 +95,16 @@ struct RenderParticle {
     card: vec4<f32>,
     // x its atlas cell, y its custom data, z its inverse mass, w its size.
     extra: vec4<f32>,
+    // xyz the way it goes along its emitter's shape.
+    along: vec4<f32>,
+    // xyz its scale as a model's, a multiple of the model's own size, with its emitter's locks laid on.
+    model: vec4<f32>,
 }
+
+// The engine's lock bits that size a particle by the length of its bone.
+const LOCK_SCALE_X_BONE: u32 = 0x200u;
+const LOCK_SCALE_Y_BONE: u32 = 0x800u;
+const LOCK_SCALE_Z_BONE: u32 = 0x2000u;
 
 fn unit_or_up(a: vec3<f32>) -> vec3<f32> {
     let l = length(a);
@@ -111,6 +121,9 @@ fn point(first: u32, k: u32) -> vec3<f32> {
 struct Along {
     at: vec3<f32>,
     way: vec3<f32>,
+    // How long the bone it falls on is, and how far along that bone it falls.
+    bone: f32,
+    frac: f32,
 }
 
 // The point `s` of the way along a run of points by length, and the way the run goes there.
@@ -120,7 +133,7 @@ fn along(first: u32, count: u32, s: f32) -> Along {
         if (count == 1u) {
             at = point(first, 0u);
         }
-        return Along(at, vec3<f32>(0.0, 0.0, -1.0));
+        return Along(at, vec3<f32>(0.0, 0.0, -1.0), 0.0, 0.0);
     }
     var total = 0.0;
     for (var i = 0u; i + 1u < count; i++) {
@@ -135,11 +148,45 @@ fn along(first: u32, count: u32, s: f32) -> Along {
             if (l > 1e-6) {
                 k = min(left / l, 1.0);
             }
-            return Along(point(first, i) + d * k, unit_or_up(d));
+            return Along(point(first, i) + d * k, unit_or_up(d), l, k);
         }
         left -= l;
     }
-    return Along(point(first, 0u), vec3<f32>(0.0, 0.0, -1.0));
+    return Along(point(first, 0u), vec3<f32>(0.0, 0.0, -1.0), 0.0, 0.0);
+}
+
+// The turn whose matrix has these columns, as a quaternion.
+fn quat_of(m: mat3x3<f32>) -> vec4<f32> {
+    let t = m[0].x + m[1].y + m[2].z;
+    if (t > 0.0) {
+        let s = sqrt(t + 1.0) * 2.0;
+        return vec4<f32>((m[1].z - m[2].y) / s, (m[2].x - m[0].z) / s, (m[0].y - m[1].x) / s, 0.25 * s);
+    }
+    if (m[0].x > m[1].y && m[0].x > m[2].z) {
+        let s = sqrt(1.0 + m[0].x - m[1].y - m[2].z) * 2.0;
+        return vec4<f32>(0.25 * s, (m[1].x + m[0].y) / s, (m[2].x + m[0].z) / s, (m[1].z - m[2].y) / s);
+    }
+    if (m[1].y > m[2].z) {
+        let s = sqrt(1.0 + m[1].y - m[0].x - m[2].z) * 2.0;
+        return vec4<f32>((m[1].x + m[0].y) / s, 0.25 * s, (m[2].y + m[1].z) / s, (m[2].x - m[0].z) / s);
+    }
+    let s = sqrt(1.0 + m[2].z - m[0].x - m[1].y) * 2.0;
+    return vec4<f32>((m[2].x + m[0].z) / s, (m[2].y + m[1].z) / s, 0.25 * s, (m[0].y - m[1].x) / s);
+}
+
+fn quat_mul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+// Where a particle that moves with its bones falls on them this frame: the point and the bone, as `placed` finds it.
+fn on_bones(r: Record, emitter: u32) -> Along {
+    let points = holds[emitter * HOLD + 3u];
+    let first = u32(points.x + 0.5);
+    let count = u32(points.y + 0.5);
+    if (i32(points.z + 0.5) == 2) {
+        return along(first, min(count, 1u), 0.0);
+    }
+    return along(first, count, r.dice.x);
 }
 
 // `dir` turned by the angle whose cosine is `turn.x` the way round `turn.y`, keeping its length.
@@ -212,7 +259,7 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
     if (r.life.x <= 0.0) {
         particles[i] = Particle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, -1.0, EMPTY_RUN));
         flights[i] = Flight(vec4<f32>(0.0), vec4<f32>(0.0));
-        renders[i] = RenderParticle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, EMPTY_RUN), vec4<f32>(0.0));
+        renders[i] = RenderParticle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, EMPTY_RUN), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, -1.0, 0.0), vec4<f32>(0.0));
         return;
     }
     let emitter = u32(r.launch.w + 0.5);
@@ -264,14 +311,42 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
     particles[i] = Particle(start, launch, vec4<f32>(half, r.life.z + r.life.w * age, r.shape.w), colour, vec4<f32>(fade, r.shape.z, cell, r.cells.w));
     flights[i] = Flight(vec4<f32>(s.at.xyz, distance(s.at.xyz, settings.eye.xyz)), vec4<f32>(s.velocity.xyz, 0.0));
     let roll = r.life.z + r.life.w * age;
+    // As a model: its size along each axis, the card's halves undone by the card size and the same for depth, then
+    // the emitter's bone locks, which size it by the length of its bone from where it falls on it, as the engine's
+    // `ParticleLockScale` (its emitter's own scale being one here).
+    var model = vec3<f32>(0.0);
+    var way = unit_or_up(s.velocity.xyz);
+    if (r.cells.z > 0.0 && half.x > 0.0) {
+        model = vec3<f32>(half.x, half.y, size * sampled(table, f, 2u).y) / r.cells.z;
+    }
+    if (r.tag.z > 0.5) {
+        let on = on_bones(r, emitter);
+        way = on.way;
+        let locks = u32(r.tag.w + 0.5);
+        let bone = 0.01 * on.bone * (1.0 - on.frac);
+        if ((locks & LOCK_SCALE_X_BONE) != 0u) {
+            model.x *= bone;
+        }
+        if ((locks & LOCK_SCALE_Y_BONE) != 0u) {
+            model.y *= bone;
+        }
+        if ((locks & LOCK_SCALE_Z_BONE) != 0u) {
+            model.z *= bone;
+        }
+    }
+    // Its turn: the model's own tumble, then its roll about its own z.
+    let turn = quat_of(mat3x3<f32>(r.turn_x.xyz, r.turn_y.xyz, r.turn_z.xyz));
+    let rotation = quat_mul(turn, vec4<f32>(0.0, 0.0, sin(roll * 0.5), cos(roll * 0.5)));
     renders[i] = RenderParticle(
         vec4<f32>(s.at.xyz, f),
         vec4<f32>(half, half.x, r.life.x),
-        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        rotation,
         vec4<f32>(s.velocity.xyz, r.shape.z),
         vec4<f32>(colour.rgb, colour.a * fade),
         vec4<f32>(roll, r.shape.w, 0.0, r.cells.w),
         vec4<f32>(cell, 0.0, 1.0, size),
+        vec4<f32>(way, 0.0),
+        vec4<f32>(model, 0.0),
     );
 }
 
@@ -313,11 +388,8 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>) {
                 x = normalize(cross(ahead, y));
             }
         }
-        // Its size along each axis: the card's halves undone by the card size, and the same for depth.
-        let f = clamp(max(settings.eye.w - r.start.w, 0.0) / r.life.x, 0.0, 1.0);
-        let table = u32(r.shape.x + 0.5);
-        let depth = r.life.y * max(sampled(table, f, 0u).x + r.shape.y, 0.0) * sampled(table, f, 2u).y;
-        size = vec3<f32>(p.card.x, p.card.y, depth) / r.cells.z;
+        // Its size along each axis, as `advance` left it.
+        size = renders[i].model.xyz;
     }
     let z = cross(x, y);
     let base = k * INSTANCE;

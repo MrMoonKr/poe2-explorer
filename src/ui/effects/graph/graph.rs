@@ -77,6 +77,35 @@ fn end(v: &Value) -> Option<End> {
     })
 }
 
+/// How far apart the numbers of one node's copies in different stages are set.
+const STAGE_APART: i64 = 1 << 32;
+
+/// Nodes the game numbers alike and tells apart by their stage alone, as Data_LuminanceFromAlpha writes an
+/// `InputAlbedoColor 0` and an `AlbedoColor 0` in each of the four texturing stages, its links naming the stage too:
+/// each copy past the first gets a number of its own, and the links that end on it follow, so no two are taken as one.
+fn apart_by_stage(nodes: &mut [Node], links: &mut [Link]) {
+    let mut stages: HashMap<Key, Vec<Option<String>>> = HashMap::new();
+    for n in nodes.iter() {
+        let seen = stages.entry(n.key()).or_default();
+        if !seen.contains(&n.stage) {
+            seen.push(n.stage.clone());
+        }
+    }
+    stages.retain(|_, s| s.len() > 1);
+    if stages.is_empty() {
+        return;
+    }
+    let moved = |ty: &str, index: i64, stage: &Option<String>| stages.get(&(ty.to_string(), index)).and_then(|s| s.iter().position(|x| x == stage)).map_or(index, |k| index + k as i64 * STAGE_APART);
+    for n in nodes.iter_mut() {
+        n.index = moved(&n.ty, n.index, &n.stage);
+    }
+    for l in links.iter_mut() {
+        for e in [&mut l.src, &mut l.dst] {
+            e.index = moved(&e.ty, e.index, &e.stage);
+        }
+    }
+}
+
 impl Graph {
     pub fn from_json(doc: &Value) -> Self {
         let nodes = doc.get("nodes").and_then(Value::as_array).into_iter().flatten();
@@ -93,7 +122,9 @@ impl Graph {
             })
             .collect();
         let links = doc.get("links").and_then(Value::as_array).into_iter().flatten();
-        let links = links.filter_map(|l| Some(Link { src: end(l.get("src")?)?, dst: end(l.get("dst")?)? })).collect();
+        let mut links: Vec<Link> = links.filter_map(|l| Some(Link { src: end(l.get("src")?)?, dst: end(l.get("dst")?)? })).collect();
+        let mut nodes: Vec<Node> = nodes;
+        apart_by_stage(&mut nodes, &mut links);
         Graph {
             nodes,
             links,
@@ -211,6 +242,26 @@ mod tests {
         let (src, swizzles) = g.source(into_negate).unwrap();
         assert_eq!((src.ty.as_str(), swizzles), ("One", vec!["x"]));
         assert_eq!(g.node(&("UV".into(), 0)).unwrap().stage.as_deref(), Some("UVSetup"));
+    }
+
+    /// Data_LuminanceFromAlpha's way: one number for a stage point's node in each stage, the links saying which.
+    #[test]
+    fn nodes_numbered_alike_in_two_stages_stay_two() {
+        let g = graph(
+            r#"{"nodes": [{"type": "InputAlbedoColor", "index": 0, "stage": "Texturing_Init"}, {"type": "AlbedoColor", "index": 0, "stage": "Texturing_Init"},
+                          {"type": "InputAlbedoColor", "index": 0, "stage": "Texturing_Final"}, {"type": "AlbedoColor", "index": 0, "stage": "Texturing_Final"}],
+                "links": [
+                  {"src": {"type": "InputAlbedoColor", "index": 0, "stage": "Texturing_Init", "variable": "output", "swizzle": "w"}, "dst": {"type": "AlbedoColor", "index": 0, "stage": "Texturing_Init", "variable": "input", "swizzle": "xyz"}},
+                  {"src": {"type": "InputAlbedoColor", "index": 0, "stage": "Texturing_Final", "variable": "output"}, "dst": {"type": "AlbedoColor", "index": 0, "stage": "Texturing_Final", "variable": "input"}}]}"#,
+        );
+        let keys: std::collections::HashSet<Key> = g.nodes.iter().map(Node::key).collect();
+        assert_eq!(keys.len(), 4, "{:?}", g.nodes);
+        for n in g.nodes.iter().filter(|n| n.ty == "AlbedoColor") {
+            let into: Vec<&Link> = g.feeding(&n.key(), "input").collect();
+            assert_eq!(into.len(), 1, "one link into the {:?} copy", n.stage);
+            let from = g.node(&into[0].src.key()).unwrap();
+            assert_eq!(from.stage, n.stage);
+        }
     }
 
     #[test]

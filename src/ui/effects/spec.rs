@@ -73,6 +73,10 @@ pub struct Emitter {
     pub frame_rate: f32,
     /// Particles move with the bone after birth.
     pub locked: bool,
+    /// What the emitter keeps its particles to, as the game's `PARTICLE_LOCK_FLAG_*` bits.
+    pub lock_flags: u32,
+    /// How the first pass turns its particles, as the file names it (`Along`, `Camera_Velocity`…).
+    pub face_lock: String,
     pub offset: [[f32; 2]; 3],
     pub floor: bool,
     /// The model each particle is drawn as, in place of a card.
@@ -145,6 +149,8 @@ impl Default for Emitter {
             frames: [1.0, 1.0],
             frame_rate: 0.0,
             locked: false,
+            lock_flags: 0,
+            face_lock: "Camera".to_string(),
             offset: [[0.0; 2]; 3],
             floor: false,
             mesh: None,
@@ -168,6 +174,59 @@ fn face(lock: &str) -> Face {
     } else {
         Face::Camera
     }
+}
+
+/// The game's `PARTICLE_LOCK_FLAG_*` bits.
+pub mod lock {
+    pub const TRANSLATION: u32 = 0x1;
+    pub const ROTATION: u32 = 0x2;
+    pub const SCALE_X: u32 = 0x8;
+    pub const SCALE_Y: u32 = 0x20;
+    pub const SCALE_Z: u32 = 0x80;
+    pub const SCALE_X_BONE: u32 = 0x200;
+    pub const SCALE_Y_BONE: u32 = 0x800;
+    pub const SCALE_Z_BONE: u32 = 0x2000;
+    pub const MOVEMENT: u32 = 0x8000;
+    pub const TRANSLATION_BONE: u32 = 0x10000;
+    pub const ROTATION_BONE: u32 = 0x20000;
+    pub const MOVEMENT_BONE: u32 = 0x80000;
+    pub const ROTATION_BONE_FIXED: u32 = 0x100000;
+    pub const ALONG: u32 = 0x200000;
+    pub const ALONG_BONE: u32 = 0x400000;
+}
+
+/// The lock bits a GPU emitter's keys ask for. A key that is a mode word sets its bit unless it is `Disabled`, and the
+/// bit after it, the lock taken only at emission, when the word names emission.
+fn lock_flags(json: &Value) -> u32 {
+    let on = |k: &str| json.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let flags = [
+        ("lock_translation", lock::TRANSLATION),
+        ("lock_movement", lock::MOVEMENT),
+        ("lock_translation_to_bone", lock::TRANSLATION_BONE),
+        ("lock_movement_to_bone", lock::MOVEMENT_BONE),
+        ("lock_rotation_bone_fixed", lock::ROTATION_BONE_FIXED),
+        ("lock_along", lock::ALONG),
+        ("lock_along_to_bone", lock::ALONG_BONE),
+    ];
+    let modes = [
+        ("lock_rotation", lock::ROTATION),
+        ("lock_scale_x", lock::SCALE_X),
+        ("lock_scale_y", lock::SCALE_Y),
+        ("lock_scale_z", lock::SCALE_Z),
+        ("lock_scale_x_to_bone", lock::SCALE_X_BONE),
+        ("lock_scale_y_to_bone", lock::SCALE_Y_BONE),
+        ("lock_scale_z_to_bone", lock::SCALE_Z_BONE),
+        ("lock_rotation_to_bone", lock::ROTATION_BONE),
+    ];
+    let mut bits = flags.iter().filter(|(k, _)| on(k)).fold(0, |b, (_, bit)| b | bit);
+    for (key, bit) in modes {
+        match json.get(key) {
+            Some(Value::String(word)) if !word.eq_ignore_ascii_case("disabled") => bits |= if word.to_ascii_lowercase().contains("emit") { bit << 1 } else { bit },
+            Some(Value::Bool(true)) => bits |= bit,
+            _ => {}
+        }
+    }
+    bits
 }
 
 /// The update modules of a GPU emitter, laid over what its JSON says.
@@ -277,9 +336,19 @@ fn gpu_emitter(json: &Value, library: &mut Library) -> Part {
         cycle: mid([number("emitter_duration_min").unwrap_or(1.0), number("emitter_duration_max").unwrap_or(1.0)]).max(0.05),
         continuous: json.get("is_continuous").and_then(Value::as_bool).unwrap_or(true) && !json.get("emit_once").and_then(Value::as_bool).unwrap_or(false),
         locked: json.get("lock_translation_to_bone").and_then(Value::as_bool).unwrap_or(false) || json.get("lock_translation").and_then(Value::as_bool).unwrap_or(false),
+        lock_flags: lock_flags(json),
         ..Emitter::default()
     };
-    let kind = json.get("count_type").or_else(|| json.get("count_tye")).and_then(Value::as_str).unwrap_or("PPS");
+    // A file that writes no count type carries one of the counts alone, as immo-poe's ParticleEffect.Pool reads it: the surge's
+    // cone writes particles_count_min and _max (2 and 3, with use_pps false), not a rate.
+    let unwritten = if json.get("particles_count_min").is_some() {
+        "Random"
+    } else if json.get("particles_count").is_some() {
+        "Fixed"
+    } else {
+        "PPS"
+    };
+    let kind = json.get("count_type").or_else(|| json.get("count_tye")).and_then(Value::as_str).unwrap_or(unwritten);
     let burst = number("emit_burst").unwrap_or(0.0) / 100.0;
     e.count = match kind {
         "Fixed" => {
@@ -291,10 +360,14 @@ fn gpu_emitter(json: &Value, library: &mut Library) -> Part {
     };
     for pass in json.get("render_passes").and_then(Value::as_array).into_iter().flatten() {
         if let Some(material) = pass.get("render_material").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+            let lock = pass.get("face_lock").and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or("None");
             if e.looks.is_empty() {
-                e.face = face(pass.get("face_lock").and_then(Value::as_str).unwrap_or("Camera"));
+                // The engine takes a pass without one as None; the cards drawn by their look face the camera then.
+                e.face_lock = lock.to_string();
+                e.face = face(pass.get("face_lock").and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or("Camera"));
             }
-            e.looks.extend(library.look(material));
+            let look = library.look(material);
+            e.looks.extend(if e.mesh.is_some() { look.map(|l| library.model_look(l, material, lock)) } else { look });
         }
     }
     if e.looks.is_empty() {
@@ -426,10 +499,33 @@ mod tests {
     }
 
     #[test]
+    fn lock_keys_become_the_games_lock_bits() {
+        let json = serde_json::json!({ "lock_translation": true, "lock_movement": false, "lock_rotation": "Disabled", "lock_scale_z": "Enabled", "lock_scale_z_to_bone": "Enabled", "lock_scale_x": "OnEmit" });
+        assert_eq!(lock_flags(&json), lock::TRANSLATION | lock::SCALE_Z | lock::SCALE_Z_BONE | (lock::SCALE_X << 1));
+    }
+
+    /// The surge's cone writes no count_type: its pool of two to three comes all at once, not ten a second.
+    #[test]
+    fn an_emitter_without_a_count_type_counts_by_what_it_writes() {
+        let mut loader = |p: &str| p.ends_with(".mat").then(|| b"{\"version\": 4, \"graphinstances\": []}".to_vec());
+        let mut library = Library { loader: &mut loader, graphs: Default::default(), looks: Vec::new(), known_looks: Default::default(), model_looks: Default::default(), meshes: Vec::new(), known_meshes: Default::default(), parts: Default::default(), packs: Default::default() };
+        let pass = serde_json::json!([{ "render_material": "a.mat", "face_lock": "Camera" }]);
+        let count = |json: serde_json::Value, library: &mut Library| match gpu_emitter(&json, library) {
+            Part::Emitter(e) => e.count,
+            _ => panic!("no emitter"),
+        };
+        let random = count(serde_json::json!({ "use_pps": false, "emit_burst": 100.0, "particles_count_min": 2, "particles_count_max": 3, "render_passes": pass }), &mut library);
+        assert!(matches!(random, Count::PerCycle { min, max, burst } if (min, max, burst) == (2.0, 3.0, 1.0)), "{random:?}");
+        let fixed = count(serde_json::json!({ "particles_count": 8, "render_passes": pass }), &mut library);
+        assert!(matches!(fixed, Count::PerCycle { min, max, .. } if (min, max) == (8.0, 8.0)), "{fixed:?}");
+        assert!(matches!(count(serde_json::json!({ "render_passes": pass }), &mut library), Count::Rate(_)));
+    }
+
+    #[test]
     fn a_legacy_emitter_reads_its_card_size_and_blend() {
         let pet = "version 2\n1\n{\n\tPointEmitter\n\t\"a.mat\"\n\tmesh_filename \"\"\n\tblend_type AdditiveBlend\n\tscale 1 2 0 100 \"Linear\" 1 100 \"Linear\"\n}\n";
         let mut loader = |p: &str| p.ends_with(".mat").then(|| b"{\"version\": 4, \"graphinstances\": []}".to_vec());
-        let mut library = Library { loader: &mut loader, graphs: Default::default(), looks: Vec::new(), known_looks: Default::default(), meshes: Vec::new(), known_meshes: Default::default(), parts: Default::default(), packs: Default::default() };
+        let mut library = Library { loader: &mut loader, graphs: Default::default(), looks: Vec::new(), known_looks: Default::default(), model_looks: Default::default(), meshes: Vec::new(), known_meshes: Default::default(), parts: Default::default(), packs: Default::default() };
         let parts = emitters(&crate::parsers::effects::parse(pet), &mut library);
         let Some(Part::Emitter(e)) = parts.first() else { panic!("no emitter") };
         assert_eq!((e.card, e.life_size.as_ref().map(|c| c.at(0.5))), (LEGACY_CARD, Some(100.0)));
