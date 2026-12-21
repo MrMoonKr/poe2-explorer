@@ -626,9 +626,16 @@ fn samplers(text: &str, next: &mut u32) -> String {
     out
 }
 
+/// Engine resources the template gives as values of its own, each declared as it declares them: the scene's lights
+/// are the preview's, set each draw from its frame (`PeEngineValues`).
+const TEMPLATE_GIVEN: [(&str, &str); 1] = [("dynamic_light_infos", "static LightInfo dynamic_light_infos[PE_LIGHTS];\n")];
+
 fn engine_declaration(u: &super::ffx::Uniform) -> String {
     let ty = u.ty.as_str();
     let name = &u.name;
+    if let Some((_, given)) = TEMPLATE_GIVEN.iter().find(|(n, _)| *n == name.as_str()) {
+        return given.to_string();
+    }
     if let Some(inner) = ty.strip_prefix("structBuffer<").and_then(|t| t.strip_suffix('>')) {
         return format!("StructuredBuffer<{inner}> {name};\n");
     }
@@ -704,9 +711,27 @@ fn expand_includes(text: &str, include: &mut dyn FnMut(&str) -> Option<String>, 
     out
 }
 
-/// The defines every material shader is built with.
+/// The defines every material shader is built with. (`PARTICLE`, which lights a particle from all round, is the
+/// engine's for the old particles it converts alone: `CpuParticles::LegacyLighting`, used by `render_downscale`.)
 pub fn defines() -> HashSet<String> {
-    ["GPU_PARTICLE_DRAW_CALL", "PARTICLE"].iter().map(|s| s.to_string()).collect()
+    ["GPU_PARTICLE_DRAW_CALL"].iter().map(|s| s.to_string()).collect()
+}
+
+/// The colour pass's own macros for `material`: `OUTPUT_COLOR` always and `HAS_LIGHTING` unless a graph of it says
+/// `lighting_disabled` (as immo-poe read the client's colour pass), and the macro of the lighting model a graph asks
+/// for, which `material_types` picks the material's data by: `GGX` for `SpecGlossPbrMaterial` (the engine's GGX lobe),
+/// `ANISOTROPY` for `Anisotropy`, and none, the Phong model, otherwise.
+pub fn pass_macros(material: &Material) -> Vec<&'static str> {
+    let mut out = vec!["OUTPUT_COLOR"];
+    if !material.unlit() {
+        out.push("HAS_LIGHTING");
+    }
+    match material.lighting_model() {
+        Some("SpecGlossPbrMaterial") => out.push("GGX"),
+        Some("Anisotropy") => out.push("ANISOTROPY"),
+        _ => {}
+    }
+    out
 }
 
 /// Puts `material` together into one shader around `template`, which supplies the entry points and calls the stage
@@ -797,6 +822,18 @@ pub fn compose(material: &Material, sources: Sources<'_>, template: &str) -> Res
     for &i in &by_topo {
         let after = feeds[i].values().flatten().filter(|f| placed[f.from].shader == placed[i].shader).map(|f| placed[f.from].rank).max().unwrap_or(0);
         placed[i].rank = placed[i].named.map_or(after, |(_, r)| r.max(after));
+    }
+    // A node of no stage runs where its first reader in its own shader needs it, after what it reads (immo-poe's
+    // ParticleLinker): base.fxgraph's BeginLighting reads nothing and runs at the Lighting its chain is written at,
+    // after the material's own stages before it.
+    for &i in by_topo.iter().rev() {
+        if placed[i].named.is_some() {
+            continue;
+        }
+        let first = readers[i].iter().filter(|&&r| placed[r].shader == placed[i].shader).map(|&r| placed[r].rank).min();
+        if let Some(first) = first {
+            placed[i].rank = placed[i].rank.max(first);
+        }
     }
     let mut order: Vec<usize> = by_topo.clone();
     order.sort_by_key(|&i| (placed[i].shader, placed[i].rank, placed[i].inst, placed[i].topo));
@@ -968,8 +1005,10 @@ pub fn compose(material: &Material, sources: Sources<'_>, template: &str) -> Res
     let mut varyings = String::new();
     let mut write_v = String::new();
     let mut read_v = String::new();
-    // Each slot: whether it is flat, and how many of its components are taken.
+    // Each slot: whether it is flat, and how many of its components are taken. The widest values are packed first, so
+    // as few slots are taken as the order the nodes run in allows any.
     let mut slots: Vec<(bool, usize)> = Vec::new();
+    handed.sort_by_key(|(_, _, ty)| std::cmp::Reverse(shape(ty).map_or(4, |(_, n)| n)));
     for (from, port, ty) in handed.iter() {
         let g = output_global(*from, port);
         let (base, n) = shape(ty).unwrap_or(("float", 4));
@@ -1008,7 +1047,7 @@ pub fn compose(material: &Material, sources: Sources<'_>, template: &str) -> Res
     let mut seen = HashSet::new();
     let mut hlsl = String::new();
     let _ = writeln!(hlsl, "{PRELUDE}");
-    let mut shader_defines: Vec<String> = defines().into_iter().collect();
+    let mut shader_defines: Vec<String> = defines().into_iter().chain(pass_macros(material).into_iter().map(str::to_string)).collect();
     shader_defines.sort();
     for d in shader_defines {
         let _ = writeln!(hlsl, "#define {d}");
@@ -1078,14 +1117,19 @@ fn texture_of(p: &Placed<'_>, params: &[Value], binds: &mut Binds) -> Result<Opt
 
 /// The shipped library's text as glslang and naga can take it. A `lerp` of matrices, which HLSL takes and the library
 /// writes for the Hermite spline's coefficients, glslang turns into a SPIR-V mix naga refuses; it goes through
-/// `PeLerpMatrix` of the prelude. (An overload of `lerp` itself would hide the intrinsic's own conversions.)
+/// `PeLerpMatrix` of the prelude. (An overload of `lerp` itself would hide the intrinsic's own conversions.) The GI's
+/// `GetBilinear3dSamples` assigns its `depth_sample` again inside the value it is declared with, which glslang does not
+/// take: the inner assignment, which changes nothing, is left out.
 pub fn portable(text: &str) -> String {
     text.replace("lerp(HermiteSplineCoefficients(", "PeLerpMatrix(HermiteSplineCoefficients(")
+        .replace("\tdepth_sample = LOAD_TEX_BINDLESS(base_depth_tex", "\tLOAD_TEX_BINDLESS(base_depth_tex")
 }
 
 /// What the engine's platform layer defines and the shipped files do not: resource declarations and sampling.
 pub(super) const PRELUDE: &str = r#"
 float4x4 PeLerpMatrix(float4x4 a, float4x4 b, float t) { return a + (b - a) * t; }
+// How many of the scene's lights the template gives the engine's lighting (`dynamic_light_infos`).
+#define PE_LIGHTS 2
 // The mip a sample at `uv` takes, as CalculateLevelOfDetail gives it, which naga cannot read: from the texels the
 // pixel's step across the screen covers. A vertex has no such step and takes the largest mip.
 float PeLevelOfDetail(uniform Texture2D tex, float2 uv)
@@ -1099,6 +1143,23 @@ float PeLevelOfDetail(uniform Texture2D tex, float2 uv)
 #else
 	return 0.0f;
 #endif
+}
+// A comparison sample at level nought, as a linear comparison sampler (`SamplerDepth`, less or equal) gives it: the
+// four texels around `uvz.xy` each compared with `uvz.z`, weighed bilinearly. Read with loads, since naga takes no
+// texture sampled both with and without a comparison, as the engine's shadow code samples its map.
+float PeCompareLevelZero(uniform Texture2D tex, float3 uvz)
+{
+	uint w, h;
+	tex.GetDimensions(w, h);
+	float2 t = uvz.xy * float2(w, h) - 0.5f;
+	int2 b = int2(floor(t));
+	float2 f = t - floor(t);
+	int2 hi = int2(w, h) - 1;
+	float r00 = uvz.z <= tex.Load(int3(clamp(b, 0, hi), 0)).x ? 1.0f : 0.0f;
+	float r10 = uvz.z <= tex.Load(int3(clamp(b + int2(1, 0), 0, hi), 0)).x ? 1.0f : 0.0f;
+	float r01 = uvz.z <= tex.Load(int3(clamp(b + int2(0, 1), 0, hi), 0)).x ? 1.0f : 0.0f;
+	float r11 = uvz.z <= tex.Load(int3(clamp(b + int2(1, 1), 0, hi), 0)).x ? 1.0f : 0.0f;
+	return lerp(lerp(r00, r10, f.x), lerp(r01, r11, f.x), f.y);
 }
 #define PLATFORM_PC 0
 #define PLATFORM 0
@@ -1123,7 +1184,7 @@ float PeLevelOfDetail(uniform Texture2D tex, float2 uv)
 #define SAMPLE_TEX3DLOD(tex, s, uvw) (tex).SampleLevel(s, (uvw).xyz, (uvw).w)
 #define SAMPLE_TEXCUBELOD(tex, s, uvzw) (tex).SampleLevel(s, (uvzw).xyz, (uvzw).w)
 #define SAMPLE_TEX_BIAS(tex, s, uv, b) (tex).SampleBias(s, (uv), (b))
-#define SAMPLE_CMPLEVELZERO(tex, s, uvzw) (tex).SampleCmpLevelZero(s, (uvzw).xy, (uvzw).z)
+#define SAMPLE_CMPLEVELZERO(tex, s, uvzw) PeCompareLevelZero(tex, (uvzw).xyz)
 #define CALCULATE_TEX2DLOD(tex, s, uv) PeLevelOfDetail(tex, (uv))
 #define LOAD_TEX(tex, location) (tex).Load(location)
 #define GET_DIMENSIONS_2D(tex, x, y) (tex).GetDimensions(x, y)
@@ -1157,6 +1218,40 @@ mod tests {
         assert_eq!(r("UVSetup").0, Shader::Pixel);
         assert_eq!(r("WorldTransform").0, Shader::Vertex);
         assert!(rank("Nowhere").is_none());
+    }
+
+    #[test]
+    fn a_pass_is_lit_with_the_model_its_graphs_ask_for() {
+        let with = |json: &str| {
+            let graph = Graph::from_json(&serde_json::from_str(json).unwrap());
+            Material { instances: vec![Instance { parent: "g.fxgraph".into(), graph: std::sync::Arc::new(graph), custom: HashMap::new() }] }
+        };
+        assert_eq!(pass_macros(&with(r#"{"nodes": []}"#)), ["OUTPUT_COLOR", "HAS_LIGHTING"]);
+        assert_eq!(pass_macros(&with(r#"{"nodes": [], "overriden_lighting_model": "SpecGlossPbrMaterial"}"#)), ["OUTPUT_COLOR", "HAS_LIGHTING", "GGX"]);
+        assert_eq!(pass_macros(&with(r#"{"nodes": [], "lighting_disabled": true}"#)), ["OUTPUT_COLOR"]);
+        assert!(!defines().contains("PARTICLE"));
+    }
+
+    /// A fragment of no stage that reads nothing, as base.fxgraph's BeginLighting, runs at the stage of the
+    /// connection it feeds, after the material's stages before it, not first of all.
+    #[test]
+    fn a_node_of_no_stage_runs_where_its_reader_needs_it() {
+        const LIB: &str = "FRAGMENT Begin\n\tpixel\n\tout float connection\n{{\n\tconnection = 0.f;\n}}\n\nEXTENSIONPOINT ConnectionPixel\n\tgroup Material\n\tpixel\n\tnocode\n\ttype float\n\tgenerate: {{}}\n";
+        let lib = Library::parse([("lib.ffx", LIB)], &HashSet::new());
+        let graph = Graph::from_json(
+            &serde_json::from_str(
+                r#"{"nodes": [{"type": "Begin", "index": 0}, {"type": "ConnectionPixel", "index": 0, "stage": "Lighting"}],
+                    "links": [{"src": {"type": "Begin", "index": 0, "variable": "connection"}, "dst": {"type": "ConnectionPixel", "index": 0, "stage": "Lighting", "variable": "input"}}]}"#,
+            )
+            .unwrap(),
+        );
+        let material = Material { instances: vec![Instance { parent: "base.fxgraph".into(), graph: std::sync::Arc::new(graph), custom: HashMap::new() }] };
+        let mut include = |_: &str| None;
+        let composed = compose(&material, Sources { library: &lib, common: "", samplers: "", include: &mut include }, "").unwrap();
+        let lighting = composed.hlsl.split("void graph_lighting()").nth(1).and_then(|r| r.split("#endif").next()).unwrap();
+        assert!(lighting.contains("node_0("), "{lighting}");
+        let pixel = composed.hlsl.split("void graph_pixel()").nth(1).and_then(|r| r.split("#endif").next()).unwrap();
+        assert!(!pixel.contains("node_0("), "{pixel}");
     }
 
     #[test]

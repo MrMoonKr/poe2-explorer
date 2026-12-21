@@ -89,8 +89,26 @@ float3 PeRotate(float4 q, float3 v)
 	return v + q.w * t + cross(q.xyz, t);
 }
 
+// One of the scene's lights as the engine hands it over: a directional light (type 0) shining along `towards`
+// reversed, of colour `colour`, with no shadow. ComputeDirectionalLightParams takes the light's way to the surface
+// as `-light_direction`.
+void PeDirectionalLight(uint index, float3 towards, float3 colour)
+{
+	LightInfo l = (LightInfo)0;
+	l.light_matrix = float4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+	l.light_direction = float4(-normalize(towards), 0.0f);
+	l.light_color = float4(colour, 0.0f);
+	l.light_type = float4(0, 0, 0, 0);
+	dynamic_light_infos[index] = l;
+}
+
 void PeEngineValues()
 {
+	// The preview's key and fill lights as the scene's dynamic lights, which DynamicLighting goes through.
+	PeDirectionalLight(0, pe_frame.key.xyz, pe_frame.key_light.rgb);
+	PeDirectionalLight(1, pe_frame.fill.xyz, pe_frame.fill_light.rgb);
+	num_dynamic_lights = PE_LIGHTS;
+	dynamic_light_indices = int4(0, 1, 0, 0);
 	time = pe_draw.now.x;
 	current_time = pe_draw.now.x;
 	scene_view_projection_transform = PeRows(pe_frame.clip[0], pe_frame.clip[1], pe_frame.clip[2], pe_frame.clip[3]);
@@ -313,10 +331,9 @@ float4 ps_main(PeVaryings i) : SV_Target0
 	float4 pe_before = g_surface_data.material.albedo_color;
 	graph_pixel();
 	float4 pe_textured = g_surface_data.material.albedo_color;
+	// The engine's base.fxgraph, first of the graphs, lights the surface from BeginLighting to EndLighting, or gives
+	// its colour and emission as they are at FullBrightDirectLight where the pass has no lighting.
 	graph_lighting();
-	float4 albedo = g_surface_data.material.albedo_color;
-	float3 colour = albedo.rgb + g_surface_data.material.emissive_color;
-	g_emission_data.pixel_color = float4(colour, albedo.a);
 	graph_fog();
 	// Linear light, kept as it is past 1; the blends as the other effect draws give them.
 	float4 c = g_emission_data.pixel_color;

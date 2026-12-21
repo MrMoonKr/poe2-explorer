@@ -135,6 +135,24 @@ impl Graph {
         }
     }
 
+    /// The nodes of a stage `keep` takes, every node that feeds them, and the links between those: one part of an
+    /// engine graph, as `base.fxgraph`'s lighting is taken without the vertex work the template does itself.
+    pub fn part(&self, keep: impl Fn(&Node) -> bool) -> Graph {
+        let mut kept: std::collections::HashSet<Key> = self.nodes.iter().filter(|n| n.stage.is_some() && keep(n)).map(Node::key).collect();
+        loop {
+            let feeding: Vec<Key> = self.links.iter().filter(|l| kept.contains(&l.dst.key()) && !kept.contains(&l.src.key())).map(|l| l.src.key()).collect();
+            if feeding.is_empty() {
+                break;
+            }
+            kept.extend(feeding);
+        }
+        Graph {
+            nodes: self.nodes.iter().filter(|n| kept.contains(&n.key())).cloned().collect(),
+            links: self.links.iter().filter(|l| kept.contains(&l.src.key()) && kept.contains(&l.dst.key())).cloned().collect(),
+            ..self.clone()
+        }
+    }
+
     pub fn node(&self, key: &Key) -> Option<&Node> {
         self.nodes.iter().find(|n| n.ty == key.0 && n.index == key.1)
     }
@@ -214,6 +232,11 @@ impl Material {
     pub fn unlit(&self) -> bool {
         self.instances.iter().any(|i| i.graph.unlit)
     }
+
+    /// The lighting model a graph of the material asks for (`overriden_lighting_model`), the last one's.
+    pub fn lighting_model(&self) -> Option<&str> {
+        self.instances.iter().rev().find_map(|i| i.graph.lighting_model.as_deref())
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +265,23 @@ mod tests {
         let (src, swizzles) = g.source(into_negate).unwrap();
         assert_eq!((src.ty.as_str(), swizzles), ("One", vec!["x"]));
         assert_eq!(g.node(&("UV".into(), 0)).unwrap().stage.as_deref(), Some("UVSetup"));
+    }
+
+    /// base.fxgraph's lighting taken alone: the chain's start, of no stage, comes with the connection it feeds, and
+    /// the vertex work is left.
+    #[test]
+    fn a_part_keeps_its_stages_and_what_feeds_them() {
+        let g = graph(
+            r#"{"nodes": [{"type": "BeginLighting", "index": 0}, {"type": "ConnectionPixel", "index": 0, "stage": "Lighting"},
+                          {"type": "Projection", "index": 0}, {"type": "VertexProjectedPosition", "index": 0, "stage": "ProjectionTransform"}],
+                "links": [
+                  {"src": {"type": "BeginLighting", "index": 0, "variable": "connection"}, "dst": {"type": "ConnectionPixel", "index": 0, "stage": "Lighting", "variable": "input"}},
+                  {"src": {"type": "Projection", "index": 0, "variable": "output"}, "dst": {"type": "VertexProjectedPosition", "index": 0, "stage": "ProjectionTransform", "variable": "input"}}]}"#,
+        );
+        let part = g.part(|n| n.stage.as_deref() == Some("Lighting"));
+        let kept: Vec<&str> = part.nodes.iter().map(|n| n.ty.as_str()).collect();
+        assert_eq!(kept, ["BeginLighting", "ConnectionPixel"]);
+        assert_eq!(part.links.len(), 1);
     }
 
     /// Data_LuminanceFromAlpha's way: one number for a stage point's node in each stage, the links saying which.

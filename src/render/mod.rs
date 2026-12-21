@@ -56,6 +56,11 @@ pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
         max_texture_dimension_2d: 8192.min(offered.max_texture_dimension_2d),
         max_buffer_size: offered.max_buffer_size.max(base.max_buffer_size),
         max_storage_buffer_binding_size: offered.max_storage_buffer_binding_size.max(base.max_storage_buffer_binding_size),
+        // A material compiled from the game's graphs, lit by the engine's own lighting, reads more of the engine's
+        // textures and buffers than the defaults let one stage have.
+        max_sampled_textures_per_shader_stage: offered.max_sampled_textures_per_shader_stage.max(base.max_sampled_textures_per_shader_stage),
+        max_samplers_per_shader_stage: offered.max_samplers_per_shader_stage.max(base.max_samplers_per_shader_stage),
+        max_storage_buffers_per_shader_stage: offered.max_storage_buffers_per_shader_stage.max(base.max_storage_buffers_per_shader_stage),
         ..base
     }
 }

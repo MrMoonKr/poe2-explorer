@@ -174,6 +174,8 @@ pub(super) struct Graphs {
     pub particles_layout: wgpu::BindGroupLayout,
     white: wgpu::TextureView,
     uint: wgpu::TextureView,
+    /// The engine's environment cubes where the scene gives none (the pass's `*_cube_enabled` are false then).
+    black_cube: wgpu::TextureView,
     materials: Vec<(Arc<Built>, Result<Material, String>)>,
     textures: Vec<((usize, bool), Arc<crate::ui::mesh_preview::Material>, wgpu::TextureView)>,
     samples: u32,
@@ -200,8 +202,21 @@ impl Graphs {
             queue.write_texture(t.as_image_copy(), texel, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(texel.len() as u32), rows_per_image: None }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
             t.create_view(&Default::default())
         };
+        let cube = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("preview compiled stand-in cube"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(cube.as_image_copy(), &[0u8; 24], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 6 });
+        let black_cube = cube.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::Cube), ..Default::default() });
         Graphs {
             particles_layout,
+            black_cube,
             white: plain(wgpu::TextureFormat::Rgba8Unorm, &[255; 4]),
             uint: plain(wgpu::TextureFormat::Rgba32Uint, &[0; 16]),
             materials: Vec::new(),
@@ -348,6 +363,7 @@ impl Graphs {
                 BindingKind::Uniform | BindingKind::Storage { .. } => material.buffers.get(&b.binding)?.as_entire_binding(),
                 BindingKind::Sampler { .. } => wgpu::BindingResource::Sampler(material.samplers.get(&b.binding)?),
                 BindingKind::Texture { uint: true, .. } => wgpu::BindingResource::TextureView(&self.uint),
+                BindingKind::Texture { cube: true, depth: false, .. } => wgpu::BindingResource::TextureView(&self.black_cube),
                 BindingKind::Texture { cube: false, depth: false, .. } => {
                     let own = b.name.strip_prefix("material_texture_").and_then(|n| n.parse::<usize>().ok()).and_then(|i| views.get(i)).and_then(Option::as_ref);
                     wgpu::BindingResource::TextureView(own.unwrap_or(&self.white))

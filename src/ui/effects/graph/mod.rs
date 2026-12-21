@@ -66,7 +66,12 @@ pub struct Shaders {
     samplers: String,
     graphs: HashMap<String, Option<Arc<Graph>>>,
     includes: HashMap<String, Option<String>>,
+    /// `base_pixel`, once read.
+    base: Option<Arc<Graph>>,
 }
+
+/// The engine graph every pass is built on.
+const BASE_GRAPH: &str = "Metadata/EngineGraphs/base.fxgraph";
 
 impl Shaders {
     /// The library from the installed game, or `None` when it does not ship one.
@@ -82,6 +87,7 @@ impl Shaders {
             samplers: text("shaders/samplerdeclarations.inc", loader)?,
             graphs: HashMap::new(),
             includes: HashMap::new(),
+            base: None,
         })
     }
 
@@ -95,11 +101,35 @@ impl Shaders {
         Some(Material::from_json(&doc, |p| self.graph(p, loader)))
     }
 
-    /// A material put together around `template`.
+    /// The pixel work of the engine's `base.fxgraph`, which every pass is built on: the surface's normal from its
+    /// basis, the alpha clip, and the lighting from `BeginLighting` to `EndLighting` (or `FullBrightDirectLight` where
+    /// the pass has no lighting). Its vertex work, what it reads in (`PixelInput`) and what it writes out the template
+    /// does itself; the motion vector it hands on is left out.
+    pub fn base_pixel(&mut self, loader: &mut Loader<'_>) -> Option<graph::Instance> {
+        if self.base.is_none() {
+            let whole = self.graph(BASE_GRAPH, loader)?;
+            // PixelInput reads the shader's own inputs into the semantics, which the template fills itself; the motion
+            // vector is for the engine's temporal passes, which the preview has none of.
+            let mut part = whole.part(|n| {
+                let stage = n.stage.as_deref().unwrap_or("");
+                compose::rank(stage).is_some_and(|(shader, _)| shader == ffx::Shader::Pixel) && !stage.starts_with("PixelOutput") && n.ty != "MotionVector"
+            });
+            part.nodes.retain(|n| n.ty != "PixelInput");
+            part.links.retain(|l| l.src.ty != "PixelInput" && l.dst.ty != "PixelInput");
+            self.base = Some(Arc::new(part));
+        }
+        Some(graph::Instance { parent: BASE_GRAPH.to_string(), graph: self.base.clone()?, custom: HashMap::new() })
+    }
+
+    /// A material put together around `template`, after the engine's own pixel work (`base_pixel`).
     pub fn compose(&mut self, material: &Material, template: &str, loader: &mut Loader<'_>) -> Result<Composed, Problem> {
+        let mut material = material.clone();
+        if let Some(base) = self.base_pixel(loader) {
+            material.instances.insert(0, base);
+        }
         let includes = &mut self.includes;
-        let mut include = |p: &str| includes.entry(p.to_ascii_lowercase()).or_insert_with(|| text(p, loader)).clone();
-        compose::compose(material, Sources { library: &self.library, common: &self.common, samplers: &self.samplers, include: &mut include }, template)
+        let mut include = |p: &str| includes.entry(p.to_ascii_lowercase()).or_insert_with(|| text(p, loader).map(|t| compose::portable(&t))).clone();
+        compose::compose(&material, Sources { library: &self.library, common: &self.common, samplers: &self.samplers, include: &mut include }, template)
     }
 }
 
