@@ -3403,9 +3403,12 @@ mod tests {
         let mut loader = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
         let pet = std::env::var("CONE_PET").unwrap_or_else(|_| "Metadata/Effects/Spells/spell_surges/FX/surgeWave_Fire_01.pet".to_string());
         let mut effects = Effects::of_file(&pet, Anchor { bones: vec![(0, [0.0; 3]), (1, [0.0; 3])] }, &mut loader);
-        // The cone alone: the emitters drawn as models.
-        effects.emitters.retain(|e| e.mesh.is_some());
-        assert!(!effects.emitters.is_empty(), "{pet} has no model emitter");
+        // The cone alone, the emitters drawn as models; `CONE_ALL` keeps every emitter, to look at any effect.
+        let all = std::env::var("CONE_ALL").is_ok();
+        if !all {
+            effects.emitters.retain(|e| e.mesh.is_some());
+        }
+        assert!(!effects.emitters.is_empty(), "{pet} has no emitter to draw");
         for e in &effects.emitters {
             let shaders: Vec<String> = e.looks.iter().map(|&l| effects.looks[l].shader.as_ref().map_or("no shader".to_string(), |s| format!("{} (model {})", s.0.path, if s.0.mesh.is_ok() { "compiled" } else { "not compiled" }))).collect();
             println!("emitter: face {} locks {:#x} life {:?} looks {:?}", e.face_lock, e.lock_flags, e.life, shaders);
@@ -3423,7 +3426,7 @@ mod tests {
             bundle: None,
         };
         let skeleton = crate::parsers::model::pose::Skeleton::from_ast(&ast);
-        {
+        if !effects.meshes.is_empty() {
             let pose = &skeleton.bind;
             let points: Vec<[f32; 3]> = effects.emitters[0].anchor.bones.iter().map(|(b, _)| [pose[*b][3][0], pose[*b][3][1], pose[*b][3][2]]).collect();
             let radius_at = |z0: f32| effects.meshes[0].corners.iter().filter(|c| (c.0[2] - z0).abs() < 5.0).map(|c| (c.0[0] * c.0[0] + c.0[1] * c.0[1]).sqrt()).fold(0.0f32, f32::max);
@@ -3447,8 +3450,17 @@ mod tests {
             let shown = Shown { frame: &frame, looks: &effects.looks, meshes: &effects.meshes, pool: Some(&pooled) };
             crate::ui::mesh_preview::MeshPreview::effect_scene(&shown, &cam, true, materials, wanted)
         };
+        // The textures of every moment's draws: a flash that lives a tenth of a second is gone by a later one.
         let mut wanted = Vec::new();
-        let _ = scene_at(&mut Pool::new(&effects), 0.3, &materials, &mut wanted);
+        let mut asking = Pool::new(&effects);
+        // `CONE_SPAN`: the seconds the pictures cover, one by default.
+        let span: f64 = std::env::var("CONE_SPAN").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let steps = (60.0 * span).round() as usize;
+        for step in 0..=steps {
+            let _ = scene_at(&mut asking, step as f64 / 60.0, &materials, &mut wanted);
+        }
+        wanted.sort();
+        wanted.dedup();
         println!("textures wanted {wanted:?}");
         for (name, material) in crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted) {
             materials.insert(name, material.map(Arc::new));
@@ -3472,9 +3484,9 @@ mod tests {
         let at_neck = [at_neck, crate::parsers::model::pose::IDENTITY];
         let mut pool = Pool::new(&effects);
         let mut preview = Preview::new(&state, Status::default());
-        let moments = [0.05, 0.15, 0.3, 0.45, 0.6, 0.8, 1.0];
+        let moments = [0.05, 0.15, 0.3, 0.45, 0.6, 0.8, 1.0].map(|m| m * span);
         let mut lit = Vec::new();
-        for step in 0..=60 {
+        for step in 0..=steps {
             let now = step as f64 / 60.0;
             let shoot = moments.iter().any(|m| (m - now).abs() < 1e-3 + 0.5 / 60.0 && (m - now) >= -0.5 / 60.0);
             let effects_scene = scene_at(&mut pool, now, &materials, &mut Vec::new());
@@ -3516,6 +3528,13 @@ mod tests {
             };
             let scene = gpu::scene(view, |_| None);
             let pixels = capture_on(&state, &mut preview, &scene, [width, height_px], &format!("cone_{:04}", (now * 1000.0).round() as u32));
+            // `CONE_SHOTS`: a folder each picture is kept in too, named after the effect.
+            if let Ok(dir) = std::env::var("CONE_SHOTS") {
+                let name = pet.rsplit('/').next().unwrap_or("effect").trim_end_matches(".pet");
+                let from = std::env::temp_dir().join(format!("ggpk_wgpu_cone_{:04}.png", (now * 1000.0).round() as u32));
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::copy(&from, std::path::Path::new(&dir).join(format!("{name}_{:04}.png", (now * 1000.0).round() as u32)));
+            }
             // Rows that are brighter than the wall, top to bottom, to read the cone's shape from.
             let row_lit = |y: u32| (0..width).filter(|&x| pixels[((y * width + x) * 4) as usize..][..3].iter().any(|&c| c > 40)).count();
             let rows: Vec<usize> = (0..height_px).step_by(25).map(row_lit).collect();

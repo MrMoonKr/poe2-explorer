@@ -48,8 +48,14 @@ def as_utf8(path):
     with open(path, "rb") as f:
         data = f.read()
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(data.decode("utf-16"))
+        text = data.decode("utf-16")
+    elif len(data) >= 8 and data[1:8:2] == b"\0\0\0\0" and data[0:8:2].isascii():
+        # UTF-16 little-endian with no byte order mark, as .mat files are written.
+        text = data.decode("utf-16-le")
+    else:
+        return
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
 
 
 def files(paths):
