@@ -29,6 +29,17 @@ fn parts<'s>(name: &str, stances: &'s [Stance]) -> Vec<&'s Stance> {
     out
 }
 
+/// Where an item held in item stance `stance` goes, else `otherwise`, its hand's own socket. A bow is held in the left hand
+/// and a quiver worn on the back, as the game's own archers carry them: the summoned skeleton archers hang their bows at
+/// `L_Weapon` and their quivers at `aux_back_attachment` (Metadata/Monsters/Skeletons/PlayerSummoned/.../Archer).
+fn socket(stance: &str, otherwise: &'static str) -> &'static str {
+    match stance {
+        "Bow" => "L_Weapon",
+        "Quiver" => "Back",
+        _ => otherwise,
+    }
+}
+
 /// The hands of the innermost stance of `path` that is made of item stances, a block under `Unarmed` holding only in the off hand.
 pub fn hands(path: &[String], stances: &[Stance]) -> Vec<Hand> {
     let Some(parts) = path.iter().rev().map(|n| parts(n, stances)).find(|p| !p.is_empty()) else { return Vec::new() };
@@ -36,9 +47,9 @@ pub fn hands(path: &[String], stances: &[Stance]) -> Vec<Hand> {
     for part in parts {
         let main_free = !out.iter().any(|h| h.role == "main hand");
         let hand = if main_free && !part.off_hand {
-            Hand { role: "main hand", socket: "R_Weapon", stance: part.id.clone() }
+            Hand { role: "main hand", socket: socket(&part.id, "R_Weapon"), stance: part.id.clone() }
         } else if !out.iter().any(|h| h.role == "off hand") {
-            Hand { role: "off hand", socket: "L_Weapon", stance: part.id.clone() }
+            Hand { role: "off hand", socket: socket(&part.id, "L_Weapon"), stance: part.id.clone() }
         } else {
             continue;
         };
@@ -85,6 +96,13 @@ mod tests {
         assert_eq!(held(&["Bow", "BowQuiverMounted"]), vec![("main hand", "Bow".to_string()), ("off hand", "Quiver".to_string())]);
         assert_eq!(held(&["ThrownOneHandAxeThrownOneHandAxe"]), vec![("main hand", "ThrownOneHandAxe".to_string()), ("off hand", "ThrownOneHandAxe".to_string())]);
         assert_eq!(held(&["Staff", "StaffTown"]), vec![("main hand", "Staff".to_string())]);
+    }
+
+    #[test]
+    fn a_bow_is_held_in_the_left_hand_and_its_quiver_worn_on_the_back() {
+        let sockets: Vec<(&str, &str)> = hands(&path(&["Bow", "BowQuiver"]), &stances()).iter().map(|h| (h.role, h.socket)).collect();
+        assert_eq!(sockets, vec![("main hand", "L_Weapon"), ("off hand", "Back")]);
+        assert_eq!(hands(&path(&["OneHandSword"]), &stances())[0].socket, "R_Weapon");
     }
 
     #[test]
