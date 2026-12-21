@@ -3433,6 +3433,13 @@ mod tests {
         let (reader, steam, index) = crate::parsers::real_install();
         let mut loader = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
         let pet = std::env::var("CONE_PET").unwrap_or_else(|_| "Metadata/Effects/Spells/spell_surges/FX/surgeWave_Fire_01.pet".to_string());
+        // `CONE_ENV`: an area's `.env`, whose light and cubes the effect is drawn under, as in that area.
+        let area: Option<Arc<Lighting>> = std::env::var("CONE_ENV").ok().map(|path| {
+            let one = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+            let l = Lighting::load(&crate::ui::links::normalize(&path), &one).unwrap_or_else(|| panic!("{path}: no environment"));
+            println!("environment {path}: light {:?}, brightness {}, ratio {}, cubes {} {}", l.env.light, l.env.env_brightness, l.env.direct_light_env_ratio, l.diffuse.is_some(), l.specular.is_some());
+            Arc::new(l)
+        });
         let mut effects = Effects::of_file(&pet, Anchor { bones: vec![(0, [0.0; 3]), (1, [0.0; 3])] }, &mut loader);
         // The cone alone, the emitters drawn as models; `CONE_ALL` keeps every emitter, to look at any effect.
         let all = std::env::var("CONE_ALL").is_ok();
@@ -3555,7 +3562,7 @@ mod tests {
                 skinning: None,
                 extras: vec![gpu::Extra { mesh: &marker, draws: vec![Draw { first: 0, count: 6, material: None, tint: [0.1, 0.9, 0.1], darkest: 0.3, hidden: false }], placed: &at_neck }],
                 decals: Vec::new(),
-                lighting: None,
+                lighting: area.clone(),
             };
             let scene = gpu::scene(view, |_| None);
             let pixels = capture_on(&state, &mut preview, &scene, [width, height_px], &format!("cone_{:04}", (now * 1000.0).round() as u32));
