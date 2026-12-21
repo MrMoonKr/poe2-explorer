@@ -71,7 +71,7 @@ pub struct Shaders {
 impl Shaders {
     /// The library from the installed game, or `None` when it does not ship one.
     pub fn load(loader: &mut Loader<'_>) -> Option<Self> {
-        let files: Vec<(String, String)> = LIBRARY.iter().filter_map(|p| Some((p.to_string(), text(p, loader)?))).collect();
+        let files: Vec<(String, String)> = LIBRARY.iter().filter_map(|p| Some((p.to_string(), compose::portable(&text(p, loader)?)))).collect();
         if files.is_empty() {
             return None;
         }
@@ -338,4 +338,145 @@ mod tests {
         }
         println!("{} lines; {} slots", mesh.lines().count(), built.slots.len());
     }
+
+    /// Every GPU emitter's render material the game's `.pet` files name, compiled as the preview draws it: a model
+    /// emitter's with the engine's placing graphs for its face. Writes `.cache/survey/materials.txt`, the failures
+    /// grouped by their first line. `SURVEY` limits it to paths holding any of its comma words, `SURVEY_LIMIT` to that
+    /// many materials. `cargo test --release --bin player-effects -- --ignored every_effect_material_compiles_real_data --nocapture`
+    #[test]
+    #[ignore]
+    fn every_effect_material_compiles_real_data() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let mut loader = |p: &str| {
+            crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()))
+        };
+        let words: Vec<String> = std::env::var("SURVEY").map(|v| v.split(',').map(|w| w.trim().to_ascii_lowercase()).filter(|w| !w.is_empty()).collect()).unwrap_or_default();
+        let limit: usize = std::env::var("SURVEY_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/survey");
+        std::fs::create_dir_all(&dir).unwrap();
+        // What each .pet's GPU emitters draw, read once and kept: reading every effect file takes minutes.
+        let listed = dir.join("pet_passes.json");
+        let passes: Vec<(String, String, String, bool)> = match std::fs::read_to_string(&listed).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+            Some(known) => known,
+            None => {
+                let mut out = Vec::new();
+                let mut pets: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.to_ascii_lowercase().ends_with(".pet")).collect();
+                pets.sort();
+                for pet in &pets {
+                    let Some(bytes) = loader(pet) else { continue };
+                    let text = crate::parsers::utils::decode_text_lossy(&bytes);
+                    let Some(json) = text.find('{').and_then(|at| serde_json::from_str::<Value>(&text[at..]).ok()) else { continue };
+                    for e in json.get("gpu_emitters").and_then(Value::as_array).into_iter().flatten() {
+                        let model = e.get("particle_mesh").and_then(Value::as_str).is_some_and(|m| !m.is_empty());
+                        for pass in e.get("render_passes").and_then(Value::as_array).into_iter().flatten() {
+                            let Some(mat) = pass.get("render_material").and_then(Value::as_str).filter(|m| !m.is_empty()) else { continue };
+                            let face = pass.get("face_lock").and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or("None");
+                            out.push((pet.clone(), crate::ui::links::normalize(mat), face.to_string(), model));
+                        }
+                    }
+                }
+                std::fs::write(&listed, serde_json::to_string(&out).unwrap()).unwrap();
+                out
+            }
+        };
+        // (material, face, model) -> the effects that draw it so.
+        let mut wanted: std::collections::BTreeMap<(String, String, bool), Vec<String>> = Default::default();
+        for (pet, mat, face, model) in &passes {
+            let key = (mat.clone(), if *model { face.clone() } else { String::new() }, *model);
+            if words.is_empty() || words.iter().any(|w| key.0.to_ascii_lowercase().contains(w) || pet.to_ascii_lowercase().contains(w)) {
+                wanted.entry(key).or_default().push(pet.clone());
+            }
+        }
+        let pets: std::collections::BTreeSet<&String> = passes.iter().map(|p| &p.0).collect();
+        println!("{} effect files, {} materials drawn ({} as models)", pets.len(), wanted.len(), wanted.keys().filter(|k| k.2).count());
+        let mut shaders = Shaders::load(&mut loader).expect("the game's shader library");
+        let mut failed: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        let (mut done, mut good) = (0, 0);
+        let started = std::time::Instant::now();
+        for ((mat, face, model), users) in wanted.iter().take(limit) {
+            done += 1;
+            let built = if *model { build_placed(&mut shaders, mat, &placing_graphs(face), &mut loader) } else { build_with(&mut shaders, mat, &mut loader) };
+            match built {
+                Ok(b) if *model && b.mesh.is_err() => failed.entry(format!("model shader: {}", b.mesh.err().unwrap().lines().next().unwrap_or(""))).or_default().push(format!("{mat} ({face}) in {}", users[0])),
+                Ok(_) => good += 1,
+                Err(why) => {
+                    // Group by the message without its numbers and names in quotes.
+                    let first = why.lines().find(|l| l.contains("error") || l.contains("ERROR")).unwrap_or_else(|| why.lines().next().unwrap_or("")).to_string();
+                    let group: String = first.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
+                    failed.entry(group).or_default().push(format!("{mat}{} in {}", if *model { format!(" ({face})") } else { String::new() }, users[0]));
+                }
+            }
+            if done % 200 == 0 {
+                println!("{done} tried, {good} compiled, {:.0} s", started.elapsed().as_secs_f64());
+            }
+        }
+        let mut groups: Vec<(&String, &Vec<String>)> = failed.iter().collect();
+        groups.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+        let mut report = format!("{done} materials tried, {good} compiled, {:.0} s\n\n", started.elapsed().as_secs_f64());
+        for (why, who) in &groups {
+            report += &format!("{} x {why}\n", who.len());
+            for w in who.iter().take(5) {
+                report += &format!("    {w}\n");
+            }
+        }
+        std::fs::write(dir.join("materials.txt"), &report).unwrap();
+        println!("{}", report.lines().take(60).collect::<Vec<_>>().join("\n"));
+    }
+
+    /// One material composed and compiled, its HLSL and the compiler's words written to `.cache/survey/<name>.hlsl`
+    /// and `.txt`: `MAT` the material, `FACE` a model pass's face (none for cards).
+    #[test]
+    #[ignore]
+    fn dump_material_real_data() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let mut loader = |p: &str| {
+            crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()))
+        };
+        let path = std::env::var("MAT").expect("MAT");
+        let mut shaders = Shaders::load(&mut loader).expect("the game's shader library");
+        let mut material = shaders.material(&path, &mut loader).expect("the material");
+        let face = std::env::var("FACE").ok();
+        for (k, i) in material.instances.iter().enumerate() {
+            println!("graph {k}: {}", i.parent);
+        }
+        // `SKIP`: the material's graphs left out, by their numbers in the list above.
+        if let Ok(skip) = std::env::var("SKIP") {
+            let gone: Vec<usize> = skip.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let mut k = 0;
+            material.instances.retain(|_| {
+                k += 1;
+                !gone.contains(&(k - 1))
+            });
+        }
+        let mut template = template::RENDER.to_string();
+        if let Some(face) = &face {
+            let mut placing = Vec::new();
+            for g in placing_graphs(face) {
+                let graph = shaders.graph(&g, &mut loader).expect("engine graph");
+                placing.push(graph::Instance { parent: g.clone(), graph, custom: HashMap::new() });
+            }
+            placing.append(&mut material.instances);
+            material.instances = placing;
+            template = format!("#define PE_ENGINE_PLACES\n{template}");
+        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".cache/survey");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = path.rsplit('/').next().unwrap().trim_end_matches(".mat").to_string();
+        let mut said = String::new();
+        match shaders.compose(&material, &template, &mut loader) {
+            Err(e) => said += &format!("compose: {e}\n"),
+            Ok(c) => {
+                std::fs::write(dir.join(format!("{name}.hlsl")), &c.hlsl).unwrap();
+                for (stage, entry) in [(compile::Stage::Vertex, "vs_main"), (compile::Stage::Vertex, "vs_mesh"), (compile::Stage::Pixel, "ps_main")] {
+                    match compile::compile(&c.hlsl, stage, entry) {
+                        Ok(_) => said += &format!("{entry}: compiled\n"),
+                        Err(e) => said += &format!("{entry}: {e}\n"),
+                    }
+                }
+            }
+        }
+        std::fs::write(dir.join(format!("{name}.txt")), &said).unwrap();
+        println!("{said}");
+    }
 }
+

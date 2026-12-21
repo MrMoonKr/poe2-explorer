@@ -338,6 +338,10 @@ fn header(block: &mut Block, line: &str) {
         "dynamic" if rest.len() >= 2 => block.dynamics.push(Uniform { scope: None, stages: None, ty: rest[0].to_string(), name: rest[1].to_string(), default: None }),
         "custom" if rest.len() >= 3 => block.dynamics.push(Uniform { scope: Some(rest[0].to_string()), stages: None, ty: rest[1].to_string(), name: rest[2].to_string(), default: None }),
         "macro" => block.macros.extend(rest.iter().map(|s| s.to_string())),
+        // A port of one stage: `pixel in float const_val` (utilitynodes.ffx's FieldConstFromInput).
+        "vertex" | "pixel" | "compute" if rest.first().is_some_and(|w| matches!(*w, "in" | "out" | "inout")) => {
+            header(block, line.trim_start().trim_start_matches(word));
+        }
         "vertex" => block.vertex = true,
         "pixel" => block.pixel = true,
         "compute" => block.compute = true,
@@ -378,6 +382,15 @@ mod tests {
         let blur = &lib.points["BlurOffset"];
         assert_eq!(blur.write.as_deref().map(str::trim), Some("e.blur = value;"));
         assert_eq!(blur.read.as_deref().map(str::trim), Some("value = e.blur;"));
+    }
+
+    /// utilitynodes.ffx's FieldConstNormFromInput names its input after a stage word.
+    #[test]
+    fn a_port_after_a_stage_word_is_a_port() {
+        let text = "FRAGMENT FieldConstNormFromInput\n\tpixel in float const_val\n\tout normField field\n{{\n\tfield = normField(const_val, 0.0f, 0.0f);\n}}\n";
+        let lib = Library::parse([("lib.ffx", text)], &HashSet::new());
+        let f = &lib.fragments["FieldConstNormFromInput"];
+        assert_eq!(f.ports.iter().map(|p| (p.dir, p.ty.as_str(), p.name.as_str())).collect::<Vec<_>>(), vec![(Dir::In, "float", "const_val"), (Dir::Out, "normField", "field")]);
     }
 
     #[test]

@@ -24,21 +24,25 @@ use std::fmt::Write as _;
 /// Samples of each colour and grey curve, as the engine's `LUT_WIDTH`.
 pub const LUT: usize = 128;
 
-/// The stages of each shader in the order they run. A stage may be split further by `_Init`, `_Calc` and `_Final`.
+/// The stages of each shader in the order they run, as immo-poe measured the client's stage table (ParticleLinker's
+/// VertexStages and PixelStages). A stage may be split further by `_Init`, `_Calc`, `_Final` and `_Pass`.
 // `Animation` is where the engine poses a skinned vertex, in its own space before it is moved.
 const VERTEX_STAGES: [&str; 6] = ["VertexInit", "Animation", "LocalTransform", "WorldTransform", "ProjectionTransform", "VertexOutput"];
-const PIXEL_STAGES: [&str; 7] = ["PixelInit", "UVSetup", "Texturing", "PreLighting", "Lighting", "FogStage", "PixelOutput"];
+const PIXEL_STAGES: [&str; 11] = ["PixelInit", "UVSetup", "Texturing", "PreLighting", "AlphaClip", "Lighting", "CustomLighting", "LightingEnd", "PostLighting", "FogStage", "PixelOutput"];
 
 /// Where a stage runs and its place in the order: shader, stage, part.
 pub fn rank(stage: &str) -> Option<(Shader, u32)> {
+    // Within a stage the table runs _Init, the stage itself, _Calc, _Final and _Pass.
     let (base, part) = if let Some(b) = stage.strip_suffix("_Init") {
         (b, 0)
     } else if let Some(b) = stage.strip_suffix("_Calc") {
-        (b, 1)
+        (b, 2)
     } else if let Some(b) = stage.strip_suffix("_Final") {
         (b, 3)
+    } else if let Some(b) = stage.strip_suffix("_Pass") {
+        (b, 4)
     } else {
-        (stage, 2)
+        (stage, 1)
     };
     if let Some(i) = VERTEX_STAGES.iter().position(|s| *s == base) {
         return Some((Shader::Vertex, i as u32 * 10 + part));
@@ -59,9 +63,11 @@ pub fn phase(shader: Shader, rank: u32) -> &'static str {
             4 => "graph_projection",
             _ => "graph_vertex_output",
         },
+        // Up to the alpha clip the surface; then the light, its own custom part and its end; from PostLighting on
+        // the lit colour, after the template has put it together.
         _ => match rank / 10 {
-            0..=3 => "graph_pixel",
-            4 => "graph_lighting",
+            0..=4 => "graph_pixel",
+            5..=7 => "graph_lighting",
             _ => "graph_fog",
         },
     }
@@ -1070,8 +1076,30 @@ fn texture_of(p: &Placed<'_>, params: &[Value], binds: &mut Binds) -> Result<Opt
     Ok(None)
 }
 
+/// The shipped library's text as glslang and naga can take it. A `lerp` of matrices, which HLSL takes and the library
+/// writes for the Hermite spline's coefficients, glslang turns into a SPIR-V mix naga refuses; it goes through
+/// `PeLerpMatrix` of the prelude. (An overload of `lerp` itself would hide the intrinsic's own conversions.)
+pub fn portable(text: &str) -> String {
+    text.replace("lerp(HermiteSplineCoefficients(", "PeLerpMatrix(HermiteSplineCoefficients(")
+}
+
 /// What the engine's platform layer defines and the shipped files do not: resource declarations and sampling.
-const PRELUDE: &str = r#"
+pub(super) const PRELUDE: &str = r#"
+float4x4 PeLerpMatrix(float4x4 a, float4x4 b, float t) { return a + (b - a) * t; }
+// The mip a sample at `uv` takes, as CalculateLevelOfDetail gives it, which naga cannot read: from the texels the
+// pixel's step across the screen covers. A vertex has no such step and takes the largest mip.
+float PeLevelOfDetail(uniform Texture2D tex, float2 uv)
+{
+#ifdef STAGE_PIXEL
+	uint w, h;
+	tex.GetDimensions(w, h);
+	float2 dx = ddx(uv) * float2(w, h);
+	float2 dy = ddy(uv) * float2(w, h);
+	return max(0.0f, 0.5f * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8f)));
+#else
+	return 0.0f;
+#endif
+}
 #define PLATFORM_PC 0
 #define PLATFORM 0
 #define DX11_UNROLL [unroll]
@@ -1096,7 +1124,7 @@ const PRELUDE: &str = r#"
 #define SAMPLE_TEXCUBELOD(tex, s, uvzw) (tex).SampleLevel(s, (uvzw).xyz, (uvzw).w)
 #define SAMPLE_TEX_BIAS(tex, s, uv, b) (tex).SampleBias(s, (uv), (b))
 #define SAMPLE_CMPLEVELZERO(tex, s, uvzw) (tex).SampleCmpLevelZero(s, (uvzw).xy, (uvzw).z)
-#define CALCULATE_TEX2DLOD(tex, s, uv) (tex).CalculateLevelOfDetail(s, (uv))
+#define CALCULATE_TEX2DLOD(tex, s, uv) PeLevelOfDetail(tex, (uv))
 #define LOAD_TEX(tex, location) (tex).Load(location)
 #define GET_DIMENSIONS_2D(tex, x, y) (tex).GetDimensions(x, y)
 #define GET_DIMENSIONS_2D_LOD(tex, level, x, y, z) (tex).GetDimensions(level, x, y, z)
@@ -1117,7 +1145,13 @@ mod tests {
         assert!(r("VertexInit") < r("Animation") && r("Animation") < r("LocalTransform_Calc"));
         assert_eq!(phase(Shader::Vertex, r("Animation").1), "graph_local");
         assert_eq!(phase(Shader::Vertex, r("WorldTransform").1), "graph_world");
-        assert!(r("LocalTransform_Calc") < r("LocalTransform"));
+        // As the client's stage table runs them (immo-poe's ParticleLinker.PixelStages).
+        assert!(r("LocalTransform") < r("LocalTransform_Calc") && r("LocalTransform_Calc") < r("LocalTransform_Final"));
+        assert!(r("Texturing_Calc") < r("Texturing_Final") && r("VertexOutput_Final") < r("VertexOutput_Pass"));
+        assert!(r("PreLighting_Final") < r("AlphaClip") && r("AlphaClip") < r("Lighting") && r("CustomLighting_Final") < r("LightingEnd"));
+        assert_eq!(phase(Shader::Pixel, r("AlphaClip").1), "graph_pixel");
+        assert_eq!(phase(Shader::Pixel, r("CustomLighting").1), "graph_lighting");
+        assert_eq!(phase(Shader::Pixel, r("PostLighting").1), "graph_fog");
         assert!(r("Texturing_Init") < r("Texturing") && r("Texturing") < r("Texturing_Final"));
         assert!(r("PreLighting_Final") < r("FogStage_Calc"));
         assert_eq!(r("UVSetup").0, Shader::Pixel);
