@@ -497,6 +497,9 @@ mod tests {
             Err(e) => said += &format!("compose: {e}\n"),
             Ok(c) => {
                 std::fs::write(dir.join(format!("{name}.hlsl")), &c.hlsl).unwrap();
+                for (k, slot) in c.slots.iter().enumerate() {
+                    said += &format!("slot {k}: {:?}\n", slot.map(f32::from_bits));
+                }
                 for (stage, entry) in [(compile::Stage::Vertex, "vs_main"), (compile::Stage::Vertex, "vs_mesh"), (compile::Stage::Pixel, "ps_main")] {
                     match compile::compile(&c.hlsl, stage, entry) {
                         Ok(_) => said += &format!("{entry}: compiled\n"),

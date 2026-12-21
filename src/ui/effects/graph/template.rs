@@ -358,7 +358,9 @@ float4 ps_main(PeVaryings i) : SV_Target0
 	int blend = int(pe_draw.now.y + 0.5f);
 	// z asks for a look at what is drawn: 1 each card flat, 2 its colour as it is, 3 its alpha, 4 its vertex colour,
 	// 5 its albedo before the pixel stages, 6 after them, 7 its alpha after them, 8 its emission after lighting, 9 its
-	// subsurface colour, 10 the specular light the engine's lighting gave it, 11 its ambient light.
+	// subsurface colour, 10 the specular light the engine's lighting gave it, 11 its ambient light, 12 its emission and
+	// 13 its colour as they are, both over 64 so that light far past 1 can be read off the picture, 14 its particle's
+	// phase in red and its duration over 64 in green.
 	int debug = int(pe_draw.now.z + 0.5f);
 	if (debug == 4)
 		return float4(i.color0.rgb, 1.0f);
@@ -376,6 +378,12 @@ float4 ps_main(PeVaryings i) : SV_Target0
 		return float4(g_emission_data.specular, 1.0f);
 	if (debug == 11)
 		return float4(g_emission_data.ambient, 1.0f);
+	if (debug == 12)
+		return float4(g_surface_data.material.emissive_color / 64.0f, 1.0f);
+	if (debug == 13)
+		return float4(c.rgb / 64.0f, 1.0f);
+	if (debug == 14)
+		return float4(i.particle.x, i.particle.y / 64.0f, 0.0f, 1.0f);
 	if (debug == 1)
 		return float4(0.25f, 0.0f, 0.25f, 0.25f);
 	if (debug == 2)
