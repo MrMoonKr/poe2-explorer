@@ -15,15 +15,29 @@ pub struct SceneTargets {
     behind_texture: wgpu::Texture,
     /// The picture as `copy_behind` last found it.
     pub behind: wgpu::TextureView,
-    /// The bloom's bright parts at half size and each smaller mip, one view a mip to draw into, and all of them to read.
+    /// The bloom's levels as the engine makes them: level nought the picture's quarter, cut off, and each after half
+    /// the one before; one view a level to draw into, and all of them to gather from.
     pub bloom_mips: Vec<wgpu::TextureView>,
     pub bloom: wgpu::TextureView,
+    /// A chain of the same shape: levels one on hold each level's blur along x, and level nought the gathered bloom
+    /// that `present` reads.
+    pub bloom_spare: Vec<wgpu::TextureView>,
     /// Effects drawn at half size: the colour they gather, and in alpha how much of what is behind still shows.
     pub low: wgpu::TextureView,
 }
 
-/// How many mips the bloom's chain has: as many as the game gathers (five), or fewer for a small picture.
-pub const BLOOM_MIPS: u32 = 5;
+/// How many levels the bloom's chain has: level nought and the five the game gathers, or fewer for a small picture.
+pub const BLOOM_MIPS: u32 = 6;
+
+/// The bloom's level nought for a picture: a quarter of each side, at least one (BuildBloomPass's first level).
+pub fn bloom_size(size: [u32; 2]) -> [u32; 2] {
+    [(size[0] / 4).max(1), (size[1] / 4).max(1)]
+}
+
+/// How many levels a chain from `quarter` has: each halves it, down to one texel along the shorter side.
+pub fn bloom_levels(quarter: [u32; 2]) -> u32 {
+    BLOOM_MIPS.min(32 - quarter[0].min(quarter[1]).leading_zeros())
+}
 
 impl SceneTargets {
     pub fn new(device: &wgpu::Device, size: [u32; 2], samples: u32) -> Self {
@@ -36,18 +50,25 @@ impl SceneTargets {
         let multisampled = (samples > 1).then(|| texture("scene colour (multisampled)", SCENE_FORMAT, samples, attachment).create_view(&Default::default()));
         let colour_texture = texture("scene colour", SCENE_FORMAT, 1, attachment | read | wgpu::TextureUsages::COPY_SRC);
         let behind_texture = texture("scene colour behind", SCENE_FORMAT, 1, read | wgpu::TextureUsages::COPY_DST);
-        let half = [(extent.width / 2).max(1), (extent.height / 2).max(1)];
-        let mips = BLOOM_MIPS.min(32 - half[0].min(half[1]).leading_zeros());
-        let bloom_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scene bloom"),
-            size: wgpu::Extent3d { width: half[0], height: half[1], depth_or_array_layers: 1 },
-            mip_level_count: mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: SCENE_FORMAT,
-            usage: attachment | read,
-            view_formats: &[],
-        });
+        let quarter = bloom_size([extent.width, extent.height]);
+        let mips = bloom_levels(quarter);
+        let chain = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: quarter[0], height: quarter[1], depth_or_array_layers: 1 },
+                mip_level_count: mips,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: SCENE_FORMAT,
+                usage: attachment | read,
+                view_formats: &[],
+            })
+        };
+        let bloom_texture = chain("scene bloom");
+        let spare_texture = chain("scene bloom spare");
+        let levels = |texture: &wgpu::Texture| -> Vec<wgpu::TextureView> {
+            (0..mips).map(|mip| texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: mip, mip_level_count: Some(1), ..Default::default() })).collect()
+        };
         let low = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("scene effects at half size"),
@@ -60,10 +81,10 @@ impl SceneTargets {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let bloom_mips = (0..mips).map(|mip| bloom_texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: mip, mip_level_count: Some(1), ..Default::default() })).collect();
         Self {
             low,
-            bloom_mips,
+            bloom_mips: levels(&bloom_texture),
+            bloom_spare: levels(&spare_texture),
             bloom: bloom_texture.create_view(&Default::default()),
             size,
             multisampled,

@@ -274,11 +274,18 @@ struct PresentUniform {
     bloom: [f32; 4],
 }
 
-/// What `bloom.wgsl` reads: the cutoff and the intensity.
+/// What `bloom.wgsl` reads: the cutoff, the intensity, the gather's weight and how many levels it gathers.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct BloomUniform {
     cut: [f32; 4],
+}
+
+/// One pass of the bloom's chain: which of `bloom.wgsl`'s steps, what it reads, and the level it draws.
+struct BloomStep {
+    pipeline: usize,
+    group: wgpu::BindGroup,
+    into: wgpu::TextureView,
 }
 
 impl PresentUniform {
@@ -287,7 +294,7 @@ impl PresentUniform {
         // As ApplyToneMapping in postprocessuber.hlsl does for PoE 2: an exposure below 1 leaves the picture as it is.
         let env = scene.lighting.as_ref().map(|l| &l.env);
         let exposure = env.map_or(1.0, |e| e.exposure.max(1.0));
-        let bloom = env.map_or([0.0; 4], |e| [0.0, e.bloom_radius.max(0.0), e.original_intensity, mips as f32]);
+        let bloom = env.map_or([0.0; 4], |e| [0.0, 0.0, e.original_intensity, f32::from(mips > 0)]);
         Self { exposure: [exposure, 0.0, 0.0, 0.0], bloom }
     }
 }
@@ -755,8 +762,8 @@ struct Slot {
     present: Option<wgpu::BindGroup>,
     present_settings: wgpu::Buffer,
     bloom_settings: wgpu::Buffer,
-    /// Each step of the bloom's chain: what it reads, rebuilt with the targets.
-    bloom_groups: Option<Vec<wgpu::BindGroup>>,
+    /// Each step of the bloom's chain in order, rebuilt with the targets.
+    bloom_groups: Option<Vec<BloomStep>>,
     /// The lighting whose cubes `frame_group` binds; none for the preview's own.
     frame_lighting: Option<Arc<Lighting>>,
     /// The picture behind the effects and its depth, rebuilt with the targets.
@@ -818,8 +825,8 @@ struct Pipelines {
     decals: [wgpu::RenderPipeline; 2],
     /// Ambient occlusion from the depth, multiplied into the picture.
     occlusion: wgpu::RenderPipeline,
-    /// The bloom's cutoff and its steps down the chain.
-    bloom: [wgpu::RenderPipeline; 2],
+    /// The bloom's steps, by `BloomStep::pipeline`: the cutoff, a step down, the blur along x and along y, the gather.
+    bloom: [wgpu::RenderPipeline; 5],
     bloom_layout: wgpu::BindGroupLayout,
     /// Particles flown on the card, where it has compute shaders and reads storage buffers while placing vertices.
     flight: Option<FlightPipelines>,
@@ -1353,7 +1360,7 @@ impl Pipelines {
                 },
             )
         };
-        let bloom = [bloom_step("fs_cutoff")?, bloom_step("fs_down")?];
+        let bloom = [bloom_step("fs_cutoff")?, bloom_step("fs_down")?, bloom_step("fs_blur_x")?, bloom_step("fs_blur_y")?, bloom_step("fs_gather")?];
         let flies = skins && state.adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) && device.limits().max_storage_buffers_per_shader_stage >= 3;
         let flight = if flies { Some(FlightPipelines::new(device, [&frame_layout, &material_layout, &inputs_layout], &blends, samples)?) } else { None };
 
@@ -1742,16 +1749,26 @@ impl Preview {
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets.colour) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&pipelines.picture_sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: picture.present_settings.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.bloom) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&targets.bloom_spare[0]) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&pipelines.cube_sampler) },
                 ],
             }));
-            // The cutoff reads the finished picture, and each step down the mip before it.
-            let sources = std::iter::once(&targets.colour).chain(targets.bloom_mips.iter());
-            let groups = sources
-                .zip(&targets.bloom_mips)
-                .map(|(source, _)| {
-                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+            // BuildBloomPass's order: the cutoff from the finished picture into level nought, each level down from the one
+            // before, each level past nought blurred along x into the spare chain and along y back, then the gather from
+            // every level into the spare's level nought.
+            let (levels, spare) = (&targets.bloom_mips, &targets.bloom_spare);
+            let mut order: Vec<(usize, &wgpu::TextureView, &wgpu::TextureView)> = vec![(0, &targets.colour, &levels[0])];
+            order.extend((1..levels.len()).map(|level| (1, &levels[level - 1], &levels[level])));
+            for level in 1..levels.len() {
+                order.push((2, &levels[level], &spare[level]));
+                order.push((3, &spare[level], &levels[level]));
+            }
+            order.push((4, &targets.bloom, &spare[0]));
+            let groups = order
+                .into_iter()
+                .map(|(pipeline, source, into)| BloomStep {
+                    pipeline,
+                    group: device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("preview bloom"),
                         layout: &pipelines.bloom_layout,
                         entries: &[
@@ -1759,7 +1776,8 @@ impl Preview {
                             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&pipelines.cube_sampler) },
                             wgpu::BindGroupEntry { binding: 2, resource: picture.bloom_settings.as_entire_binding() },
                         ],
-                    })
+                    }),
+                    into: into.clone(),
                 })
                 .collect();
             picture.bloom_groups = Some(groups);
@@ -1805,7 +1823,8 @@ impl Preview {
         let mips = picture.targets.as_ref().map_or(0, |t| t.bloom_mips.len());
         queue.write_buffer(&picture.present_settings, 0, bytemuck::bytes_of(&PresentUniform::new(scene, mips)));
         if let Some(env) = scene.lighting.as_ref().map(|l| &l.env) {
-            queue.write_buffer(&picture.bloom_settings, 0, bytemuck::bytes_of(&BloomUniform { cut: [env.bloom_cutoff, env.bloom_intensity, 0.0, 0.0] }));
+            let levels = mips.saturating_sub(1) as f32;
+            queue.write_buffer(&picture.bloom_settings, 0, bytemuck::bytes_of(&BloomUniform { cut: [env.bloom_cutoff, env.bloom_intensity(), env.bloom_radius.max(0.0), levels] }));
         }
         queue.write_buffer(&picture.light, 0, bytemuck::cast_slice(&render::depth_zero_to_one(scene.light_clip)));
         // Each batch's draws follow the one before's in the draws buffer, and its copies the one before's in the copies buffer.
@@ -2387,15 +2406,15 @@ impl Preview {
         mark!(self.profiler, encoder, "haze");
         // The bloom's chain from the finished picture, for `present` to gather.
         if scene.lighting.is_some() {
-            if let Some(groups) = picture.bloom_groups.as_ref() {
-                for (mip, (view, group)) in targets.bloom_mips.iter().zip(groups).enumerate() {
+            if let Some(steps) = picture.bloom_groups.as_ref() {
+                for step in steps {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("preview bloom"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &step.into, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
                         ..Default::default()
                     });
-                    pass.set_pipeline(if mip == 0 { &pipelines.bloom[0] } else { &pipelines.bloom[1] });
-                    pass.set_bind_group(0, group, &[]);
+                    pass.set_pipeline(&pipelines.bloom[step.pipeline]);
+                    pass.set_bind_group(0, &step.group, &[]);
                     pass.draw(0..3, 0..1);
                 }
             }
@@ -3472,7 +3491,9 @@ mod tests {
             println!("mesh radius at z 0: {} (v {:?}), at z -50: {}, at z -100: {} (v {:?})", radius_at(0.0), v_at(0.0), radius_at(-50.0), radius_at(-100.0), v_at(-100.0));
             println!("bone points {points:?}; shape {:?}; size {:?}; mesh z from {:?}", effects.emitters[0].shape, effects.emitters[0].size, effects.meshes[0].corners.iter().map(|c| c.0[2]).fold((f32::MAX, f32::MIN), |(a, b), z| (a.min(z), b.max(z))));
         }
-        let (width, height_px) = (320u32, 400u32);
+        // CONE_SCALE: the picture this many times larger, for passes such as the bloom that work in the screen's pixels.
+        let scale: u32 = std::env::var("CONE_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+        let (width, height_px) = (320u32 * scale, 400u32 * scale);
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height_px as f32));
         let pitch = std::env::var("CONE_PITCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05);
         let pose = navigate::Pose { yaw: 0.6, pitch, ..navigate::Pose::default() };

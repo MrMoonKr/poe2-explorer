@@ -31,10 +31,11 @@ pub struct Environment {
     /// The power the ambient occlusion is raised to (`global_illumination.ambient_occlusion_power`; the game's shader
     /// raises it to 3 and so does every file that names it near that).
     pub occlusion_power: f32,
-    /// The bloom (`post_processing.hdr_bloom_*`): what is over the cutoff blooms by the intensity, and the radius weighs
-    /// each wider mip over the one before. Few files name these; the defaults are a guess, the engine's own unknown.
+    /// The bloom's cutoff (`post_processing.hdr_bloom_cutoff`, BloomCutoff's cutoff): nought where the file names none,
+    /// the engine's default as immo-poe read it from the engine's key table.
     pub bloom_cutoff: f32,
-    pub bloom_intensity: f32,
+    /// BloomGather's weight_mult (`post_processing.hdr_bloom_radius`): how much each wider level weighs over the one
+    /// before; one where the file names none (the engine's default, and measured in a hideout's gather).
     pub bloom_radius: f32,
     /// What the picture is multiplied by before the bloom is added.
     pub original_intensity: f32,
@@ -55,8 +56,7 @@ impl Default for Environment {
             exposure: 1.0,
             grading: None,
             occlusion_power: 3.0,
-            bloom_cutoff: 1.0,
-            bloom_intensity: 1.0,
+            bloom_cutoff: 0.0,
             bloom_radius: 1.0,
             original_intensity: 1.0,
         }
@@ -101,11 +101,17 @@ impl Environment {
         env.occlusion_power = float(doc.pointer("/global_illumination/ambient_occlusion_power"), env.occlusion_power);
         if let Some(post) = doc.get("post_processing") {
             env.bloom_cutoff = float(post.get("hdr_bloom_cutoff"), env.bloom_cutoff);
-            env.bloom_intensity = float(post.get("hdr_bloom_intensity"), env.bloom_intensity);
             env.bloom_radius = float(post.get("hdr_bloom_radius"), env.bloom_radius);
             env.original_intensity = float(post.get("original_intensity"), env.original_intensity);
         }
         Some(env)
+    }
+
+    /// BloomCutoff's intensity. As immo-poe read it in the engine's code, the renderer sets it to `camera.exposure * 0.3`
+    /// as the environment is handed over, and multiplies it by the player's bloom_strength option (1 by default) at the
+    /// bloom pass. `post_processing.hdr_bloom_intensity` is never read.
+    pub fn bloom_intensity(&self) -> f32 {
+        self.exposure * 0.3
     }
 
     /// The direction toward the light, with up being -z as in every room.
@@ -177,7 +183,8 @@ mod tests {
         assert_eq!(env.specular_cube, None);
         assert_eq!((env.env_brightness, env.exposure, env.cube_turn), (0.3, 1.25, 1.57));
         assert_eq!(env.grading.as_deref(), Some("Metadata/x.env.post.dds"));
-        assert_eq!((env.bloom_cutoff, env.bloom_intensity, env.bloom_radius, env.occlusion_power), (0.2, 1.0, 1.5, 3.0));
+        assert_eq!((env.bloom_cutoff, env.bloom_radius, env.occlusion_power), (0.2, 1.5, 3.0));
+        assert!((env.bloom_intensity() - 1.25 * 0.3).abs() < 1e-6);
         let up = env.toward_light();
         assert!(up[2] < 0.0 && (up.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
         assert_eq!(Environment::parse("{}").unwrap(), Environment::default());

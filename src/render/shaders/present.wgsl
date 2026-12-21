@@ -9,8 +9,8 @@
 struct Present {
     // x: what the picture is multiplied by, the area's exposure.
     exposure: vec4<f32>,
-    // The bloom: x unused, y the weight each mip has over the one before (the game's weight_mult), z what the picture
-    // itself is multiplied by first (original_intensity), w how many mips to gather, 0 for no bloom.
+    // The bloom: x and y unused, z what the picture itself is multiplied by first (original_intensity), w 1 to add
+    // the gathered bloom, 0 for none.
     bloom: vec4<f32>,
 }
 
@@ -21,19 +21,10 @@ struct Present {
 @fragment
 fn fs_main(in: ScreenOut) -> @location(0) vec4<f32> {
     var c = textureSample(picture, picture_sampler, in.uv).rgb;
-    // BloomGather: the mips of the full picture from the first on, each weighted by the last's times weight_mult,
-    // added as ApplyBloom adds them (bloomgather.hlsl, postprocessuber.hlsl). The chain starts at half size, so its
-    // mip 0 is the picture's mip 1.
-    let mips = i32(settings.bloom.w);
-    if (mips > 0) {
-        var sum = vec3<f32>(0.0);
-        var total = 0.0;
-        for (var m = 0; m < mips; m++) {
-            let weight = pow(settings.bloom.y, f32(m + 1));
-            sum += textureSampleLevel(bloom_map, bloom_sampler, in.uv, f32(m)).rgb * weight;
-            total += weight;
-        }
-        c = c * settings.bloom.z + sum / max(total, 1e-7);
+    // ApplyBloom: the gathered bloom, a quarter of the picture's size, read linearly under the pixel and added to the
+    // picture times original_intensity (postprocessuber.hlsl).
+    if (settings.bloom.w > 0.0) {
+        c = c * settings.bloom.z + textureSampleLevel(bloom_map, bloom_sampler, in.uv, 0.0).rgb;
     }
     c = tonemap(c * settings.exposure.x);
 #ifdef TARGET_SRGB
