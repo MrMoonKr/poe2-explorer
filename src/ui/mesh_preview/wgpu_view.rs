@@ -3497,7 +3497,9 @@ mod tests {
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height_px as f32));
         let pitch = std::env::var("CONE_PITCH").ok().and_then(|v| v.parse().ok()).unwrap_or(0.05);
         let pose = navigate::Pose { yaw: 0.6, pitch, ..navigate::Pose::default() };
-        let cam = Camera::orbit(&pose, true, [0.0, 0.0, -height * 0.5], 1100.0, rect);
+        // CONE_DISTANCE: how far the camera stands, for a small effect such as a hit.
+        let distance: f32 = std::env::var("CONE_DISTANCE").ok().and_then(|v| v.parse().ok()).unwrap_or(1100.0);
+        let cam = Camera::orbit(&pose, true, [0.0, 0.0, -height * 0.5], distance, rect);
         println!("camera up {:?} (the neck is at -z), right {:?}, forward {:?}", cam.up, cam.right, cam.fwd);
         // The textures the draws name, read as the window reads them.
         let mut materials = crate::ui::mesh_preview::Materials::new();

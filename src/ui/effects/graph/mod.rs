@@ -400,7 +400,7 @@ mod tests {
                         let model = e.get("particle_mesh").and_then(Value::as_str).is_some_and(|m| !m.is_empty());
                         for pass in e.get("render_passes").and_then(Value::as_array).into_iter().flatten() {
                             let Some(mat) = pass.get("render_material").and_then(Value::as_str).filter(|m| !m.is_empty()) else { continue };
-                            let face = pass.get("face_lock").and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or("None");
+                            let face = crate::ui::effects::spec::pass_face_lock(pass, e).unwrap_or("None");
                             out.push((pet.clone(), crate::ui::links::normalize(mat), face.to_string(), model));
                         }
                     }

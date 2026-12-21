@@ -54,6 +54,9 @@ pub struct Emitter {
     /// Velocity in the first bone's space and in the world's, over the cycle.
     pub local: Option<[Curve; 3]>,
     pub world: Option<[Curve; 3]>,
+    /// Speed in a direction drawn evenly from the whole sphere, over the cycle (EmitVelocityRandom), added to the
+    /// rest.
+    pub random: Option<Curve>,
     /// How far, in radians, a launch strays from its direction.
     pub cone: f32,
     pub accel: [f32; 3],
@@ -134,6 +137,7 @@ impl Default for Emitter {
             along: Curve::constant(0.0),
             local: None,
             world: None,
+            random: None,
             cone: 0.0,
             accel: [0.0; 3],
             drag: 0.0,
@@ -261,6 +265,9 @@ fn update(e: &mut Emitter, modules: &[Instance]) -> Vec<String> {
                 if g.name.contains("local") { e.local = Some(axes) } else { e.world = Some(axes) }
                 e.cone = e.cone.max(g.curve("Cone Size").map_or(0.0, |c| c.at(0.5)));
             }
+            // EmitVelocityRandom: the speed its curve gives at the emitter's phase, in a direction drawn evenly from the
+            // sphere, added to the spawn velocity.
+            "emitvelocityrandom" => e.random = g.curve("Emit Velocity"),
             "customgravity" => e.accel = if g.has("Gravity") { g.floats::<3>("Gravity") } else { [0.0, 0.0, GRAVITY] },
             "gravity" => falls = true,
             "objectpreset" => preset = g.uint("Material"),
@@ -360,11 +367,13 @@ fn gpu_emitter(json: &Value, library: &mut Library) -> Part {
     };
     for pass in json.get("render_passes").and_then(Value::as_array).into_iter().flatten() {
         if let Some(material) = pass.get("render_material").and_then(Value::as_str).filter(|m| !m.is_empty()) {
-            let lock = pass.get("face_lock").and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or("None");
+            // A pass's own face lock, else the emitter's: some version 4 files write it once on the emitter.
+            let named = pass_face_lock(pass, json);
+            let lock = named.unwrap_or("None");
             if e.looks.is_empty() {
                 // The engine takes a pass without one as None; the cards drawn by their look face the camera then.
                 e.face_lock = lock.to_string();
-                e.face = face(pass.get("face_lock").and_then(Value::as_str).filter(|f| !f.is_empty()).unwrap_or("Camera"));
+                e.face = face(named.unwrap_or("Camera"));
             }
             let look = library.look(material);
             e.looks.extend(if e.mesh.is_some() { look.map(|l| library.model_look(l, material, lock)) } else { look });
@@ -487,6 +496,13 @@ pub(super) fn trails(file: &EffectText, library: &mut Library) -> Vec<Part> {
         .collect()
 }
 
+/// The face lock a render pass names, else the one its emitter names (some version 4 files write it on the emitter
+/// alone), else none.
+pub fn pass_face_lock<'a>(pass: &'a Value, emitter: &'a Value) -> Option<&'a str> {
+    let named = |v: &'a Value| v.get("face_lock").and_then(Value::as_str).filter(|f| !f.is_empty());
+    named(pass).or_else(|| named(emitter))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +535,14 @@ mod tests {
         let fixed = count(serde_json::json!({ "particles_count": 8, "render_passes": pass }), &mut library);
         assert!(matches!(fixed, Count::PerCycle { min, max, .. } if (min, max) == (8.0, 8.0)), "{fixed:?}");
         assert!(matches!(count(serde_json::json!({ "render_passes": pass }), &mut library), Count::Rate(_)));
+    }
+
+    #[test]
+    fn a_pass_without_a_face_lock_takes_its_emitters() {
+        let emitter = serde_json::json!({ "face_lock": "Camera_Velocity" });
+        assert_eq!(pass_face_lock(&serde_json::json!({ "face_lock": "Along" }), &emitter), Some("Along"));
+        assert_eq!(pass_face_lock(&serde_json::json!({ "render_material": "a.mat" }), &emitter), Some("Camera_Velocity"));
+        assert_eq!(pass_face_lock(&serde_json::json!({}), &serde_json::json!({})), None);
     }
 
     #[test]

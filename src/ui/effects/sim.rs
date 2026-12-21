@@ -293,10 +293,15 @@ fn rolled(e: &Emitter, dice: &mut Dice, phase: f32) -> Recipe {
         let v: [f32; 3] = std::array::from_fn(|i| local[i].varied(phase, dice.signed()));
         (v, stray(v, e.cone, dice))
     });
-    let world = e.world.as_ref().map_or([0.0; 3], |world| {
+    let mut world = e.world.as_ref().map_or([0.0; 3], |world| {
         let v = std::array::from_fn(|i| world[i].varied(phase, dice.signed()));
         strayed(v, stray(v, e.cone, dice))
     });
+    // Rolled last, so the dice of emitters without it fall as they always have.
+    if let Some(random) = &e.random {
+        let speed = random.varied(phase, dice.signed());
+        world = add(world, scale(dice.direction(), speed));
+    }
     Recipe { along, side, radius, offset, sent, speed, local, world }
 }
 
@@ -819,6 +824,19 @@ mod tests {
         let corners: Vec<[f32; 3]> = meshes[0].corners.iter().map(|(p, _)| place(*p)).collect();
         assert_eq!(corners, vec![[12.0, 0.0, -50.0], [10.0, 2.0, -50.0], [10.0, 0.0, -56.0]]);
         assert_eq!(&i[..7], &[1.0, 1.0, 1.0, 1.0, 1.0, 0.5, -1.0]);
+    }
+
+    #[test]
+    fn a_random_launch_goes_every_way_at_its_speed() {
+        let e = Emitter { random: Some(crate::parsers::effects::curve::Curve::constant(855.0)), ..emitter(Count::Rate(Default::default()), false) };
+        let mut sum = [0.0f32; 3];
+        for seed in 0..200u64 {
+            let r = rolled(&e, &mut Dice::new(&[seed]), 0.0);
+            assert!((length(r.world) - 855.0).abs() < 0.5, "{:?}", r.world);
+            sum = add(sum, scale(r.world, 1.0 / 855.0));
+        }
+        // Spread over the sphere, the directions nearly cancel out.
+        assert!(length(sum) < 40.0, "{sum:?}");
     }
 
     #[test]
