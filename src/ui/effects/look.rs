@@ -156,11 +156,11 @@ pub enum Bend {
 /// One graph module in a material, its parameters laid over the module's own.
 pub struct Instance {
     pub name: String,
-    params: HashMap<String, Value>,
+    pub(super) params: HashMap<String, Value>,
     /// The blend the module's graph forces on the material.
-    blend: Option<String>,
+    pub(super) blend: Option<String>,
     /// The module's graph turns the scene's lighting off (`lighting_disabled`).
-    unlit: bool,
+    pub(super) unlit: bool,
 }
 
 fn as_f32(v: &Value) -> Option<f32> {

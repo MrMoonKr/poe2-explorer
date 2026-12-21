@@ -89,6 +89,9 @@ pub struct Emitter {
     /// How many particles are born, live and die as one group (`group_size`): each birth is a group, its members
     /// side by side in the pool, for graphs that read the others of their group (`ChainToTrail`).
     pub group: u32,
+    /// Custom flags set by where a particle is in its group (`Condition_ParticleGroupID`): each the flag's number
+    /// and the first and last member it is set on.
+    pub group_flags: Vec<(u32, u32, u32)>,
     /// Centimetres either side of a card's middle at size 1.
     pub card: f32,
     /// Update modules this view does not reproduce.
@@ -162,6 +165,7 @@ impl Default for Emitter {
             floor: false,
             mesh: None,
             group: 1,
+            group_flags: Vec::new(),
             tumble: false,
             card: CARD,
             unhandled: Vec::new(),
@@ -301,6 +305,10 @@ fn update(e: &mut Emitter, modules: &[Instance]) -> Vec<String> {
             "bouncegroundbox" | "bouncegroundsphere" => e.floor = true,
             "forceemitonground" => e.offset[2] = [0.0; 2],
             "meshparticle_randomorientation" => e.tumble = true,
+            // The engine's `ParticleGroupID(id).x` between the two, inclusive, sets the flag (left as it was otherwise).
+            "condition_particlegroupid" => {
+                e.group_flags.push((g.uint("Custom Flag").min(3), g.uint("Min Group ID"), g.uint("Max Group ID")));
+            }
             name if name.starts_with("condition") || name.contains("interrupt") || name.contains("inertia") || ["collision", "windvelocitymultiplier", "environmentwind", "customwindomni", "customwindattraction", "emitspeedscale", "custom_emitscale_tlp", "syncedspawn", "updatespeedondeath", "emitmassmultiplier"].contains(&name) => {}
             name => skipped.push(name.to_string()),
         }
@@ -549,6 +557,16 @@ mod tests {
         assert_eq!(pass_face_lock(&serde_json::json!({ "face_lock": "Along" }), &emitter), Some("Along"));
         assert_eq!(pass_face_lock(&serde_json::json!({ "render_material": "a.mat" }), &emitter), Some("Camera_Velocity"));
         assert_eq!(pass_face_lock(&serde_json::json!({}), &serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_group_condition_flags_the_members_it_names() {
+        let instance = |params: &str| Instance { name: "condition_particlegroupid".to_string(), params: serde_json::from_str(params).unwrap(), blend: None, unlit: false };
+        let mut e = Emitter::default();
+        // Ball lightning's ribbons name the flag alone: the first and last members are 0, the first member alone.
+        let skipped = update(&mut e, &[instance(r#"{"Custom Flag": {"value": 1}}"#), instance(r#"{"Custom Flag": {"value": 2}, "Min Group ID": {"value": 1}, "Max Group ID": {"value": 3}}"#)]);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(e.group_flags, [(1, 0, 0), (2, 1, 3)]);
     }
 
     #[test]

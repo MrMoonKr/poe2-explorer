@@ -23,7 +23,7 @@ struct Record {
     // x its generation (the bits of a u32), y 1 when it stretches with its speed, z 1 when it moves with its bones,
     // w its emitter's lock bits (the engine's `PARTICLE_LOCK_FLAG_*`), as a whole number.
     tag: vec4<f32>,
-    // The rows its model is turned by.
+    // The rows its model is turned by; turn_x.w its custom flags (bit n the engine's CustomFlag<n>), a whole number.
     turn_x: vec4<f32>,
     turn_y: vec4<f32>,
     turn_z: vec4<f32>,
@@ -131,8 +131,9 @@ fn write_engine(i: u32, p: RenderParticle) {
     engine_particles[at + 10u] = bitcast<u32>(p.model.z);
     engine_particles[at + 11u] = 0u; // bone_frac
     engine_particles[at + 12u] = pack_halves(p.velocity_seed.xy);
-    // Its last speed in the high half, its flags (none) in the low.
-    engine_particles[at + 13u] = pack_halves(vec2<f32>(0.0, p.velocity_seed.z));
+    // Its last speed in the high half, its flags in the low: its custom flags from PARTICLE_FLAG_CUSTOM_FLAG_0 (0x1000) on.
+    let flags = (u32(p.along.w + 0.5) & 0xfu) << 12u;
+    engine_particles[at + 13u] = (pack_halves(vec2<f32>(0.0, p.velocity_seed.z)) & 0xffff0000u) | flags;
     engine_particles[at + 14u] = bitcast<u32>(p.extra.y); // custom_data
     engine_particles[at + 15u] = 0u; // kinematic_velocity
     // Angular velocity none, its seed in w.
@@ -164,7 +165,7 @@ struct RenderParticle {
     card: vec4<f32>,
     // x its atlas cell, y its custom data, z its inverse mass, w its size.
     extra: vec4<f32>,
-    // xyz the way it goes along its emitter's shape.
+    // xyz the way it goes along its emitter's shape, w its custom flags (bit n the engine's CustomFlag<n>).
     along: vec4<f32>,
     // xyz its scale as a model's, a multiple of the model's own size, with its emitter's locks laid on.
     model: vec4<f32>,
@@ -415,7 +416,7 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
         vec4<f32>(colour.rgb, colour.a * fade),
         vec4<f32>(roll, r.shape.w, 0.0, r.cells.w),
         vec4<f32>(cell, 0.0, 1.0, size),
-        vec4<f32>(way, 0.0),
+        vec4<f32>(way, r.turn_x.w),
         vec4<f32>(model, 0.0),
     );
     write_engine(i, renders[i]);

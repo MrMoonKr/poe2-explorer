@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 /// Floats a slot takes, fifteen groups of four: where it starts and when it was born, how it was sent and its emitter,
 /// its life, size, roll and spin, its tint, its table, size variance, seed and facing, its atlas cells, card size and run,
-/// its generation, stretch and bones; the three rows its model is turned by; then, for one that moves with its bones,
+/// its generation, stretch and bones; the three rows its model is turned by (the first's fourth its custom flags); then, for one that moves with its bones,
 /// what its dice gave (`sim::Recipe`).
 pub const RECORD: usize = 60;
 /// Floats each emitter takes at the start of `Frame::holds`: the rows its first bone turns by, then where its points
@@ -369,7 +369,7 @@ impl Pool {
                             table as f32, variance, b.seed, face,
                             rate, flipbook, e.card, run as f32,
                             f32::from_bits(self.generation), stretches, e.locked as u8 as f32, e.lock_flags as f32,
-                            x[0], x[1], x[2], 0.0,
+                            x[0], x[1], x[2], custom_flags(e, k as u32) as f32,
                             y[0], y[1], y[2], 0.0,
                             z[0], z[1], z[2], 0.0,
                             r.along, r.radius, r.speed, r.local.is_some() as u8 as f32,
@@ -410,6 +410,11 @@ impl Pool {
 }
 
 /// Where the bones of each kept emitter that moves with them are in `pose`: `HOLD` floats an emitter, then the points.
+/// The custom flags (bit `n` for the engine's `CustomFlag<n>`) member `member` of its group is born with.
+fn custom_flags(e: &Emitter, member: u32) -> u32 {
+    e.group_flags.iter().filter(|&&(_, min, max)| (min..=max).contains(&member)).fold(0, |bits, &(flag, ..)| bits | 1 << flag)
+}
+
 fn holds(effects: &Effects, kept: &[bool], pose: &[Mat4], pts: &mut Vec<[f32; 3]>) -> Vec<f32> {
     let n = effects.emitters.len();
     let mut out = vec![0.0; n * HOLD];
@@ -508,6 +513,8 @@ mod tests {
     fn a_group_is_born_side_by_side_and_lives_one_life() {
         let mut effects = effects();
         effects.emitters[0].group = 4;
+        // `Condition_ParticleGroupID` as ball lightning's ribbons set it: custom flag 1 on the first member alone.
+        effects.emitters[0].group_flags = vec![(1, 0, 0)];
         let skeleton = skeleton();
         let mut pool = Pool::new(&effects);
         let mut poses = Poses::default();
@@ -521,6 +528,7 @@ mod tests {
                 assert_eq!(block, [block[0], block[0] + 1, block[0] + 2, block[0] + 3]);
                 let at = |s: usize, f: usize| frame.records[s * RECORD + f];
                 assert!(block.iter().all(|&s| at(s, 3) == at(block[0], 3) && at(s, 8) == at(block[0], 8)), "born and dying together");
+                assert_eq!(block.iter().map(|&s| at(s, 31)).collect::<Vec<_>>(), [2.0, 0.0, 0.0, 0.0]);
             }
         }
         // Ten groups a second living at most a second: blocks are reused, not laid ever further on.
