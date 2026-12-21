@@ -475,6 +475,8 @@ fn lut(curve: &Curve) -> [f32; LUT] {
 struct Binds {
     slots: Vec<[u32; 4]>,
     textures: Vec<Texture>,
+    /// Textures declared where an engine declaration names them, not with the material's own.
+    declared: Vec<usize>,
     luts: Vec<[f32; LUT]>,
 }
 
@@ -584,7 +586,17 @@ fn declaration_order<'a>(lib: &'a Library, roots: impl IntoIterator<Item = &'a s
 
 /// A global an engine uniform of a declaration is written as: resources are bound, values are globals the template
 /// sets or leaves at zero.
-fn engine_uniform(u: &super::ffx::Uniform, next: &mut u32) -> String {
+fn engine_uniform(u: &super::ffx::Uniform, next: &mut u32, binds: &mut Binds) -> String {
+    if let Some((_, given)) = TEMPLATE_GIVEN.iter().find(|(n, _)| *n == u.name.as_str()) {
+        return given.to_string();
+    }
+    if let Some((_, path)) = ENGINE_FILES.iter().find(|(n, _)| *n == u.name.as_str()) {
+        // A file of the game's the engine binds by this name: loaded with the material's textures.
+        let k = binds.textures.len();
+        binds.textures.push(Texture { path: Some(path.to_string()), srgb: false, cube: false });
+        binds.declared.push(k);
+        return bound(&format!("Texture2D material_texture_{k};\n#define {} material_texture_{k}\n", u.name), next);
+    }
     let text = engine_declaration(u);
     if text.starts_with("static ") {
         text
@@ -592,6 +604,10 @@ fn engine_uniform(u: &super::ffx::Uniform, next: &mut u32) -> String {
         bound(&text, next)
     }
 }
+
+/// Textures the engine binds from the game's own files: the GGX environment table GetPrefilterGGX reads, red the
+/// bias and green the scale of the specular colour (immo-poe's GlossLight, held against this file).
+const ENGINE_FILES: [(&str, &str); 1] = [("environment_ggx_sampler", "Art/2DArt/Lookup/environment_ggx.dds")];
 
 /// The group the material's own resources are bound in.
 pub const MATERIAL_GROUP: u32 = 2;
@@ -627,15 +643,17 @@ fn samplers(text: &str, next: &mut u32) -> String {
 }
 
 /// Engine resources the template gives as values of its own, each declared as it declares them: the scene's lights
-/// are the preview's, set each draw from its frame (`PeEngineValues`).
-const TEMPLATE_GIVEN: [(&str, &str); 1] = [("dynamic_light_infos", "static LightInfo dynamic_light_infos[PE_LIGHTS];\n")];
+/// are the preview's, set each draw from its frame (`PeEngineValues`), and the environment's cubes are the area's
+/// the preview binds in the frame's group (`scene_light.wgsl`'s bindings 3 and 4).
+const TEMPLATE_GIVEN: [(&str, &str); 3] = [
+    ("dynamic_light_infos", "static LightInfo dynamic_light_infos[PE_LIGHTS];\n"),
+    ("diffuse_cube", "[[vk::binding(3, 0)]] TextureCube diffuse_cube;\n"),
+    ("specular_cube", "[[vk::binding(4, 0)]] TextureCube specular_cube;\n"),
+];
 
 fn engine_declaration(u: &super::ffx::Uniform) -> String {
     let ty = u.ty.as_str();
     let name = &u.name;
-    if let Some((_, given)) = TEMPLATE_GIVEN.iter().find(|(n, _)| *n == name.as_str()) {
-        return given.to_string();
-    }
     if let Some(inner) = ty.strip_prefix("structBuffer<").and_then(|t| t.strip_suffix('>')) {
         return format!("StructuredBuffer<{inner}> {name};\n");
     }
@@ -1060,17 +1078,17 @@ pub fn compose(material: &Material, sources: Sources<'_>, template: &str) -> Res
     hlsl.push_str(&samplers(&expand_includes(sources.samplers, sources.include, &mut seen), &mut next));
     for d in declaration_order(lib, includes.iter().copied()) {
         for u in d.uniforms.iter().filter(|u| u.stages.as_deref().is_none_or(|s| s.contains("vs") || s.contains("ps"))) {
-            hlsl.push_str(&engine_uniform(u, &mut next));
+            hlsl.push_str(&engine_uniform(u, &mut next, &mut binds));
         }
         hlsl.push_str(&expand_includes(&d.body, sources.include, &mut seen));
         hlsl.push('\n');
     }
     let declared: HashSet<&str> = declaration_order(lib, includes.iter().copied()).iter().flat_map(|d| d.uniforms.iter().map(|u| u.name.as_str())).collect();
     for u in engine.values().filter(|u| !declared.contains(u.name.as_str()) && u.stages.as_deref().is_none_or(|s| s.contains("vs") || s.contains("ps"))) {
-        hlsl.push_str(&engine_uniform(u, &mut next));
+        hlsl.push_str(&engine_uniform(u, &mut next, &mut binds));
     }
     hlsl.push_str(&bound(&format!("cbuffer MaterialSlots\n{{\n\tfloat4 material_slots[{}];\n}};\n", binds.slots.len().max(1)), &mut next));
-    for t in 0..binds.textures.len() {
+    for t in (0..binds.textures.len()).filter(|t| !binds.declared.contains(t)) {
         let ty = if binds.textures[t].cube { "TextureCube" } else { "Texture2D" };
         hlsl.push_str(&bound(&format!("{ty} material_texture_{t};\n"), &mut next));
     }

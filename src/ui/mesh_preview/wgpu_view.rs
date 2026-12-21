@@ -830,7 +830,7 @@ struct Pipelines {
     shadow_sampler: wgpu::Sampler,
     material_sampler: wgpu::Sampler,
     picture_sampler: wgpu::Sampler,
-    /// Cubes are read linearly and clamped at their edges; an area with none binds `no_cube`.
+    /// Cubes are read linearly and clamped at their edges; an area with none binds `no_cube`, the preview's sky.
     cube_sampler: wgpu::Sampler,
     no_cube: wgpu::TextureView,
     white: wgpu::TextureView,
@@ -1385,7 +1385,7 @@ impl Pipelines {
         });
         let picture_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("preview picture"), ..Default::default() });
         let cube_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("preview cubes"), mag_filter: linear, min_filter: linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
-        let no_cube = cube_view(device, &state.queue, &Cube { size: 1, levels: vec![vec![0u16; 4 * 6]] });
+        let no_cube = cube_view(device, &state.queue, &sky_cube());
         let white = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("preview white"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -1456,6 +1456,37 @@ fn frame_group(device: &wgpu::Device, pipelines: &Pipelines, frame: &wgpu::Buffe
             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&pipelines.cube_sampler) },
         ],
     })
+}
+
+/// The preview's sky above and ground below as a cube, for a picture with no area around it: what `sky_light` in
+/// `scene_light.wgsl` gives (the same colours), in the cube's own axes (its +y up). The preview's own shading reads
+/// `sky_light` where there is no area; the engine's lighting, which compiled effect materials run, reads this cube.
+fn sky_cube() -> Cube {
+    const SKY: [f32; 3] = [0.44, 0.47, 0.52];
+    const EARTH: [f32; 3] = [0.17, 0.16, 0.15];
+    const SIDE: u32 = 8;
+    let mut level = Vec::with_capacity((SIDE * SIDE * 6 * 4) as usize);
+    for face in 0..6 {
+        for row in 0..SIDE {
+            for col in 0..SIDE {
+                let u = 2.0 * (col as f32 + 0.5) / SIDE as f32 - 1.0;
+                let v = 2.0 * (row as f32 + 0.5) / SIDE as f32 - 1.0;
+                // The faces in their order (+x, -x, +y, -y, +z, -z), each texel's way out of the centre.
+                let dir = match face {
+                    0 => [1.0, -v, -u],
+                    1 => [-1.0, -v, u],
+                    2 => [u, 1.0, v],
+                    3 => [u, -1.0, -v],
+                    4 => [u, -v, 1.0],
+                    _ => [-u, -v, -1.0],
+                };
+                let up = dir[1] / (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt() * 0.5 + 0.5;
+                let colour = [0, 1, 2].map(|k| EARTH[k] + (SKY[k] - EARTH[k]) * up);
+                level.extend(colour.iter().chain(&[1.0]).map(|&c| half::f16::from_f32(c).to_bits()));
+            }
+        }
+    }
+    Cube { size: SIDE, levels: vec![level] }
 }
 
 /// A cube's faces and mips on the card, as half floats.

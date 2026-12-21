@@ -244,7 +244,8 @@ impl Graphs {
     fn make(&self, device: &wgpu::Device, frame_layout: &wgpu::BindGroupLayout, built: &Built) -> Result<Material, String> {
         for b in &built.bindings {
             let ok = match b.group {
-                0 => b.binding == 0,
+                // The frame, and the area's diffuse and specular cubes the engine's environment light reads.
+                0 => matches!(b.binding, 0 | 3 | 4),
                 1 => b.binding <= 2,
                 g => g == MATERIAL_GROUP,
             };

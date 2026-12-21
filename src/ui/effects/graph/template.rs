@@ -109,6 +109,22 @@ void PeEngineValues()
 	PeDirectionalLight(1, pe_frame.fill.xyz, pe_frame.fill_light.rgb);
 	num_dynamic_lights = PE_LIGHTS;
 	dynamic_light_indices = int4(0, 1, 0, 0);
+	// The environment as the area's .env gives it (`pe_frame.environment`: its brightness, its direct light ratio, the
+	// specular cube's last mip, whether there is an area), its cubes in the frame's group. With no area the cubes are
+	// the preview's sky and ground, as bright as they are.
+	bool area = pe_frame.environment.w > 0.5f;
+	diffuse_cube_enabled = true;
+	specular_cube_enabled = true;
+	// cube_brightness: env_brightness, solid and water specular attenuation, and gi_additional_env_light (the engine's
+	// 0.3, used only under GI), as the engine lays it (immo-poe's SceneLight).
+	cube_brightness = float4(area ? pe_frame.environment.x : 1.0f, 1.0f, 1.0f, 0.3f);
+	direct_light_env_ratio = area ? pe_frame.environment.y : 0.0f;
+	gi_env_occlusion = 0.0f;
+	// env_map_rotation takes a world direction to the cube's, as `cube_dir` in scene_light.wgsl does: the room's up
+	// (-z) is the cube's +y, turned about it by the environment's angle.
+	float c = pe_frame.cube_turn.x;
+	float s = pe_frame.cube_turn.y;
+	env_map_rotation = float4x4(c, 0, s, 0, -s, 0, c, 0, 0, -1, 0, 0, 0, 0, 0, 1);
 	time = pe_draw.now.x;
 	current_time = pe_draw.now.x;
 	scene_view_projection_transform = PeRows(pe_frame.clip[0], pe_frame.clip[1], pe_frame.clip[2], pe_frame.clip[3]);
