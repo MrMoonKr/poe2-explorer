@@ -81,6 +81,75 @@ const INSTANCE: u32 = 19u;
 @group(0) @binding(9) var<storage, read_write> instances: array<f32>;
 // Each slot's particle as a material's own compiled shader reads it (`effects::graph::template`'s `RenderParticle`).
 @group(0) @binding(10) var<storage, read_write> renders: array<RenderParticle>;
+// Each particle again as the engine's `ParticleData` (commondeclarations.inc), ENGINE_WORDS words each, for the compiled
+// graphs that read a particle other than their own (`ReadParticleGroupAtOffset`, the next one along a group's chain).
+@group(0) @binding(11) var<storage, read_write> engine_particles: array<u32>;
+const ENGINE_WORDS: u32 = 28u;
+
+// `v` as a half's bits, rounded to nearest (as `graph_draw::half`; `pack2x16float` would need a capability naga's
+// plain validation does not give).
+fn half_bits(v: f32) -> u32 {
+    let bits = bitcast<u32>(v);
+    let sign = (bits >> 16u) & 0x8000u;
+    let exp = i32((bits >> 23u) & 0xffu);
+    let mant = bits & 0x7fffffu;
+    if (exp == 0xff) {
+        return sign | 0x7c00u | select(0u, 0x200u, mant != 0u);
+    }
+    let e = exp - 127 + 15;
+    if (e >= 0x1f) {
+        return sign | 0x7c00u;
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return sign;
+        }
+        let m = (mant | 0x800000u) >> u32(1 - e);
+        return sign | ((m + 0x1000u) >> 13u);
+    }
+    return sign | ((u32(e) << 10u | mant >> 13u) + ((mant >> 12u) & 1u));
+}
+
+// Two halves in a word, `v.x` in the low half.
+fn pack_halves(v: vec2<f32>) -> u32 {
+    return half_bits(v.x) | (half_bits(v.y) << 16u);
+}
+
+// Writes particle `i` as the engine keeps it: halves where it packs them, `UnpackHalf` reading a word's high half.
+fn write_engine(i: u32, p: RenderParticle) {
+    let at = i * ENGINE_WORDS;
+    engine_particles[at + 0u] = pack_halves(p.colour.xy);
+    engine_particles[at + 1u] = pack_halves(p.colour.zw);
+    engine_particles[at + 2u] = pack_halves(vec2<f32>(p.extra.w, p.extra.z)); // size_mass
+    engine_particles[at + 3u] = 0u; // emitter_uid
+    engine_particles[at + 4u] = bitcast<u32>(p.position_phase.x);
+    engine_particles[at + 5u] = bitcast<u32>(p.position_phase.y);
+    engine_particles[at + 6u] = bitcast<u32>(p.position_phase.z);
+    engine_particles[at + 7u] = bitcast<u32>(p.position_phase.w);
+    engine_particles[at + 8u] = bitcast<u32>(p.model.x);
+    engine_particles[at + 9u] = bitcast<u32>(p.model.y);
+    engine_particles[at + 10u] = bitcast<u32>(p.model.z);
+    engine_particles[at + 11u] = 0u; // bone_frac
+    engine_particles[at + 12u] = pack_halves(p.velocity_seed.xy);
+    // Its last speed in the high half, its flags (none) in the low.
+    engine_particles[at + 13u] = pack_halves(vec2<f32>(0.0, p.velocity_seed.z));
+    engine_particles[at + 14u] = bitcast<u32>(p.extra.y); // custom_data
+    engine_particles[at + 15u] = 0u; // kinematic_velocity
+    // Angular velocity none, its seed in w.
+    engine_particles[at + 16u] = 0u;
+    engine_particles[at + 17u] = pack_halves(vec2<f32>(0.0, p.velocity_seed.w));
+    engine_particles[at + 18u] = 0u; // spawn_uvs
+    engine_particles[at + 19u] = pack_halves(vec2<f32>(p.card.z, 0.0)); // emitter_phase
+    // The model's scale is all in `scale`: one in the uniform scale, no bone.
+    engine_particles[at + 20u] = pack_halves(vec2<f32>(1.0, 1.0));
+    engine_particles[at + 21u] = pack_halves(vec2<f32>(1.0, 0.0));
+    engine_particles[at + 22u] = pack_halves(p.along.xy);
+    engine_particles[at + 23u] = pack_halves(vec2<f32>(p.along.z, 0.0));
+    engine_particles[at + 24u] = bitcast<u32>(p.rotation.x);
+    engine_particles[at + 25u] = bitcast<u32>(p.rotation.y);
+    engine_particles[at + 26u] = bitcast<u32>(p.rotation.z);
+    engine_particles[at + 27u] = bitcast<u32>(p.rotation.w);
+}
 
 struct RenderParticle {
     // xyz where it is, w its share of its life gone.
@@ -260,6 +329,7 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
         particles[i] = Particle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, -1.0, EMPTY_RUN));
         flights[i] = Flight(vec4<f32>(0.0), vec4<f32>(0.0));
         renders[i] = RenderParticle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, EMPTY_RUN), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, -1.0, 0.0), vec4<f32>(0.0));
+        write_engine(i, renders[i]);
         return;
     }
     let emitter = u32(r.launch.w + 0.5);
@@ -348,6 +418,7 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
         vec4<f32>(way, 0.0),
         vec4<f32>(model, 0.0),
     );
+    write_engine(i, renders[i]);
 }
 
 // The `k`th particle in drawing order as an instance of its model: colour, fade, seed and cell, where it is, and the

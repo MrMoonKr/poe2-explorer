@@ -77,7 +77,16 @@ fn lut_bytes(luts: &[[f32; crate::ui::effects::graph::compose::LUT]]) -> Vec<u8>
 }
 
 /// One emitter as the engine's `ParticleEmitterData` has it: no scale or turn of its own, at its start.
-fn emitter_bytes() -> Vec<u8> {
+/// Bytes each particle takes as the engine's `ParticleData`, which `advance` writes beside `renders` for graphs that
+/// read other particles than their own (`ReadParticleGroupAtOffset`).
+pub(super) const ENGINE_PARTICLE_BYTES: u64 = 112;
+
+/// The engine's `PARTICLE_DYN_CULL_TAG_BITS`: the group size, less one, sits above this many bits of `culling_tag`.
+const CULL_TAG_BITS: u32 = 5;
+
+/// One emitter as the engine's `ParticleEmitterData`: nothing moved or scaled, its particles from the first slot on
+/// (`particles_start` 0, as the pool lays each group from a multiple of its size), groups of `group`.
+fn emitter_bytes(group: u32) -> Vec<u8> {
     let mut f = [0f32; 40];
     f[0..3].copy_from_slice(&[1.0; 3]);
     f[3] = 1.0; // emitter_duration
@@ -89,6 +98,8 @@ fn emitter_bytes() -> Vec<u8> {
     words[15] = speed;
     words[19] = 1.0f32.to_bits(); // rotation w
     words[23] = 1.0f32.to_bits(); // last_rotation w
+    words[34] = (group.max(1) - 1) << CULL_TAG_BITS; // culling_tag
+    words[35] = 0; // particles_start
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
@@ -269,7 +280,7 @@ impl Graphs {
                             v
                         }
                         "spline_lut" => lut_bytes(&built.luts),
-                        "particles_emitter_data" => emitter_bytes(),
+                        "particles_emitter_data" => emitter_bytes(built.group),
                         "scene_infos" => scene_bytes(),
                         _ => vec![0; SPARE_BYTES as usize],
                     };
@@ -348,8 +359,9 @@ impl Graphs {
         Some(view)
     }
 
-    /// Group 2 of one draw of `built`, with the textures its draw has loaded so far.
-    pub fn group(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, built: &Arc<Built>, loaded: &[Option<Arc<crate::ui::mesh_preview::Material>>]) -> Option<wgpu::BindGroup> {
+    /// Group 2 of one draw of `built`, with the textures its draw has loaded so far; `particles` the pool's particles
+    /// as the engine's `ParticleData`, `ENGINE_PARTICLE_BYTES` each, for its `particles_data`.
+    pub fn group(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, built: &Arc<Built>, loaded: &[Option<Arc<crate::ui::mesh_preview::Material>>], particles: Option<wgpu::BufferBinding<'_>>) -> Option<wgpu::BindGroup> {
         let views: Vec<Option<wgpu::TextureView>> = built
             .textures
             .iter()
@@ -361,6 +373,7 @@ impl Graphs {
         let mut entries = Vec::new();
         for b in built.bindings.iter().filter(|b| b.group == MATERIAL_GROUP) {
             let resource = match &b.kind {
+                BindingKind::Storage { .. } if matches!(b.name.as_str(), "particles_data" | "particles_data_read") && particles.is_some() => wgpu::BindingResource::Buffer(particles.clone()?),
                 BindingKind::Uniform | BindingKind::Storage { .. } => material.buffers.get(&b.binding)?.as_entire_binding(),
                 BindingKind::Sampler { .. } => wgpu::BindingResource::Sampler(material.samplers.get(&b.binding)?),
                 BindingKind::Texture { uint: true, .. } => wgpu::BindingResource::TextureView(&self.uint),

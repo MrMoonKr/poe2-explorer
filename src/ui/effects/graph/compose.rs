@@ -1070,8 +1070,9 @@ pub fn compose(material: &Material, sources: Sources<'_>, template: &str) -> Res
     for d in shader_defines {
         let _ = writeln!(hlsl, "#define {d}");
     }
+    // A fragment's macro is a name, or `NAME:VALUE` (`DefineGroupSize4`'s `PARTICLE_GROUP_SIZE:4`).
     for m in &macros {
-        let _ = writeln!(hlsl, "#define {m}");
+        let _ = writeln!(hlsl, "#define {}", m.replacen(':', " ", 1));
     }
     hlsl.push_str(&expand_includes(sources.common, sources.include, &mut seen));
     let mut next = 0u32;

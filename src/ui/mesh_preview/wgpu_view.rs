@@ -625,6 +625,7 @@ impl FlightPipelines {
                 storage_entry(6, compute, false),
                 storage_entry(7, compute, true),
                 storage_entry(10, compute, false),
+                storage_entry(11, compute, false),
             ],
         );
         let lay_layout = layout(
@@ -800,6 +801,8 @@ struct Slot {
     /// The kept particles as the materials compiled from the game's graphs read them (`graph_draw::RENDER_BYTES` each),
     /// and each such draw's settings.
     pool_renders: Stream,
+    /// The kept particles as the engine's `ParticleData`, for compiled graphs reading other particles.
+    pool_engine: Stream,
     graph_settings: Stream,
     pool_settings: wgpu::Buffer,
     /// The full picture's size and the camera's near and far, for laying the half-size effects over it.
@@ -1583,6 +1586,7 @@ impl Slot {
             pool_holds: Stream::new("preview kept bones", wgpu::BufferUsages::STORAGE),
             pool_instances: Stream::new("preview kept models", wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX),
             pool_renders: Stream::new("preview kept particles to draw", wgpu::BufferUsages::STORAGE),
+            pool_engine: Stream::new("preview kept particles as the engine's", wgpu::BufferUsages::STORAGE),
             graph_settings: Stream::new("preview compiled draws", wgpu::BufferUsages::UNIFORM),
             pool_settings: uniform_buffer(device, "preview particle pool", std::mem::size_of::<PoolSettings>() as u64),
             composite_settings: uniform_buffer(device, "preview effects composite", 16),
@@ -2138,6 +2142,7 @@ impl Preview {
                     let instance_bytes = n * INSTANCE as u64 * 4;
                     let instances = pool.models.then(|| picture.pool_instances.reserve(device, instance_bytes).clone());
                     let renders = picture.pool_renders.reserve(device, n * graph_draw::RENDER_BYTES).clone();
+                    let engine = picture.pool_engine.reserve(device, n * graph_draw::ENGINE_PARTICLE_BYTES).clone();
                     let entries = [
                         picture.pool_settings.as_entire_binding(),
                         bound(&physics, (pool.physics.len() * 4) as u64),
@@ -2150,6 +2155,7 @@ impl Preview {
                     ];
                     let mut entries: Vec<wgpu::BindGroupEntry> = entries.into_iter().enumerate().map(|(i, resource)| wgpu::BindGroupEntry { binding: i as u32, resource }).collect();
                     entries.push(wgpu::BindGroupEntry { binding: 10, resource: bound(&renders, n * graph_draw::RENDER_BYTES) });
+                    entries.push(wgpu::BindGroupEntry { binding: 11, resource: bound(&engine, n * graph_draw::ENGINE_PARTICLE_BYTES) });
                     let lay_group = instances.as_ref().map(|instances| {
                         let entries = [
                             (0, picture.pool_settings.as_entire_binding()),
@@ -2188,7 +2194,7 @@ impl Preview {
                             pass.dispatch_workgroups(workgroups(pool.slots), 1, 1);
                         }
                     }
-                    Some((flight, particles, flights, order, n, padded_bytes, instances, renders))
+                    Some((flight, particles, flights, order, n, padded_bytes, instances, renders, engine))
                 }
                 _ => None,
             };
@@ -2261,7 +2267,8 @@ impl Preview {
                     if graphs.material(device, &pipelines.frame_layout, &shader.0).is_err() {
                         continue;
                     }
-                    let Some(group) = graphs.group(device, queue, &shader.0, &draw.shader_textures) else { continue };
+                    let engine = wgpu::BufferBinding { buffer: &k.8, offset: 0, size: wgpu::BufferSize::new(k.4 * graph_draw::ENGINE_PARTICLE_BYTES) };
+                    let Some(group) = graphs.group(device, queue, &shader.0, &draw.shader_textures, Some(engine)) else { continue };
                     let offset = bytes.len() as u32;
                     bytes.resize(bytes.len() + graph_draw::DRAW_STRIDE as usize, 0);
                     let values = [now, blend_mode(draw) as f32, graph_draw::debug(), draw.first as f32];

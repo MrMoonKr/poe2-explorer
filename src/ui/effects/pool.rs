@@ -80,6 +80,11 @@ pub struct Pool {
     deaths: Vec<f64>,
     runs_of: Vec<u32>,
     free: Vec<u32>,
+    /// Each slot's group size when it starts a group's block of slots, else 0: a group dies together, and its whole
+    /// block goes back to `free_blocks`.
+    block_of: Vec<u32>,
+    /// Blocks of slots let go, by group size.
+    free_blocks: HashMap<u32, Vec<u32>>,
     generation: u32,
     last: Option<(Option<usize>, f64)>,
     runs: Vec<(usize, Blend, [f32; 2], Option<usize>)>,
@@ -177,6 +182,8 @@ impl Pool {
             deaths: Vec::new(),
             runs_of: Vec::new(),
             free: Vec::new(),
+            block_of: Vec::new(),
+            free_blocks: HashMap::new(),
             generation: 0,
             last: None,
             runs: Vec::new(),
@@ -223,18 +230,47 @@ impl Pool {
         if slot >= MAX_SLOTS {
             return None;
         }
-        self.deaths.push(f64::NEG_INFINITY);
-        self.runs_of.push(0);
-        Arc::make_mut(&mut self.records).resize((slot + 1) * RECORD, 0.0);
+        self.grow(slot + 1);
         Some(slot)
+    }
+
+    fn grow(&mut self, slots: usize) {
+        self.deaths.resize(slots, f64::NEG_INFINITY);
+        self.runs_of.resize(slots, 0);
+        self.block_of.resize(slots, 0);
+        Arc::make_mut(&mut self.records).resize(slots * RECORD, 0.0);
+    }
+
+    /// The first of `group` slots side by side, starting at a multiple of `group`, as the engine's
+    /// `ParticleGroupID` takes a group's members to lie; a single slot for a group of one.
+    fn block(&mut self, group: u32) -> Option<usize> {
+        if group <= 1 {
+            return self.slot();
+        }
+        let first = match self.free_blocks.get_mut(&group).and_then(Vec::pop) {
+            Some(first) => first as usize,
+            None => {
+                let end = self.deaths.len();
+                let first = end.next_multiple_of(group as usize);
+                if first + group as usize > MAX_SLOTS {
+                    return None;
+                }
+                self.grow(first + group as usize);
+                // The slots skipped to line the block up are free for single particles.
+                self.free.extend((end..first).rev().map(|s| s as u32));
+                first
+            }
+        };
+        self.block_of[first] = group;
+        Some(first)
     }
 
     /// Empties every slot.
     fn clear(&mut self) {
-        let slots = self.deaths.len();
-        self.free = (0..slots as u32).rev().collect();
-        self.deaths.iter_mut().for_each(|d| *d = f64::NEG_INFINITY);
-        Arc::make_mut(&mut self.records).iter_mut().for_each(|v| *v = 0.0);
+        // None are kept, so the blocks of groups line up again from the start.
+        self.free.clear();
+        self.free_blocks.clear();
+        self.grow(0);
         self.alive.iter_mut().for_each(|n| *n = 0);
     }
 
@@ -253,7 +289,14 @@ impl Pool {
                     *death = f64::NEG_INFINITY;
                     records[slot * RECORD + 8] = 0.0;
                     self.alive[self.runs_of[slot] as usize] -= 1;
-                    self.free.push(slot as u32);
+                    match self.block_of[slot] {
+                        0 => {}
+                        1 => self.free.push(slot as u32),
+                        group => {
+                            self.block_of[slot] = 0;
+                            self.free_blocks.entry(group).or_default().push(slot as u32);
+                        }
+                    }
                     dirty.push(slot as u32);
                 }
             }
@@ -285,52 +328,62 @@ impl Pool {
                     continue;
                 }
                 let pose = if e.locked { present.clone() } else { poses.at(skeleton, clock, t) };
-                let b = sim::born(e, &mut dice, phase, &pose, &mut pts);
+                // A group is born together and lives its first member's life (the engine's
+                // `ComputeParticleLifetimeStateBroadcast`); each member rolls the rest of its own dice.
+                let members: Vec<sim::Born> = (0..e.group.max(1))
+                    .map(|k| if k == 0 { sim::born(e, &mut dice, phase, &pose, &mut pts) } else { sim::born(e, &mut Dice::new(&[id, k as u64]), phase, &pose, &mut pts) })
+                    .collect();
                 for &l in e.looks.iter().filter(|&&l| effects.looks[l].left_out.is_none()) {
                     let look = &effects.looks[l];
                     let run = self.run(l, e.blend.unwrap_or(look.blend), e.frames, e.mesh, reach(e, look));
-                    let Some(slot) = self.slot() else { break };
-                    self.generation = self.generation.wrapping_add(1).max(1);
-                    let table = self.tables_of[&(ei, l)];
-                    // One that moves with its bones keeps its lift where it starts, and its world velocity where it is sent.
-                    let (start, sent) = if e.locked { (look.lift, b.recipe.world) } else { (sim::add(b.at, look.lift), b.v0) };
-                    let size = e.card * b.size * (look.size_range[0] + (look.size_range[1] - look.size_range[0]) * b.size_luck);
-                    let roll = b.roll + look.roll[0] + (look.roll[1] - look.roll[0]) * b.look_roll;
-                    let variance = e.life_size.as_ref().map_or(0.0, |c| c.variance * b.size_luck_signed);
-                    let face = match e.face {
-                        Face::Camera => 0.0,
-                        Face::Motion => 1.0,
-                        Face::Ground => 2.0,
-                    };
-                    let rate = if e.frame_rate > 0.0 { e.frames[0] * e.frames[1] * e.frame_rate } else { 0.0 };
-                    let flipbook = look.flipbook.map_or(0.0, |fl| fl[0] * fl[1]);
-                    let stretches = (e.face == Face::Motion && e.stretch.is_none()) as u8 as f32;
-                    let [x, y, z] = b.turned.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
-                    let r = &b.recipe;
-                    let ([lx, ly, lz], [lc, la]) = r.local.map_or(([0.0; 3], [2.0, 0.0]), |(v, sent)| (v, sent.unwrap_or([2.0, 0.0])));
-                    let [sc, sa] = r.sent.unwrap_or([2.0, 0.0]);
-                    let record: [f32; RECORD] = [
-                        start[0], start[1], start[2], t as f32,
-                        sent[0], sent[1], sent[2], ei as f32,
-                        life, size, roll, b.spin,
-                        b.tint[0], b.tint[1], b.tint[2], b.tint[3],
-                        table as f32, variance, b.seed, face,
-                        rate, flipbook, e.card, run as f32,
-                        f32::from_bits(self.generation), stretches, e.locked as u8 as f32, e.lock_flags as f32,
-                        x[0], x[1], x[2], 0.0,
-                        y[0], y[1], y[2], 0.0,
-                        z[0], z[1], z[2], 0.0,
-                        r.along, r.radius, r.speed, r.local.is_some() as u8 as f32,
-                        r.side[0], r.side[1], r.side[2], 0.0,
-                        r.offset[0], r.offset[1], r.offset[2], 0.0,
-                        sc, sa, lc, la,
-                        lx, ly, lz, 0.0,
-                    ];
-                    Arc::make_mut(&mut self.records)[slot * RECORD..(slot + 1) * RECORD].copy_from_slice(&record);
-                    self.deaths[slot] = t + life as f64;
-                    self.runs_of[slot] = run;
-                    self.alive[run as usize] += 1;
-                    dirty.push(slot as u32);
+                    let Some(first) = self.block(e.group) else { break };
+                    if e.group <= 1 {
+                        self.block_of[first] = 1;
+                    }
+                    for (k, b) in members.iter().enumerate() {
+                        let slot = first + k;
+                        self.generation = self.generation.wrapping_add(1).max(1);
+                        let table = self.tables_of[&(ei, l)];
+                        // One that moves with its bones keeps its lift where it starts, and its world velocity where it is sent.
+                        let (start, sent) = if e.locked { (look.lift, b.recipe.world) } else { (sim::add(b.at, look.lift), b.v0) };
+                        let size = e.card * b.size * (look.size_range[0] + (look.size_range[1] - look.size_range[0]) * b.size_luck);
+                        let roll = b.roll + look.roll[0] + (look.roll[1] - look.roll[0]) * b.look_roll;
+                        let variance = e.life_size.as_ref().map_or(0.0, |c| c.variance * b.size_luck_signed);
+                        let face = match e.face {
+                            Face::Camera => 0.0,
+                            Face::Motion => 1.0,
+                            Face::Ground => 2.0,
+                        };
+                        let rate = if e.frame_rate > 0.0 { e.frames[0] * e.frames[1] * e.frame_rate } else { 0.0 };
+                        let flipbook = look.flipbook.map_or(0.0, |fl| fl[0] * fl[1]);
+                        let stretches = (e.face == Face::Motion && e.stretch.is_none()) as u8 as f32;
+                        let [x, y, z] = b.turned.unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                        let r = &b.recipe;
+                        let ([lx, ly, lz], [lc, la]) = r.local.map_or(([0.0; 3], [2.0, 0.0]), |(v, sent)| (v, sent.unwrap_or([2.0, 0.0])));
+                        let [sc, sa] = r.sent.unwrap_or([2.0, 0.0]);
+                        let record: [f32; RECORD] = [
+                            start[0], start[1], start[2], t as f32,
+                            sent[0], sent[1], sent[2], ei as f32,
+                            life, size, roll, b.spin,
+                            b.tint[0], b.tint[1], b.tint[2], b.tint[3],
+                            table as f32, variance, b.seed, face,
+                            rate, flipbook, e.card, run as f32,
+                            f32::from_bits(self.generation), stretches, e.locked as u8 as f32, e.lock_flags as f32,
+                            x[0], x[1], x[2], 0.0,
+                            y[0], y[1], y[2], 0.0,
+                            z[0], z[1], z[2], 0.0,
+                            r.along, r.radius, r.speed, r.local.is_some() as u8 as f32,
+                            r.side[0], r.side[1], r.side[2], 0.0,
+                            r.offset[0], r.offset[1], r.offset[2], 0.0,
+                            sc, sa, lc, la,
+                            lx, ly, lz, 0.0,
+                        ];
+                        Arc::make_mut(&mut self.records)[slot * RECORD..(slot + 1) * RECORD].copy_from_slice(&record);
+                        self.deaths[slot] = t + life as f64;
+                        self.runs_of[slot] = run;
+                        self.alive[run as usize] += 1;
+                        dirty.push(slot as u32);
+                    }
                 }
             }
         }
@@ -449,6 +502,29 @@ mod tests {
         // More than the processor's cap on one emitter's births, and the same either way.
         assert!(kept.len() > 3000, "{} kept", kept.len());
         assert_eq!(kept, again);
+    }
+
+    #[test]
+    fn a_group_is_born_side_by_side_and_lives_one_life() {
+        let mut effects = effects();
+        effects.emitters[0].group = 4;
+        let skeleton = skeleton();
+        let mut pool = Pool::new(&effects);
+        let mut poses = Poses::default();
+        let clock = |now: f64| Clock { clip: None, length: 0.0, looping: false, now };
+        for step in 0..300 {
+            let frame = pool.update(&effects, &skeleton, &clock(1.0 + step as f64 / 60.0), &mut poses);
+            let live: Vec<usize> = (0..frame.slots).filter(|s| frame.records[s * RECORD + 8] > 0.0).collect();
+            assert_eq!(live.len() % 4, 0, "{live:?}");
+            for block in live.chunks(4) {
+                assert_eq!(block[0] % 4, 0, "{live:?}");
+                assert_eq!(block, [block[0], block[0] + 1, block[0] + 2, block[0] + 3]);
+                let at = |s: usize, f: usize| frame.records[s * RECORD + f];
+                assert!(block.iter().all(|&s| at(s, 3) == at(block[0], 3) && at(s, 8) == at(block[0], 8)), "born and dying together");
+            }
+        }
+        // Ten groups a second living at most a second: blocks are reused, not laid ever further on.
+        assert!(pool.deaths.len() <= 14 * 4, "{} slots", pool.deaths.len());
     }
 
     #[test]

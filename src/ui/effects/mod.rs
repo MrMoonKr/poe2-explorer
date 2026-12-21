@@ -425,7 +425,7 @@ struct Library<'l, 'a> {
     looks: Vec<Look>,
     known_looks: HashMap<String, Option<usize>>,
     /// The looks of model particles drawn by their compiled shaders, by look and face: placed by the engine's graphs.
-    model_looks: HashMap<(usize, String), usize>,
+    model_looks: HashMap<(usize, String, u32), usize>,
     meshes: Vec<ParticleMesh>,
     known_meshes: HashMap<String, Option<usize>>,
     parts: HashMap<String, Result<Vec<Part>, String>>,
@@ -448,21 +448,22 @@ impl Library<'_, '_> {
 
     /// Look `look` of material `path` as model particles of a pass with face `face` draw it: compiled with the
     /// engine's graphs placing each model where it can be, else `look` itself.
-    fn model_look(&mut self, look: usize, path: &str, face: &str) -> usize {
+    /// `group`: how many particles the emitter draws as one group (its `group_size`).
+    fn model_look(&mut self, look: usize, path: &str, face: &str, group: u32) -> usize {
         if self.looks[look].shader.is_none() {
             return look;
         }
-        if let Some(&known) = self.model_looks.get(&(look, face.to_string())) {
+        if let Some(&known) = self.model_looks.get(&(look, face.to_string(), group)) {
             return known;
         }
-        let found = match graph::build_model(&links::normalize(path), face, self.loader) {
+        let found = match graph::build_model(&links::normalize(path), face, group, self.loader) {
             Some(built) => {
                 self.looks.push(Look { shader: Some(graph::Shader(built)), ..self.looks[look].clone() });
                 self.looks.len() - 1
             }
             None => look,
         };
-        self.model_looks.insert((look, face.to_string()), found);
+        self.model_looks.insert((look, face.to_string(), group), found);
         found
     }
 

@@ -146,6 +146,9 @@ pub struct Built {
     pub slots: Vec<[u32; 4]>,
     pub textures: Vec<compose::Texture>,
     pub luts: Vec<[f32; compose::LUT]>,
+    /// How many particles each group of its emitter holds, as `particles_emitter_data` tells the engine's
+    /// `ParticleGroupSize`: 1 unless built for an emitter of groups (`build_model`).
+    pub group: u32,
 }
 
 /// A look's compiled shader, compared by which one it is.
@@ -229,6 +232,12 @@ pub fn takes_transform(face: &str) -> bool {
 /// order: the face's own graph, then `render_transform` where the face takes it. (The engine's graphs before them,
 /// which read its own particle buffers, are stood in for by the template.)
 pub fn placing_graphs(face: &str) -> Vec<String> {
+    grouped_placing_graphs(face, 1)
+}
+
+/// `placing_graphs`, then `render_group_N` for particles drawn `group` at a time (N the group size rounded up to a
+/// power of two, as the composer takes it; it defines PARTICLE_GROUP_SIZE for the graphs that read a group).
+pub fn grouped_placing_graphs(face: &str, group: u32) -> Vec<String> {
     let mut out = Vec::new();
     if face != "None" {
         out.push(format!("{ENGINE_GRAPHS}face_{}.fxgraph", face.to_ascii_lowercase()));
@@ -236,13 +245,16 @@ pub fn placing_graphs(face: &str) -> Vec<String> {
     if takes_transform(face) {
         out.push(format!("{ENGINE_GRAPHS}render_transform.fxgraph"));
     }
+    if (2..=64).contains(&group) {
+        out.push(format!("{ENGINE_GRAPHS}render_group_{}.fxgraph", group.next_power_of_two()));
+    }
     out
 }
 
 /// The material at `path` compiled for drawing model particles of a pass with face `face`: its model vertex shader
 /// leaves the placing to the engine's graphs, put before the material's. `None` as for `build`.
-pub fn build_model(path: &str, face: &str, loader: &mut Loader<'_>) -> Option<Arc<Built>> {
-    let key = format!("{}|model {}", path.to_ascii_lowercase(), face.to_ascii_lowercase());
+pub fn build_model(path: &str, face: &str, group: u32, loader: &mut Loader<'_>) -> Option<Arc<Built>> {
+    let key = format!("{}|model {} group {group}", path.to_ascii_lowercase(), face.to_ascii_lowercase());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(known) = cache.built.get(&key) {
         return known.as_ref().ok().cloned();
@@ -252,7 +264,7 @@ pub fn build_model(path: &str, face: &str, loader: &mut Loader<'_>) -> Option<Ar
         cache.shaders = Shaders::load(loader);
     }
     let built = match cache.shaders.as_mut() {
-        Some(shaders) => build_placed(shaders, path, &placing_graphs(face), loader).map(Arc::new),
+        Some(shaders) => build_placed(shaders, path, &grouped_placing_graphs(face, group), loader).map(|b| Arc::new(Built { group: group.max(1), ..b })),
         None => Err("the game ships no shader library".to_string()),
     };
     if let Err(why) = &built {
@@ -293,7 +305,7 @@ fn build_placed(shaders: &mut Shaders, path: &str, engine: &[String], loader: &m
         }
     }
     bindings.sort_by_key(|b| (b.group, b.binding));
-    Ok(Built { path: path.to_string(), vertex: vertex.wgsl, mesh: mesh.map(|m| m.wgsl), pixel: pixel.wgsl, bindings, slots: composed.slots, textures: composed.textures, luts: composed.luts })
+    Ok(Built { path: path.to_string(), vertex: vertex.wgsl, mesh: mesh.map(|m| m.wgsl), pixel: pixel.wgsl, bindings, slots: composed.slots, textures: composed.textures, luts: composed.luts, group: 1 })
 }
 
 #[cfg(test)]
@@ -454,7 +466,7 @@ mod tests {
     }
 
     /// One material composed and compiled, its HLSL and the compiler's words written to `.cache/survey/<name>.hlsl`
-    /// and `.txt`: `MAT` the material, `FACE` a model pass's face (none for cards).
+    /// and `.txt`: `MAT` the material, `FACE` a model pass's face (none for cards), `GROUP` its group size.
     #[test]
     #[ignore]
     fn dump_material_real_data() {
@@ -481,7 +493,9 @@ mod tests {
         let mut template = template::RENDER.to_string();
         if let Some(face) = &face {
             let mut placing = Vec::new();
-            for g in placing_graphs(face) {
+            // `GROUP`: the emitter's group size, for a pass drawn a group at a time.
+            let group = std::env::var("GROUP").ok().and_then(|g| g.parse().ok()).unwrap_or(1);
+            for g in grouped_placing_graphs(face, group) {
                 let graph = shaders.graph(&g, &mut loader).expect("engine graph");
                 placing.push(graph::Instance { parent: g.clone(), graph, custom: HashMap::new() });
             }
@@ -502,7 +516,10 @@ mod tests {
                 }
                 for (stage, entry) in [(compile::Stage::Vertex, "vs_main"), (compile::Stage::Vertex, "vs_mesh"), (compile::Stage::Pixel, "ps_main")] {
                     match compile::compile(&c.hlsl, stage, entry) {
-                        Ok(_) => said += &format!("{entry}: compiled\n"),
+                        Ok(out) => {
+                            std::fs::write(dir.join(format!("{name}.{entry}.wgsl")), &out.wgsl).unwrap();
+                            said += &format!("{entry}: compiled\n")
+                        }
                         Err(e) => said += &format!("{entry}: {e}\n"),
                     }
                 }

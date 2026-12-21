@@ -692,7 +692,7 @@ impl Look {
             }
         }
         // Haze bends what is behind it, which the compiled shaders do not take yet.
-        if super::graph::enabled() && look.left_out.is_none() && look.bend.is_none() && !look.chains {
+        if super::graph::enabled() && look.left_out.is_none() && look.bend.is_none() {
             look.shader = super::graph::build(path, loader).map(super::graph::Shader);
         }
         Some(look)

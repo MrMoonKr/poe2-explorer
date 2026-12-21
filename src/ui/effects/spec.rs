@@ -86,6 +86,9 @@ pub struct Emitter {
     pub mesh: Option<usize>,
     /// Each model particle starts turned a random way and keeps turning about a random axis.
     pub tumble: bool,
+    /// How many particles are born, live and die as one group (`group_size`): each birth is a group, its members
+    /// side by side in the pool, for graphs that read the others of their group (`ChainToTrail`).
+    pub group: u32,
     /// Centimetres either side of a card's middle at size 1.
     pub card: f32,
     /// Update modules this view does not reproduce.
@@ -158,6 +161,7 @@ impl Default for Emitter {
             offset: [[0.0; 2]; 3],
             floor: false,
             mesh: None,
+            group: 1,
             tumble: false,
             card: CARD,
             unhandled: Vec::new(),
@@ -344,6 +348,7 @@ fn gpu_emitter(json: &Value, library: &mut Library) -> Part {
         continuous: json.get("is_continuous").and_then(Value::as_bool).unwrap_or(true) && !json.get("emit_once").and_then(Value::as_bool).unwrap_or(false),
         locked: json.get("lock_translation_to_bone").and_then(Value::as_bool).unwrap_or(false) || json.get("lock_translation").and_then(Value::as_bool).unwrap_or(false),
         lock_flags: lock_flags(json),
+        group: number("group_size").map_or(1, |n| (n as u32).clamp(1, 64)),
         ..Emitter::default()
     };
     // A file that writes no count type carries one of the counts alone, as immo-poe's ParticleEffect.Pool reads it: the surge's
@@ -376,13 +381,14 @@ fn gpu_emitter(json: &Value, library: &mut Library) -> Part {
                 e.face = face(named.unwrap_or("Camera"));
             }
             let look = library.look(material);
-            e.looks.extend(if e.mesh.is_some() { look.map(|l| library.model_look(l, material, lock)) } else { look });
+            e.looks.extend(if e.mesh.is_some() { look.map(|l| library.model_look(l, material, lock, e.group)) } else { look });
         }
     }
     if e.looks.is_empty() {
         return Part::Skipped("an emitter with no material to draw".to_string());
     }
-    if e.mesh.is_some() && e.looks.iter().all(|&l| library.looks[l].chains) {
+    // A ribbon of a group's particles is drawn by its compiled graphs alone, which read the group.
+    if e.mesh.is_some() && e.looks.iter().all(|&l| library.looks[l].chains && library.looks[l].shader.is_none()) {
         return Part::Skipped("particles joined into one ribbon".to_string());
     }
     let modules = library.update(text("update_material"));
