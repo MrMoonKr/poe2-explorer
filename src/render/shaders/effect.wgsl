@@ -31,7 +31,7 @@ struct Effect {
     // Eight samples of each layer's remap curve.
     remap: array<vec4<f32>, 16>,
     ramp: array<vec4<f32>, 16>,
-    // x layers, y ramp mode (0 none, 1 from alpha, 2 from brightness), z soft edge, w alpha from brightness.
+    // x layers, y ramp mode (0 none, 1 from alpha, 2 from brightness, 3 the glow from its red), z soft edge, w alpha from brightness.
     modes: vec4<f32>,
     // x erosion, y alpha scale, z time, w blend (0 alpha, 1 additive, 2 premultiplied).
     amounts: vec4<f32>,
@@ -57,6 +57,10 @@ struct Effect {
     ring: array<vec4<f32>, 7>,
     // Per layer: x 1 when read around the middle (`UV Axis` Radial), y its `UV Collapse` (`effects::look::Layer::radial`).
     form: array<vec4<f32>, 8>,
+    // Per layer, a sphere mask (`effects::look::SPHERE`): its centre and radius in the model's space, then how much each axis
+    // counts and its ramp.
+    sphere_at: array<vec4<f32>, 8>,
+    sphere_size: array<vec4<f32>, 8>,
 }
 
 @group(1) @binding(0) var layer_sampler: sampler;
@@ -107,6 +111,8 @@ struct EffectOut {
     @location(3) centre: vec4<f32>,
     @location(4) world: vec3<f32>,
     @location(5) normal: vec3<f32>,
+    // A model particle's corner in the model's own space, before any vertex operation; nought on a card.
+    @location(6) local: vec3<f32>,
 }
 
 #ifdef MODEL
@@ -165,6 +171,7 @@ fn vs_main(
     out.centre = frame.clip * vec4<f32>(centre, 1.0);
     out.world = p;
     out.normal = normal.x * axis_x + normal.y * axis_y + normal.z * axis_z;
+    out.local = corner;
     out.position = frame.clip * vec4<f32>(p, 1.0);
     return out;
 }
@@ -210,6 +217,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> EffectOut {
     out.centre = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     out.world = world;
     out.normal = vec3<f32>(0.0);
+    out.local = vec3<f32>(0.0);
     out.position = frame.clip * vec4<f32>(world, 1.0);
     return out;
 }
@@ -223,6 +231,7 @@ fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @locati
     out.centre = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     out.world = position;
     out.normal = vec3<f32>(0.0);
+    out.local = vec3<f32>(0.0);
     out.position = frame.clip * vec4<f32>(position, 1.0);
     return out;
 }
@@ -348,6 +357,7 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     let dot_mask = clamp(1.0 - length(in.uv - 0.5) * 2.0, 0.0, 1.0);
     var albedo = vec3<f32>(1.0);
     var glow = vec3<f32>(0.0);
+    var subsurface = vec3<f32>(0.0);
     var alpha = 1.0;
     if (layers == 0 && !(bend != 0 && MODEL)) {
         alpha = dot_mask * dot_mask;
@@ -457,6 +467,25 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
             }
         } else if (shape == 8) {
             value = vec4<f32>(mix(remap_at(i * 8), remap_at(i * 8 + 1), seed3));
+        } else if (shape == 12) {
+            // PXL_Mask_Sphere: its curve at the distance from its centre in radii, each axis weighed, raised to its ramp, the
+            // muddle added. Only a model has its own space; on a card it does nothing.
+            if (!MODEL) {
+                continue;
+            }
+            let d = (in.local - effect.sphere_at[i].xyz) * effect.sphere_size[i].xyz;
+            let t = pow(length(d) / max(effect.sphere_at[i].w, 1e-4), effect.sphere_size[i].w) + moved;
+            let p = clamp(t, 0.0, 1.0) * 7.0;
+            let k = i32(min(floor(p), 6.0));
+            var m = mix(remap_at(i * 8 + k), remap_at(i * 8 + k + 1), p - f32(k));
+            if (effect.form[i].z < 0.5) {
+                m = clamp(m, 0.0, 1.0);
+            }
+            value = vec4<f32>(m);
+        } else if (shape == 13) {
+            value = vec4<f32>(remap(i, subsurface.r), remap(i, subsurface.g), remap(i, subsurface.b), remap(i, subsurface.r));
+        } else if (shape == 11) {
+            value = vec4<f32>(remap_at(i * 8), remap_at(i * 8 + 1), remap_at(i * 8 + 2), 1.0);
         } else if (shape == 10) {
             // LifetimeData_ToChannel: its curve at the share of the particle's life gone.
             value = vec4<f32>(remap(i, in.extra.w));
@@ -494,6 +523,8 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
             albedo = apply3(op, albedo, value.rgb, how.y);
         } else if (goal == 2) {
             glow = apply3(op, glow, value.rgb, how.y);
+        } else if (goal == 4) {
+            subsurface = apply3(op, subsurface, value.rgb, how.y);
         }
     }
     if (effect.modes.w > 0.5) {
@@ -513,7 +544,11 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     var base = albedo;
     var emitted = glow;
     let ramp_mode = i32(effect.modes.y + 0.5);
-    if (ramp_mode != 0) {
+    if (ramp_mode == 3) {
+        let p = clamp(glow.r, 0.0, 1.0) * 15.0;
+        let j = i32(min(floor(p), 14.0));
+        emitted = mix(effect.ramp[j].rgb, effect.ramp[j + 1].rgb, p - f32(j));
+    } else if (ramp_mode != 0) {
         var k = dot(albedo + glow, vec3<f32>(0.3, 0.59, 0.11));
         if (ramp_mode == 1) {
             k = alpha;
@@ -524,6 +559,10 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
         emitted = vec3<f32>(0.0);
     }
     base *= effect.light.z;
+    // The game lights the subsurface with the albedo.
+    if (effect.light.x > 0.5) {
+        base += max(subsurface, vec3<f32>(0.0));
+    }
     if (effect.light.x > 0.5 && frame.key.w > 0.5 && bend == 0) {
         base *= diffuse_light(normal, in.world);
     }

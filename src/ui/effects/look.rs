@@ -23,6 +23,8 @@ pub const BOTH: u8 = 3;
 /// read across `frames[0]` strips of the coordinates, tiled and scrolled (MuddleTexFlipbook); or, with the shape `MUDDLE`, a
 /// noise the later masks that read it move by.
 pub const DISTORT: u8 = 6;
+/// The layer target for the graphs' subsurface (their channel 3): it starts black, and adds to albedo where the look is lit.
+pub const SUBSURFACE: u8 = 4;
 /// The shape of a layer that is how squarely the surface faces the camera: 1 face on, 0 edge on.
 pub const FACING: u8 = 4;
 /// The shape of a layer that reads albedo, alpha or glow as built so far, plus that channel.
@@ -31,6 +33,12 @@ pub const FROM: u8 = 5;
 pub const PICKED: u8 = 8;
 /// The shape of a layer that is one number per particle, its remap read at the share of its life gone (`LifetimeData_ToChannel`).
 pub const LIFE: u8 = 10;
+/// The shape of a layer that is one colour, its first three remap values (`MATERIAL_CustomMaterial` without its field).
+pub const COLOUR: u8 = 11;
+/// The shape of a layer that is a sphere about a point of the model's own space (`PXL_Mask_Sphere`), drawn on models only.
+pub const SPHERE: u8 = 12;
+/// The shape of a layer that reads the subsurface as built so far.
+pub const FROM_SUBSURFACE: u8 = 13;
 
 /// Graph modules that write the ambient occlusion, which otherwise stays the game's 1 (`IndirectColor.w`): a later copy
 /// from it reads what this view does not know.
@@ -113,12 +121,16 @@ pub struct Layer {
     pub radial: bool,
     /// The coordinates drawn in toward the middle by their distance from it raised to this (`UV Collapse`); 0 leaves them.
     pub collapse: f32,
+    /// A `SPHERE` layer: its centre and radius in the model's own space, how much each axis counts, and its ramp.
+    pub sphere: [f32; 8],
+    /// Its value may pass one or fall below nought (`Mask Values` Unbound) rather than being clamped.
+    pub unbound: bool,
 }
 
 impl Layer {
     /// A layer that overrides albedo with what it reads, untiled and unremapped, to fill in.
     fn plain() -> Self {
-        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None), muddle: [0.0; 3], pixel_uvs: false, radial: false, collapse: 0.0 }
+        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None), muddle: [0.0; 3], pixel_uvs: false, radial: false, collapse: 0.0, sphere: [0.0; 8], unbound: false }
     }
 }
 
@@ -151,6 +163,8 @@ pub struct Look {
     /// Colour read from the alpha built so far, through this ramp, as most effect materials colour a grey mask.
     pub ramp: Option<[[f32; 3]; RAMP]>,
     pub ramp_from_alpha: bool,
+    /// The ramp reads the glow's red and recolours the glow alone (`Channel_LookUpColor` on emissive).
+    pub ramp_from_glow: bool,
     pub alpha_life: Option<Curve>,
     /// How much the alpha curve eats into the mask rather than fading it evenly.
     pub erosion: f32,
@@ -209,6 +223,7 @@ impl Default for Look {
             blend: Blend::Alpha,
             ramp: None,
             ramp_from_alpha: false,
+            ramp_from_glow: false,
             alpha_life: None,
             erosion: 0.0,
             alpha_scale: 1.0,
@@ -473,9 +488,13 @@ pub const BENDS: &str = "a haze or blur that bends the picture behind it";
 pub const SHADOW_ONLY: &str = "a shadow cast with nothing drawn";
 pub const LIQUID: &str = "liquid the game shapes from a field as it plays";
 
-/// A graph's albedo, alpha and glow by number; the rest are channels this view does not draw.
+/// A graph's albedo, alpha, glow and subsurface by number; the rest are channels this view does not draw.
 fn drawn(channel: u32) -> Option<u8> {
-    (channel <= 2).then_some(channel as u8)
+    match channel {
+        0..=2 => Some(channel as u8),
+        3 => Some(SUBSURFACE),
+        _ => None,
+    }
 }
 
 fn mid([low, high]: [f32; 2]) -> f32 {
@@ -510,6 +529,8 @@ impl Look {
         let mut vertex_alpha: Option<[f32; 8]> = None;
         // The ambient occlusion is still the game's 1, no module having written it.
         let mut occlusion_known = true;
+        // Each axis's size times this, from Scale_XYZ, over whatever other modules make of it.
+        let mut scaled = [1.0f32; 3];
         for (at, g) in instances.iter().enumerate() {
             if WRITES_OCCLUSION.contains(&g.name.as_str()) {
                 occlusion_known = false;
@@ -601,6 +622,7 @@ impl Look {
                         pixel_uvs: true,
                         radial: g.float("UV Axis") != 0.0,
                         collapse: mid(g.range("UV Collapse")),
+                        ..Layer::plain()
                     });
                 }
                 "mask_uvs_static" | "mask_animated_particle" => {
@@ -877,7 +899,10 @@ impl Look {
                             layers.push(Layer { shape: FROM + 1, target, op: g.uint("Operation") as u8, remap: sampled(adjust), ..Layer::plain() });
                         }
                     }
-                    (from, Some(target)) if from <= 2 => layers.push(Layer { shape: FROM + from as u8, target, op: g.uint("Operation") as u8, remap: sampled(g.curve("Adjustment Curve")), ..Layer::plain() }),
+                    (from @ 0..=3, Some(target)) => {
+                        let shape = if from == 3 { FROM_SUBSURFACE } else { FROM + from as u8 };
+                        layers.push(Layer { shape, target, op: g.uint("Operation") as u8, remap: sampled(g.curve("Adjustment Curve")), ..Layer::plain() })
+                    }
                     // From the occlusion no module has written: the game's 1 through the curve, the same for every particle.
                     (5, Some(target)) if occlusion_known => {
                         let one = g.curve("Adjustment Curve").map_or(1.0, |c| c.at(1.0));
@@ -899,6 +924,22 @@ impl Look {
                     None => look.skipped.push(g.name.clone()),
                 },
                 "alpha_smoothstep" => look.alpha_step = Some(g.floats::<2>("00. Smoothstep")),
+                // The same step, taken just before lighting rather than at the end, which for the alpha is the same.
+                "alpha_smoothstep_prelight" if look.alpha_step.is_none() => look.alpha_step = Some([g.float("Center_value"), g.float("Steepness_value")]),
+                // Alpha times one channel of a texture, read where the card's own coordinates say: the last of red, green, blue
+                // and alpha switched on. One that blends between channels, turns the texture or fits its values to a range is
+                // not drawn here.
+                "addmask" => {
+                    let uses = ["Use_R_channel", "Use_G_channel", "Use_B_channel", "Use_A_channel"].map(|p| g.float(p));
+                    let channel = uses.iter().rposition(|&u| u != 0.0);
+                    let whole = uses.iter().all(|&u| u == 0.0 || u == 1.0);
+                    match (g.texture("Mask_tex"), channel) {
+                        (Some(texture), Some(c)) if whole && g.float("RotateUV(Radians)") == 0.0 && g.float("Use Alpha Test Range") == 0.0 => {
+                            layers.push(Layer { texture: Some(texture), srgb: g.srgb("Mask_tex"), channel: c as u8 + 1, target: 1, op: 2, ..Layer::plain() })
+                        }
+                        _ => look.skipped.push(g.name.clone()),
+                    }
+                }
                 "custom_rune_engrave" => {
                     let Some(texture) = g.texture("Rune Texture") else { continue };
                     layers.push(Layer { texture: Some(texture), shape: 0, channel: 1, target: 1, op: 2, ..Layer::plain() });
@@ -906,10 +947,27 @@ impl Look {
                 "channel_lookupcolor" => {
                     let Some(colours) = g.colour("Color Look Up RGB") else { continue };
                     let multiplier = if g.has("Final Color Multiplier") { g.float("Final Color Multiplier") } else { 1.0 };
-                    look.recolour(|x| {
+                    let map = |x: f32| {
                         let c = colours.at(x);
                         [c[0] * multiplier, c[1] * multiplier, c[2] * multiplier]
-                    });
+                    };
+                    match g.uint("Channel Selection") {
+                        // The glow alone, read by its red.
+                        2 if look.ramp.is_none() || look.ramp_from_glow => {
+                            let base = look.ramp.unwrap_or_else(|| std::array::from_fn(|i| [i as f32 / (RAMP - 1) as f32; 3]));
+                            look.ramp = Some(base.map(|c| map(c[0].clamp(0.0, 1.0))));
+                            look.ramp_from_glow = true;
+                        }
+                        // The albedo, or the glow where a ramp already colours albedo and glow together from the alpha.
+                        0 | 2 => look.recolour(map),
+                        _ => look.skipped.push(g.name.clone()),
+                    }
+                }
+                "sssmult" => {
+                    let strength = g.float("SSS_MultA");
+                    let mut remap = [0.0; 8];
+                    remap[..3].copy_from_slice(&g.floats::<3>("SSS_MultRGB").map(|c| c * strength));
+                    layers.push(Layer { shape: COLOUR, target: SUBSURFACE, op: 2, remap, ..Layer::plain() });
                 }
                 "channel_vibrance" | "particle_channel_vibrance" => {
                     let adjust = g.curve("Adjustment Curve");
@@ -939,6 +997,43 @@ impl Look {
                     }
                 }
                 "scalexyz" => look.size_xyz = Some(["Scale X", "Scale Y", "Scale Z"].map(|n| g.curve(n).unwrap_or_else(|| Curve::constant(1.0)))),
+                // The middle of each axis's range: each particle's own pick within it is not kept.
+                "scale_xyz" => {
+                    for (k, name) in scaled.iter_mut().zip(["X Scale", "Y Scale", "Z Scale"]) {
+                        *k *= if g.has(name) { mid(g.range(name)) } else { 1.0 };
+                    }
+                }
+                // Its field's height, which colours it, is nought without the field modules, which leave the material out.
+                "material_custommaterial" => {
+                    let height = g.curve("Albedo Remap").map_or(0.0, |c| c.at(0.0));
+                    let colour = if g.float("Material Type") != 0.0 { [0.0; 3] } else { g.floats::<3>("Albedo Color").map(|c| c * height) };
+                    let mut remap = [0.0; 8];
+                    remap[..3].copy_from_slice(&colour);
+                    layers.push(Layer { shape: COLOUR, target: 0, op: 3, remap, ..Layer::plain() });
+                }
+                // Moved or stepped by animation data, placed by gameplay, or about the world's origin: none known here.
+                "pxl_mask_sphere" if g.float("Read Animation") != 0.0 || g.uint("Gameplay Override") != 4 || !g.has("Object Reference") || g.uint("Operation on Channel") > 7 => {
+                    look.skipped.push(g.name.clone())
+                }
+                "pxl_mask_sphere" => {
+                    if let Some(target) = drawn(g.uint("Channel to Affect")) {
+                        let at = g.floats::<3>("Mask Position Offset");
+                        let dims = if g.has("Mask Dimensions") { g.floats::<3>("Mask Dimensions") } else { [1.0; 3] };
+                        let radius = if g.has("Sphere Mask Radius") { g.float("Sphere Mask Radius") } else { 100.0 };
+                        let ramp = if g.has("Sphere Mask Ramp") { g.float("Sphere Mask Ramp") } else { 1.0 };
+                        layers.push(Layer {
+                            shape: SPHERE,
+                            target,
+                            op: g.uint("Operation on Channel") as u8,
+                            scalar: g.float("Operations Scalar"),
+                            remap: sampled(g.curve("Sphere Mask Shape")),
+                            muddle: muddled(g),
+                            sphere: [at[0], at[1], at[2], radius, dims[0], dims[1], dims[2], ramp],
+                            unbound: g.float("Mask Values") != 0.0,
+                            ..Layer::plain()
+                        });
+                    }
+                }
                 "scale_xyz_overlife" => {
                     let axis = |scale: &str, life: &str| {
                         let r = if g.has(scale) { g.range(scale) } else { [1.0; 2] };
@@ -975,6 +1070,12 @@ impl Look {
         }
         if let Some(ring) = &mut look.ring {
             ring.life = vertex_alpha;
+        }
+        if scaled != [1.0; 3] {
+            let xyz = look.size_xyz.get_or_insert_with(|| [Curve::constant(1.0), Curve::constant(1.0), Curve::constant(1.0)]);
+            for (curve, k) in xyz.iter_mut().zip(scaled) {
+                curve.keys.iter_mut().for_each(|key| key.value *= k);
+            }
         }
         let bending = shimmering || layers.iter().any(|l: &Layer| l.texture.as_deref().is_some_and(bending_texture));
         look.bend = blur.map(Bend::Blur).or_else(|| bending.then_some(Bend::Shimmer(shimmer)));
@@ -1127,7 +1228,7 @@ mod tests {
             instance("dielectricspecgloss", r#"{"AlbedoTransparency_TEX": {"path": "Art/liquid_color.dds"}}"#),
             instance("channeltochannel", r#"{"To Channel": {"value": 1}, "Operation": {"value": 3}}"#),
             instance("channel_randomness", r#"{"Channel to Affect": {"value": 1}, "Operation on Channel": {"value": 2}, "Randomness Value": {"value": [1.0, 2.0]}}"#),
-            instance("channel_randomness", r#"{"Channel to Affect": {"value": 3}, "Randomness Value": {"value": [0.5, 1.0]}}"#),
+            instance("channel_randomness", r#"{"Channel to Affect": {"value": 4}, "Randomness Value": {"value": [0.5, 1.0]}}"#),
             instance("alpha_smoothstep", r#"{"00. Smoothstep": {"value": [0.5, 0.81]}}"#),
         ]);
         assert_eq!(kinds(&look), vec![(0, BOTH, 3), (FROM, 1, 3), (PICKED, 1, 2)]);
@@ -1142,7 +1243,7 @@ mod tests {
             instance("channeltochannel", r#"{"From Channel": {"value": 1}, "To Channel": {"value": 2}, "Operation": {"value": 3}}"#),
             instance("channeltochannel", r#"{"From Channel": {"value": 2}, "To Channel": {"value": 1}, "Operation": {"value": 2}}"#),
             instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 2}, "Operation on Channel": {"value": 9}}"#),
-            instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 3}, "Operation on Channel": {"value": 2}}"#),
+            instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 4}, "Operation on Channel": {"value": 2}}"#),
         ]);
         assert!(look.ramp_from_alpha);
         assert_eq!(kinds(&look), vec![(FROM + 1, 2, 3), (FROM + 2, 1, 2)]);
@@ -1384,7 +1485,7 @@ mod tests {
     #[test]
     fn a_copy_from_the_occlusion_no_module_wrote() {
         let copy = || instance("channeltochannel", r#"{"From Channel": {"value": 5}, "To Channel": {"value": 2}, "Operation": {"value": 2}, "Adjustment Curve": {"A": {"points": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 0.4}]}}}"#);
-        let look = Look::from_instances(&[copy(), instance("channeltochannel", r#"{"From Channel": {"value": 1}, "To Channel": {"value": 3}}"#)]);
+        let look = Look::from_instances(&[copy(), instance("channeltochannel", r#"{"From Channel": {"value": 1}, "To Channel": {"value": 4}}"#)]);
         assert_eq!(look.layers.len(), 1);
         let layer = &look.layers[0];
         assert_eq!((layer.shape, layer.target, layer.op), (PICKED, 2, 2));
@@ -1394,6 +1495,79 @@ mod tests {
         assert!(written.skipped.contains(&"channeltochannel".to_string()), "{:?}", written.skipped);
         let copied_in = Look::from_instances(&[instance("channeltochannel", r#"{"From Channel": {"value": 1}, "To Channel": {"value": 5}}"#), copy()]);
         assert_eq!(copied_in.skipped, vec!["channeltochannel".to_string()]);
+    }
+
+    /// Scale_XYZ multiplies each axis by the middle of its range, over a scale the other modules make over life.
+    #[test]
+    fn a_scale_on_each_axis() {
+        let look = Look::from_instances(&[
+            instance("scale_xyz", r#"{"X Scale": {"value": [1.0, 3.0]}, "Z Scale": {"value": [0.5, 0.5]}}"#),
+            instance("scale_xyz_overlife", r#"{"Over-Life Multiplier ( Y )": {"A": {"points": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 4.0}]}}}"#),
+        ]);
+        let xyz = look.size_xyz.expect("each axis");
+        assert_eq!([xyz[0].at(0.5), xyz[1].at(0.5), xyz[2].at(0.5)], [2.0, 2.0, 0.5]);
+        assert!(look.skipped.is_empty(), "{:?}", look.skipped);
+    }
+
+    /// MATERIAL_CustomMaterial without its field colours albedo from a height of nought; a metallic one leaves it black.
+    #[test]
+    fn a_custom_material_without_its_field() {
+        let look = Look::from_instances(&[instance("material_custommaterial", r#"{"Albedo Color": {"value": [1.0, 0.5, 0.25]}, "Albedo Remap": {"A": {"points": [{"time": 0.0, "value": 0.8}, {"time": 1.0, "value": 0.0}]}}}"#)]);
+        let layer = &look.layers[0];
+        assert_eq!((layer.shape, layer.target, layer.op), (COLOUR, 0, 3));
+        assert_eq!(layer.remap[..3], [0.8, 0.4, 0.2]);
+        let metal = Look::from_instances(&[instance("material_custommaterial", r#"{"Albedo Color": {"value": [1.0, 1.0, 1.0]}, "Material Type": {"value": true}}"#)]);
+        assert_eq!(metal.layers[0].remap[..3], [0.0; 3]);
+    }
+
+    /// The subsurface starts black and is copied, scaled and read back like the drawn channels; a colour look-up on the
+    /// glow recolours the glow alone from its red.
+    #[test]
+    fn a_subsurface_copied_into_the_glow_and_coloured_there() {
+        let look = Look::from_instances(&[
+            instance("channeltochannel", r#"{"From Channel": {"value": 1}, "To Channel": {"value": 3}, "Operation": {"value": 3}}"#),
+            instance("sssmult", r#"{"SSS_MultRGB": {"value": [1.0, 0.0, 0.0]}, "SSS_MultA": {"value": 0.5}}"#),
+            instance("channeltochannel", r#"{"From Channel": {"value": 3}, "To Channel": {"value": 2}, "Operation": {"value": 3}}"#),
+            instance("channel_lookupcolor", r#"{"Channel Selection": {"value": 2}, "Color Look Up RGB": {"R": {"points": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 4.0}]}, "G": {"points": [{"time": 0.0, "value": 0.0}]}, "B": {"points": [{"time": 0.0, "value": 0.0}]}}}"#),
+        ]);
+        assert_eq!(look.layers.iter().map(|l| (l.shape, l.target, l.op)).collect::<Vec<_>>(), vec![(FROM + 1, SUBSURFACE, 3), (COLOUR, SUBSURFACE, 2), (FROM_SUBSURFACE, 2, 3)]);
+        assert_eq!(look.layers[1].remap[..3], [0.5, 0.0, 0.0]);
+        let ramp = look.ramp.unwrap();
+        assert!(look.ramp_from_glow && !look.ramp_from_alpha && (ramp[RAMP - 1][0] - 4.0).abs() < 1e-3 && ramp[RAMP - 1][1] == 0.0, "{:?}", ramp[RAMP - 1]);
+        assert!(look.skipped.is_empty(), "{:?}", look.skipped);
+        let specular = Look::from_instances(&[instance("channel_lookupcolor", r#"{"Channel Selection": {"value": 4}, "Color Look Up RGB": {"R": {"points": [{"time": 0.0, "value": 1.0}]}}}"#)]);
+        assert!(specular.ramp.is_none() && specular.skipped == ["channel_lookupcolor"]);
+    }
+
+    /// AddMask multiplies the alpha by the last channel it switches on, read by the card's own coordinates; the step
+    /// before lighting is the plain step.
+    #[test]
+    fn a_mask_texture_into_the_alpha_and_a_step_before_lighting() {
+        let look = Look::from_instances(&[
+            instance("addmask", r#"{"Mask_tex": {"path": "Art/splash.dds"}, "Use_G_channel": {"value": 1.0}, "Use_A_channel": {"value": 1.0}}"#),
+            instance("addmask", r#"{"Mask_tex": {"path": "Art/splash.dds"}, "Use_R_channel": {"value": 0.5}}"#),
+            instance("alpha_smoothstep_prelight", r#"{"Center_value": {}, "Steepness_value": {"value": 0.5}}"#),
+        ]);
+        let layer = &look.layers[0];
+        assert_eq!((layer.texture.as_deref(), layer.channel, layer.target, layer.op, layer.pixel_uvs), (Some("Art/splash.dds"), 4, 1, 2, false));
+        assert_eq!(look.layers.len(), 1);
+        assert_eq!(look.skipped, ["addmask"]);
+        assert_eq!(look.alpha_step, Some([0.0, 0.5]));
+    }
+
+    /// PXL_Mask_Sphere in the model's own space keeps its centre, radius, axes and ramp; one stepped by animation, placed by
+    /// gameplay or about the world's origin is skipped.
+    #[test]
+    fn a_sphere_about_a_point_of_the_model() {
+        let local = r#""Object Reference": {}, "Gameplay Override": {"value": 4}, "Channel to Affect": {"value": 1}, "Operation on Channel": {"value": 2}, "Mask Position Offset": {"value": [0.0, 0.0, -50.0]}, "Sphere Mask Radius": {"value": 80.0}, "Mask Dimensions": {"value": [1.0, 1.0, 2.0]}, "Sphere Mask Ramp": {"value": 2.0}"#;
+        let look = Look::from_instances(&[instance("pxl_mask_sphere", &format!("{{{local}}}"))]);
+        let layer = &look.layers[0];
+        assert_eq!((layer.shape, layer.target, layer.op), (SPHERE, 1, 2));
+        assert_eq!(layer.sphere, [0.0, 0.0, -50.0, 80.0, 1.0, 1.0, 2.0, 2.0]);
+        for other in [format!(r#"{{{local}, "Read Animation": {{"value": true}}}}"#), format!("{{{}}}", local.replace(r#""Gameplay Override": {"value": 4}"#, r#""Gameplay Override": {"value": 1}"#)), r#"{"Channel to Affect": {"value": 1}}"#.to_string()] {
+            let skipped = Look::from_instances(&[instance("pxl_mask_sphere", &other)]);
+            assert_eq!((skipped.layers.len(), skipped.skipped.clone()), (0, vec!["pxl_mask_sphere".to_string()]), "{other}");
+        }
     }
 
     /// The old flipbook cuts every texture into a strip across, stepped by the clock at its speed in cells a second.
@@ -1502,7 +1676,8 @@ mod survey {
         let asked = std::env::var("SURVEY_PARAMS").ok();
         let (wanted_module, wanted_params) = asked.as_deref().and_then(|v| v.split_once(':')).map_or(("", Vec::new()), |(m, ps)| (m, ps.split(',').collect()));
         let mut settings = HashMap::<String, usize>::new();
-        // `SURVEY_ALONGSIDE=module:param=value`: the modules that come before such a use in its material, by how many.
+        // `SURVEY_ALONGSIDE=module:param=value`: the modules that come before such a use in its material, and after it, by how
+        // many, and how many of those materials are left out and why.
         let alongside = std::env::var("SURVEY_ALONGSIDE").ok();
         let beside: Option<(&str, &str, &str)> = alongside.as_deref().and_then(|v| {
             let (m, rest) = v.split_once(':')?;
@@ -1510,6 +1685,7 @@ mod survey {
             Some((m, p, value))
         });
         let mut before = HashMap::<String, usize>::new();
+        let mut drawn_examples = Vec::new();
         for path in &paths {
             let Some(doc) = read_json(path, &mut loader) else { continue };
             let instances = graphs.instances(&doc, &mut loader);
@@ -1530,6 +1706,14 @@ mod survey {
                         *before.entry(name.clone()).or_default() += 1;
                     }
                     *before.entry(format!("(uses) {m}")).or_default() += 1;
+                    for name in instances[at + 1..].iter().map(|i| &i.name).collect::<std::collections::HashSet<_>>() {
+                        *before.entry(format!("(after) {name}")).or_default() += 1;
+                    }
+                    match Look::from_instances(&instances).left_out {
+                        Some(why) => *before.entry(format!("(left out) {why}")).or_default() += 1,
+                        None if drawn_examples.len() < 3 => drawn_examples.push(path.clone()),
+                        None => {}
+                    }
                 }
             }
             let look = Look::from_instances(&instances);
@@ -1566,6 +1750,9 @@ mod survey {
         before.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         for (name, n) in before.iter().take(40) {
             println!("before {n:>6} {name}");
+        }
+        if beside.is_some() {
+            println!("drawn, for example {drawn_examples:?}");
         }
         let mut settings: Vec<_> = settings.into_iter().collect();
         settings.sort_by_key(|(_, n)| std::cmp::Reverse(*n));

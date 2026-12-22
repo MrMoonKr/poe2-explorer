@@ -36,7 +36,7 @@ const KEEP_MATERIALS: usize = 128;
 /// Bytes between one draw's settings and the next, which every device accepts as a dynamic offset.
 const DRAW_STRIDE: u64 = 256;
 /// The same for one effect draw's settings, which take more than 1024 bytes.
-const EFFECT_STRIDE: u64 = 1792;
+const EFFECT_STRIDE: u64 = 2048;
 /// Floats per corner of a particle model: position, texture coordinates, normal.
 const CORNER: usize = 8;
 /// Bytes per vertex of a skinned mesh's bones and weights: four `u16` bone numbers, then four weights out of 255.
@@ -391,6 +391,8 @@ struct EffectUniform {
     uv_ctrl: [f32; 4],
     ring: [[f32; 4]; 7],
     form: [[f32; 4]; MAX_LAYERS],
+    sphere_at: [[f32; 4]; MAX_LAYERS],
+    sphere_size: [[f32; 4]; MAX_LAYERS],
 }
 
 // Every effect draw's settings sit `EFFECT_STRIDE` apart, so they may not outgrow it.
@@ -423,7 +425,9 @@ impl EffectUniform {
             u.remap[i * 2] = [layer.remap[0], layer.remap[1], layer.remap[2], layer.remap[3]];
             u.remap[i * 2 + 1] = [layer.remap[4], layer.remap[5], layer.remap[6], layer.remap[7]];
             u.muddle[i] = [layer.muddle[0], layer.muddle[1], layer.muddle[2], layer.pixel_uvs as u8 as f32];
-            u.form[i] = [layer.radial as u8 as f32, layer.collapse, 0.0, 0.0];
+            u.form[i] = [layer.radial as u8 as f32, layer.collapse, layer.unbound as u8 as f32, 0.0];
+            u.sphere_at[i] = [layer.sphere[0], layer.sphere[1], layer.sphere[2], layer.sphere[3]];
+            u.sphere_size[i] = [layer.sphere[4], layer.sphere[5], layer.sphere[6], layer.sphere[7]];
             if has {
                 unit += 1;
             }
@@ -431,6 +435,7 @@ impl EffectUniform {
         let ramp_mode = match (&look.ramp, look.ramp_from_alpha) {
             (None, _) => 0.0,
             (Some(_), true) => 1.0,
+            (Some(_), false) if look.ramp_from_glow => 3.0,
             (Some(_), false) => 2.0,
         };
         if let Some(ramp) = &look.ramp {
