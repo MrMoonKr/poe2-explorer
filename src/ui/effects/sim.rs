@@ -17,7 +17,7 @@ const STILL: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 /// Floats per vertex: position, texture coordinates, colour, then life, seed and atlas cell.
 pub const VERTEX: usize = 12;
 /// Floats per model particle: colour, life, seed and atlas cell, then its centre and the model's three axes.
-pub const INSTANCE: usize = 19;
+pub const INSTANCE: usize = 20;
 /// Floats per particle the graphics card moves itself: its start and age, its launch and emitter, its card, colour and the rest.
 pub const PARTICLE: usize = 20;
 /// Floats per emitter's motion as the graphics card plays it: acceleration and drag, wind and turbulence, then whether it bounces.
@@ -90,6 +90,8 @@ pub struct Sprite {
     pub launch: [f32; 3],
     pub age: f32,
     pub emitter: u32,
+    /// The share of its life gone.
+    pub phase: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -595,6 +597,7 @@ pub fn frame_without(effects: &Effects, skeleton: &Skeleton, clock: &Clock, pose
                     launch: v0,
                     age,
                     emitter: ei as u32,
+                    phase: f,
                 };
                 if sprite.half[0] > 1e-3 && sprite.colour[3] * sprite.fade > 1e-3 && particles < MAX_SPRITES {
                     particles += 1;
@@ -758,6 +761,7 @@ pub fn triangles(frame: &Frame, meshes: &[ParticleMesh], right: [f32; 3], up: [f
                 list.extend_from_slice(&[s.fade, s.seed, s.cell]);
                 list.extend_from_slice(&s.centre);
                 (0..3).for_each(|i| list.extend_from_slice(&axis(i)));
+                list.push(s.phase);
                 continue;
             }
             if !cards {
@@ -813,7 +817,7 @@ mod tests {
     #[test]
     fn a_model_particle_is_drawn_as_its_triangles_at_the_particle_size() {
         let doubled = STILL.map(|row| row.map(|v| v * 2.0));
-        let sprite = Sprite { centre: [10.0, 0.0, -50.0], half: [20.0; 2], roll: 0.0, motion: [0.0; 3], colour: [1.0; 4], fade: 1.0, seed: 0.5, cell: -1.0, face: Face::Ground, mesh: Some((0, doubled)), start: [0.0; 3], launch: [0.0; 3], age: 0.0, emitter: 0 };
+        let sprite = Sprite { centre: [10.0, 0.0, -50.0], half: [20.0; 2], roll: 0.0, motion: [0.0; 3], colour: [1.0; 4], fade: 1.0, seed: 0.5, cell: -1.0, face: Face::Ground, mesh: Some((0, doubled)), start: [0.0; 3], launch: [0.0; 3], age: 0.0, emitter: 0, phase: 0.0 };
         let frame = Frame { batches: vec![Batch { look: 0, blend: Blend::Additive, cells: [1.0, 1.0], sprites: vec![sprite], ribbons: Vec::new() }], particles: 1, time: 0.0, physics: Vec::new() };
         let meshes = [ParticleMesh { corners: vec![([1.0, 0.0, 0.0], [1.0, 0.0]), ([0.0, 1.0, 0.0], [0.0, 1.0]), ([0.0, 0.0, -3.0], [0.0, 0.0])], normals: vec![[0.0, 0.0, 1.0]; 3] }];
         let pieces = triangles(&frame, &meshes, [1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, -500.0, -50.0], true);

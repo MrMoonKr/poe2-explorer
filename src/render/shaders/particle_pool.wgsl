@@ -81,7 +81,7 @@ const EMPTY_RUN: f32 = 1.0e9;
 // Vectors each emitter takes at the start of `holds`, as `effects::pool::HOLD` floats.
 const HOLD: u32 = 4u;
 // Floats an instance of a particle model takes, as `effects::sim::INSTANCE`.
-const INSTANCE: u32 = 19u;
+const INSTANCE: u32 = 20u;
 
 @group(0) @binding(0) var<uniform> settings: Settings;
 @group(0) @binding(1) var<storage, read> physics: array<Physics>;
@@ -438,8 +438,9 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
     write_engine(i, renders[i]);
 }
 
-// The `k`th particle in drawing order as an instance of its model: colour, fade, seed and cell, where it is, and the
-// three axes its model's corners are carried along, its turn and size laid on the way the particle faces.
+// The `k`th particle in drawing order as an instance of its model: colour, fade, seed and cell, where it is, the
+// three axes its model's corners are carried along, its turn and size laid on the way the particle faces, and the share
+// of its life gone.
 @compute @workgroup_size(64)
 fn lay(@builtin(global_invocation_id) id: vec3<u32>) {
     let k = id.x;
@@ -499,4 +500,5 @@ fn lay(@builtin(global_invocation_id) id: vec3<u32>) {
         instances[base + 11u + a * 3u] = axis.y;
         instances[base + 12u + a * 3u] = axis.z;
     }
+    instances[base + 19u] = renders[i].position_phase.w;
 }

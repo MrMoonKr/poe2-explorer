@@ -58,13 +58,37 @@ pub struct Layer {
     /// How far the muddle moves this layer's coordinates, its `Muddle Intensity`, then the two `Muddle Edges Preservation`
     /// blends; 0 when it reads no muddle.
     pub muddle: [f32; 3],
+    /// A coordinate mask made from the coordinates as UV_CTRLs leaves them (`UV Selection` 2) rather than the model's own.
+    pub pixel_uvs: bool,
 }
 
 impl Layer {
     /// A layer that overrides albedo with what it reads, untiled and unremapped, to fill in.
     fn plain() -> Self {
-        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None), muddle: [0.0; 3] }
+        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None), muddle: [0.0; 3], pixel_uvs: false }
     }
+}
+
+/// One edge of a ring model as FX_Ring_CTRLs moves it: its corners near the middle (`inner`) or at its rim (`outer`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RingEdge {
+    /// The scale when it is not taken from the vertex alpha: the inner corners' own, the rim's less one.
+    pub radius: f32,
+    /// The scale is the vertex alpha raised to `power`, fitted from `ctrls[0]..ctrls[1]` onto `ctrls[2]..ctrls[3]`.
+    pub by_alpha: bool,
+    pub power: f32,
+    pub ctrls: [f32; 4],
+}
+
+/// FX_Ring_CTRLs: a ring model's corners scaled out from its middle across the ground, those within its first metre by
+/// the inner edge and those at the rim by the outer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ring {
+    pub inner: RingEdge,
+    pub outer: RingEdge,
+    /// The vertex alpha over the particle's life, eight samples, as LifetimeData_to_VertexColor writes it; `None` for the
+    /// particle's own alpha.
+    pub life: Option<[f32; 8]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +141,10 @@ pub struct Look {
     /// Each particle's albedo times a number between the first two, picked by its seed through the game's smoothstep
     /// with the last two as centre and steepness (`PerParticle_AlbedoMulti`).
     pub vary: Option<[f32; 4]>,
+    /// Every texture coordinate scaled then moved before any layer reads it (`UV_CTRLs`): x and y the scale, z and w the move.
+    pub uv_ctrl: [f32; 4],
+    /// A ring model's corners moved as `Ring` says.
+    pub ring: Option<Ring>,
     /// The material compiled from its own graphs, drawn in place of what the fields above make of it.
     pub shader: Option<super::graph::Shader>,
 }
@@ -153,6 +181,8 @@ impl Default for Look {
             lit: true,
             darken: [1.0; 2],
             vary: None,
+            uv_ctrl: [1.0, 1.0, 0.0, 0.0],
+            ring: None,
             shader: None,
         }
     }
@@ -356,7 +386,6 @@ const QUIET: &[&str] = &[
     "tweak_speccolour",
     "disablealphatesting",
     "addvertexcolouralpha",
-    "lifetimedata_to_vertexcolor",
     "data_timedata_to_vtxc",
     "contactprojectivedecal",
     "heightterrainproject",
@@ -420,6 +449,8 @@ impl Look {
         let mut uv_cells: Option<[f32; 2]> = None;
         // A layer that moves where the others read, put first: the game moves the coordinates before any texture is read.
         let mut distort: Option<Layer> = None;
+        // The vertex alpha over life, which a ring may be scaled by.
+        let mut vertex_alpha: Option<[f32; 8]> = None;
         for (at, g) in instances.iter().enumerate() {
             if g.unlit {
                 look.lit = false;
@@ -505,6 +536,7 @@ impl Look {
                         frames,
                         remap: sampled(g.curve("Texture Remap")),
                         muddle: muddled(g),
+                        pixel_uvs: true,
                     });
                 }
                 "mask_uvs_static" | "mask_animated_particle" => {
@@ -519,6 +551,7 @@ impl Look {
                         tiling: [if scale[0] == 0.0 { 1.0 } else { scale[0] }, if scale[1] == 0.0 { 1.0 } else { scale[1] }],
                         remap: sampled(g.curve("Mask Shape")),
                         muddle: muddled(g),
+                        pixel_uvs: g.uint("UV Selection") == 2,
                         ..Layer::plain()
                     });
                 }
@@ -539,6 +572,25 @@ impl Look {
                         rotation: g.range("UV Rotation"),
                         remap: sampled(g.curve("Texture Remap")),
                         ..Layer::plain()
+                    });
+                }
+                // Over the particle's life: the other times it may run over are taken as that.
+                "lifetimedata_to_vertexcolor" if g.uint("Channel") == 3 => vertex_alpha = Some(sampled(g.curve("Lifetime Control"))),
+                "lifetimedata_to_vertexcolor" => {}
+                "uv_ctrls" => {
+                    // The game's ScaleUVMaya: scaled about its pivot, given in Maya's coordinates with v upward, then moved.
+                    let [sx, sy, mx, my] = g.floats::<4>("00. Scale & Move UV");
+                    let [px, py] = g.floats::<2>("- Pivot Fix");
+                    let (s, p) = ([1.0 + sx, 1.0 + sy], [px, 1.0 - py]);
+                    let t = look.uv_ctrl;
+                    look.uv_ctrl = [t[0] * s[0], t[1] * s[1], t[2] * s[0] + p[0] * (1.0 - s[0]) + mx, t[3] * s[1] + p[1] * (1.0 - s[1]) + my];
+                }
+                "fx_ring_ctrls" => {
+                    let edge = |radius: &str, by: &str, power: &str, ctrls: &str| RingEdge { radius: g.float(radius), by_alpha: g.float(by) != 0.0, power: g.float(power), ctrls: g.floats::<4>(ctrls) };
+                    look.ring = Some(Ring {
+                        inner: edge("00. Radius", "- Radius by Alpha", "01. Alpha Power", "02. Alpha CTRLs"),
+                        outer: edge("03. Outer Radius", "- Outer Radius by Alpha", "04. Outer Radius Alpha Power", "05. Outer Radius Alpha CTRLs"),
+                        life: None,
                     });
                 }
                 "trail_sampler" | "alpha_texture_mask" => {
@@ -831,6 +883,9 @@ impl Look {
                 name if QUIET.contains(&name) => {}
                 name => look.skipped.push(name.to_string()),
             }
+        }
+        if let Some(ring) = &mut look.ring {
+            ring.life = vertex_alpha;
         }
         let bending = shimmering || layers.iter().any(|l: &Layer| l.texture.as_deref().is_some_and(bending_texture));
         look.bend = blur.map(Bend::Blur).or_else(|| bending.then_some(Bend::Shimmer(shimmer)));
@@ -1159,6 +1214,52 @@ mod tests {
         assert!(look.skipped.is_empty(), "{:?}", look.skipped);
         let world = Look::from_instances(&[instance("utility_muddletexture", r#"{"Texture": {"path": "Art/noise.dds"}, "UV Type": {"value": 2}}"#)]);
         assert_eq!((world.layers.len(), world.skipped.clone()), (0, vec!["utility_muddletexture".to_string()]));
+    }
+
+    /// UV_CTRLs scales the coordinates about the pivot, which Maya gives with v upward, and then moves them; two in a row
+    /// make one.
+    #[test]
+    fn uv_controls_scale_about_their_pivot_then_move() {
+        let at = |t: [f32; 4], uv: [f32; 2]| [uv[0] * t[0] + t[2], uv[1] * t[1] + t[3]];
+        let look = Look::from_instances(&[instance("uv_ctrls", r#"{"00. Scale & Move UV": {"value": [-0.75, -0.5, -0.5, 0.0]}}"#)]);
+        // A quarter as wide and half as tall about the corner where v is one, then half a texture to the left.
+        assert_eq!(at(look.uv_ctrl, [1.0, 0.0]), [-0.25, 0.5]);
+        assert_eq!(at(look.uv_ctrl, [0.0, 1.0]), [-0.5, 1.0]);
+        let twice = Look::from_instances(&[
+            instance("uv_ctrls", r#"{"00. Scale & Move UV": {"value": [1.0, 0.0, 0.0, 0.0]}, "- Pivot Fix": {"value": [0.5, 0.5]}}"#),
+            instance("uv_ctrls", r#"{"00. Scale & Move UV": {"value": [0.0, 0.0, 0.25, 0.0]}}"#),
+        ]);
+        assert_eq!(at(twice.uv_ctrl, [0.0, 0.0]), [-0.25, 0.0]);
+        assert_eq!(at(twice.uv_ctrl, [1.0, 1.0]), [1.75, 1.0]);
+        assert!(twice.skipped.is_empty(), "{:?}", twice.skipped);
+        // A coordinate mask is made from the model's own coordinates unless it asks for these.
+        let masks = Look::from_instances(&[
+            instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 1}}"#),
+            instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 1}, "UV Selection": {"value": 2}}"#),
+        ]);
+        assert_eq!(masks.layers.iter().map(|l| l.pixel_uvs).collect::<Vec<_>>(), vec![false, true]);
+        assert_eq!(Look::from_instances(&[]).uv_ctrl, [1.0, 1.0, 0.0, 0.0]);
+    }
+
+    /// FX_Ring_CTRLs keeps both edges' settings, and takes its vertex alpha over life from LifetimeData_to_VertexColor
+    /// when that writes the alpha, wherever in the list it comes.
+    #[test]
+    fn a_ring_takes_its_edges_and_the_vertex_alpha_over_life() {
+        let ring = |life: &str| {
+            Look::from_instances(&[
+                instance("lifetimedata_to_vertexcolor", life),
+                instance("fx_ring_ctrls", r#"{"- Radius by Alpha": {"value": true}, "00. Radius": {"value": -1.0}, "01. Alpha Power": {"value": 2.0}, "02. Alpha CTRLs": {"value": [0.0, 1.0, -1.0, 0.0]}, "03. Outer Radius": {"value": 0.5}, "04. Outer Radius Alpha Power": {"value": 1.0}, "05. Outer Radius Alpha CTRLs": {"value": [0.0, 1.0, 0.0, 1.0]}}"#),
+            ])
+        };
+        let look = ring(r#"{"Channel": {"value": 3}, "Lifetime Control": {"A": {"points": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 1.0}]}}}"#);
+        let r = look.ring.expect("a ring");
+        assert_eq!(r.inner, RingEdge { radius: -1.0, by_alpha: true, power: 2.0, ctrls: [0.0, 1.0, -1.0, 0.0] });
+        assert_eq!(r.outer, RingEdge { radius: 0.5, by_alpha: false, power: 1.0, ctrls: [0.0, 1.0, 0.0, 1.0] });
+        let life = r.life.expect("the curve");
+        assert!(life[0].abs() < 1e-6 && (life[7] - 1.0).abs() < 1e-6, "{life:?}");
+        assert!(look.skipped.is_empty(), "{:?}", look.skipped);
+        // Written to red, the alpha stays the particle's own.
+        assert_eq!(ring(r#"{"Channel": {"value": 0}}"#).ring.unwrap().life, None);
     }
 
     /// The old flipbook cuts every texture into a strip across, stepped by the clock at its speed in cells a second.

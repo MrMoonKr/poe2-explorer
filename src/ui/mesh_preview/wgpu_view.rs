@@ -388,6 +388,8 @@ struct EffectUniform {
     light: [f32; 4],
     vary: [f32; 4],
     muddle: [[f32; 4]; MAX_LAYERS],
+    uv_ctrl: [f32; 4],
+    ring: [[f32; 4]; 7],
 }
 
 // Every effect draw's settings sit `EFFECT_STRIDE` apart, so they may not outgrow it.
@@ -419,7 +421,7 @@ impl EffectUniform {
             u.turn[i] = [layer.jitter[0], layer.jitter[1], layer.rotation[0], layer.rotation[1]];
             u.remap[i * 2] = [layer.remap[0], layer.remap[1], layer.remap[2], layer.remap[3]];
             u.remap[i * 2 + 1] = [layer.remap[4], layer.remap[5], layer.remap[6], layer.remap[7]];
-            u.muddle[i] = [layer.muddle[0], layer.muddle[1], layer.muddle[2], 0.0];
+            u.muddle[i] = [layer.muddle[0], layer.muddle[1], layer.muddle[2], layer.pixel_uvs as u8 as f32];
             if has {
                 unit += 1;
             }
@@ -447,6 +449,13 @@ impl EffectUniform {
         u.screen = [size[0] as f32, size[1] as f32, scene.depth_range[0], scene.depth_range[1]];
         u.light = [look.lit as u8 as f32, look.darken[0], look.darken[1], look.vary.is_some() as u8 as f32];
         u.vary = look.vary.unwrap_or([1.0, 1.0, 0.0, 0.0]);
+        u.uv_ctrl = look.uv_ctrl;
+        if let Some(ring) = &look.ring {
+            let edge = |e: &crate::ui::effects::look::RingEdge| [[e.radius, e.by_alpha as u8 as f32, e.power, 0.0], e.ctrls];
+            let ([a, b], [c, d]) = (edge(&ring.inner), edge(&ring.outer));
+            let life = ring.life.unwrap_or([0.0; 8]);
+            u.ring = [[1.0, ring.life.is_some() as u8 as f32, 0.0, 0.0], a, b, c, d, [life[0], life[1], life[2], life[3]], [life[4], life[5], life[6], life[7]]];
+        }
         u
     }
 }
@@ -1191,7 +1200,8 @@ impl Pipelines {
             "preview present",
             &[texture_entry(0, float), sampler_entry(1, wgpu::SamplerBindingType::Filtering), uniform_entry(2, fragment, false), texture_entry(3, float), sampler_entry(4, wgpu::SamplerBindingType::Filtering)],
         );
-        let effect_layout = layout("preview effect", &[uniform_entry(0, fragment, true)]);
+        // The vertex stage reads it too, for the ring a model particle may be scaled into.
+        let effect_layout = layout("preview effect", &[uniform_entry(0, vertex | fragment, true)]);
         let depth_input = wgpu::BindGroupLayoutEntry {
             binding: 2,
             visibility: fragment,
@@ -1270,7 +1280,7 @@ impl Pipelines {
         let blends = [colour(SrcAlpha, OneMinusSrcAlpha), colour(One, One), colour(One, OneMinusSrcAlpha)];
         let card_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3];
         let corner_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 8 => Float32x3];
-        let instance_attributes = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Float32x3, 7 => Float32x3];
+        let instance_attributes = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Float32x3, 7 => Float32x3, 9 => Float32];
         let card_buffers = [Some(wgpu::VertexBufferLayout { array_stride: (VERTEX * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &card_attributes })];
         let model_buffers = [
             Some(wgpu::VertexBufferLayout { array_stride: (CORNER * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &corner_attributes }),

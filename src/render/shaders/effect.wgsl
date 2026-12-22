@@ -47,8 +47,14 @@ struct Effect {
     light: vec4<f32>,
     // Each particle's albedo: x least and y most, picked by its seed through the smoothstep of centre z and steepness w.
     vary: vec4<f32>,
-    // Per layer: x how far the muddle moves its coordinates, y and z how much of it keeps the edges (`effects::look::Layer::muddle`).
+    // Per layer: x how far the muddle moves its coordinates, y and z how much of it keeps the edges (`effects::look::Layer::muddle`),
+    // w 1 for a coordinate mask made from the coordinates UV_CTRLs leaves rather than the model's own.
     muddle: array<vec4<f32>, 8>,
+    // Every texture coordinate scaled by xy, then moved by zw, before a layer reads it (`effects::look::Look::uv_ctrl`).
+    uv_ctrl: vec4<f32>,
+    // A ring model (`effects::look::Ring`): [0] x on, y the vertex alpha from the curve in [5] and [6] over life; [1] and [2]
+    // the inner edge, [3] and [4] the outer, each its fixed scale, by alpha, power, then its four fitting numbers.
+    ring: array<vec4<f32>, 7>,
 }
 
 @group(1) @binding(0) var layer_sampler: sampler;
@@ -102,6 +108,36 @@ struct EffectOut {
 }
 
 #ifdef MODEL
+// The scale one edge of a ring takes: fixed, or the vertex alpha raised to a power and fitted between two pairs of numbers.
+fn ring_edge(alpha: f32, how: vec4<f32>, fit: vec4<f32>) -> f32 {
+    if (how.y < 0.5) {
+        return how.x;
+    }
+    let low = clamp(fit.x, 0.0, 1.0);
+    let high = clamp(fit.y, 0.0, 1.0);
+    let shaped = pow(clamp(alpha, 0.0, 1.0), how.z);
+    let t = clamp((shaped - low) / max(high - low, 1e-5), 0.0, 1.0);
+    return mix(fit.z, fit.w, t);
+}
+
+// FX_Ring_CTRLs: the corners within a metre of the middle scaled by the inner edge and those at the rim by the outer,
+// across the ground only. The game's smoothstep at centre 0 and steepness 0.8 leaves the inner share as 1 - r^9.
+fn ring(corner: vec3<f32>, colour_alpha: f32, phase: f32) -> vec3<f32> {
+    var alpha = colour_alpha;
+    if (effect.ring[0].y > 0.5) {
+        let p = clamp(phase, 0.0, 1.0) * 7.0;
+        let k = i32(min(floor(p), 6.0));
+        let at = array<f32, 8>(effect.ring[5].x, effect.ring[5].y, effect.ring[5].z, effect.ring[5].w, effect.ring[6].x, effect.ring[6].y, effect.ring[6].z, effect.ring[6].w);
+        alpha = mix(at[k], at[k + 1], p - f32(k));
+    }
+    let r = clamp(length(corner.xy) * 0.01, 0.0, 1.0);
+    let inner = 1.0 - pow(r, 9.0);
+    let a = ring_edge(alpha, effect.ring[1], effect.ring[2]);
+    let b = 1.0 + ring_edge(alpha, effect.ring[3], effect.ring[4]);
+    let moved = mix(corner, corner * vec3<f32>(a, a, 1.0), inner);
+    return mix(moved, moved * vec3<f32>(b, b, 1.0), 1.0 - inner);
+}
+
 @vertex
 fn vs_main(
     @location(0) corner: vec3<f32>,
@@ -113,9 +149,14 @@ fn vs_main(
     @location(5) axis_x: vec3<f32>,
     @location(6) axis_y: vec3<f32>,
     @location(7) axis_z: vec3<f32>,
+    @location(9) phase: f32,
 ) -> EffectOut {
     var out: EffectOut;
-    let p = centre + corner.x * axis_x + corner.y * axis_y + corner.z * axis_z;
+    var at = corner;
+    if (effect.ring[0].x > 0.5) {
+        at = ring(corner, colour.a, phase);
+    }
+    let p = centre + at.x * axis_x + at.y * axis_y + at.z * axis_z;
     out.uv = uv;
     out.colour = colour;
     out.extra = extra;
@@ -261,8 +302,10 @@ fn linear_depth(d: f32) -> f32 {
 @fragment
 fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     // Derivatives first, while every pixel of the quad still runs.
-    let across = dpdx(in.uv);
-    let down = dpdy(in.uv);
+    // The coordinates every layer reads from, as UV_CTRLs scales and moves them.
+    let uv0 = in.uv * effect.uv_ctrl.xy + effect.uv_ctrl.zw;
+    let across = dpdx(uv0);
+    let down = dpdy(uv0);
     let world_dx = dpdx(in.world);
     let world_dy = dpdy(in.world);
 #ifdef LOW_RES
@@ -309,7 +352,7 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
             // MuddleTexFlipbook: read across as many strips as cells, tiled and scrolled, the red and green less a half.
             if (kind.x > 0.5) {
                 let strips = max(effect.offset_cells[i].z, 1.0);
-                let at = vec2<f32>(fract(in.uv.x * strips), in.uv.y) * effect.uv[i].xy + effect.uv[i].zw * time;
+                let at = vec2<f32>(fract(uv0.x * strips), uv0.y) * effect.uv[i].xy + effect.uv[i].zw * time;
                 let m = sample_layer(i32(how.w + 0.5), at, across * effect.uv[i].xy * strips, down * effect.uv[i].xy * strips);
                 shift += (m.rg - 0.5) * how.y;
             }
@@ -319,7 +362,7 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
         let angle = mix(turn.z, turn.w, seed2);
         let c = cos(angle);
         let s = sin(angle);
-        let d = in.uv + shift - 0.5;
+        let d = uv0 + shift - 0.5;
         var uv = vec2<f32>(c * d.x - s * d.y, s * d.x + c * d.y) + 0.5;
         uv = uv * effect.uv[i].xy + effect.uv[i].zw * time + placing.xy + turn.xy * (vec2<f32>(seed, seed2) * 2.0 - 1.0);
         if (distorts) {
@@ -338,7 +381,7 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
             moved = mix(mix((muddle - 0.5) * 2.0, muddle, reads.y), muddle - 1.0, reads.z) * reads.x;
             uv += vec2<f32>(moved);
         }
-        let local = in.uv + vec2<f32>(moved);
+        let local = select(in.uv, uv0, reads.w > 0.5) + vec2<f32>(moved);
         var value: vec4<f32>;
         let shape = i32(kind.y + 0.5);
         if (kind.x > 0.5) {
