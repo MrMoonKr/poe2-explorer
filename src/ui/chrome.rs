@@ -18,6 +18,7 @@ pub struct ChromeActions {
     pub open_settings: bool,
     pub open_home: bool,
     pub open_search: bool,
+    pub open_monsters: bool,
     pub open_patch: bool,
     pub open_diff: bool,
     pub export_data: bool,
@@ -39,6 +40,7 @@ impl ChromeActions {
             open_settings: false,
             open_home: false,
             open_search: false,
+            open_monsters: false,
             open_patch: false,
             open_diff: false,
             export_data: false,
@@ -473,6 +475,10 @@ impl AppChrome {
 
                         if Self::nav_button(ui, "Search").on_hover_text("Find text inside the game's files (Ctrl+Shift+F)").clicked() {
                             actions.open_search = true;
+                        }
+
+                        if Self::nav_button(ui, "Monsters").on_hover_text("Every monster variety, with its model and base numbers").clicked() {
+                            actions.open_monsters = true;
                         }
 
                         if Self::nav_button(ui, "Patch").clicked() {

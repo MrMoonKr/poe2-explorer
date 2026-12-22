@@ -39,6 +39,7 @@ pub mod mesh_preview;
 pub mod skinned_mesh_viewer;
 pub mod animated_object_viewer;
 pub mod hideout_viewer;
+pub mod monster_viewer;
 pub mod effects;
 
 fn load_icon() -> eframe::egui::IconData {

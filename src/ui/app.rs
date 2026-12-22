@@ -66,6 +66,8 @@ pub struct ExplorerApp {
     pub inspector_open: bool,
     pub command_palette: crate::ui::command_palette::CommandPalette,
     search_page: crate::ui::search_page::SearchPage,
+    /// Whether the Monsters page fills the centre.
+    monsters_open: bool,
     pub last_theme_dark: Option<bool>,
     pub last_applied_theme: Option<String>,
 }
@@ -188,6 +190,7 @@ impl ExplorerApp {
             inspector_open: true,
             command_palette: crate::ui::command_palette::CommandPalette::default(),
             search_page: crate::ui::search_page::SearchPage::default(),
+            monsters_open: false,
             last_theme_dark: Some(is_dark),
             last_applied_theme: Some(settings.theme.clone()),
         };
@@ -1361,11 +1364,12 @@ impl eframe::App for ExplorerApp {
             (true, _, _) => "Settings".to_string(),
             (false, true, _) => "Patch".to_string(),
             (false, false, true) => "Search".to_string(),
+            (false, false, false) if self.monsters_open => "Monsters".to_string(),
             (false, false, false) if on_home => "Home".to_string(),
             (false, false, false) => self.current_location_label(),
         };
         // A page has no file for the inspector to describe.
-        let on_page = on_home || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open();
+        let on_page = on_home || self.monsters_open || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open();
         // While a game is opening, the switch already shows the one that was asked for.
         let settled = is_loaded && !self.is_loading;
         let games = crate::ui::chrome::GameSwitch {
@@ -1427,6 +1431,15 @@ impl eframe::App for ExplorerApp {
         if self.table_export_window.show(ctx) {
             let options = self.table_export_window.options();
             self.start_data_export(options, crate::ui::data_export_window::ExportKind::Tables);
+        }
+        if chrome_actions.open_settings || chrome_actions.open_patch || chrome_actions.open_home || chrome_actions.open_search {
+            self.monsters_open = false;
+        }
+        if chrome_actions.open_monsters && is_loaded {
+            self.settings_window.close();
+            self.patch_page.close();
+            self.search_page.close();
+            self.monsters_open = true;
         }
         if chrome_actions.open_settings {
             self.patch_page.close();
@@ -1642,6 +1655,8 @@ impl eframe::App for ExplorerApp {
              } else if self.search_page.is_open() {
                  let sources = self.bundle_index.as_ref().map(|index| crate::ui::search_page::Sources { index, reader: self.reader.as_ref(), steam: self.content_view.steam_loader.as_ref() });
                  search_actions = self.search_page.show(ui, sources);
+             } else if let (true, Some(index)) = (self.monsters_open, self.bundle_index.clone()) {
+                 self.content_view.show_monsters(ui, self.reader.clone(), self.is_poe2, &index);
              } else if is_loaded && self.selected_file.is_none() {
                  let headline = self.patch_report.as_ref().map(|r| r.headline());
                  let source = self.settings.steam_path_for(open_game).or(self.settings.ggpk_path_for(open_game)).cloned().unwrap_or_default();
@@ -1738,6 +1753,7 @@ impl eframe::App for ExplorerApp {
         
         if let Some(selection) = self.content_view.selection_requested.take() {
             self.selected_file = Some(selection);
+            self.monsters_open = false;
         }
 
         if let Some(hash) = self.command_palette.show(ctx, self.bundle_index.as_ref()) {
@@ -1893,6 +1909,7 @@ impl eframe::App for ExplorerApp {
         if self.selected_file.is_some() && self.selected_file != selected_before {
             self.patch_page.close();
             self.search_page.close();
+            self.monsters_open = false;
         }
 
         handle_resize_zones(ctx);

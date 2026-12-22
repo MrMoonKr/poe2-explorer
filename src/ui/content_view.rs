@@ -80,6 +80,8 @@ pub struct ContentView {
     hideout_json_view: std::collections::HashSet<u64>,
     /// What monsters carry, read from the tables once for an index and game.
     carried: std::sync::Arc<std::sync::Mutex<Option<CarriedItems>>>,
+    /// The Monsters page: its catalog, filters and pick.
+    pub monsters: crate::ui::monster_viewer::MonsterPage,
     animation_state: HashMap<u64, crate::ui::animated_object_viewer::AnimationState>,
     /// Objects with a model that the user switched to the inspector.
     object_inspector: std::collections::HashSet<u64>,
@@ -209,6 +211,7 @@ impl Default for ContentView {
             scene_plays: HashMap::new(),
             hideout_json_view: std::collections::HashSet::new(),
             carried: Default::default(),
+            monsters: Default::default(),
             animation_state: HashMap::new(),
             object_inspector: std::collections::HashSet::new(),
             model_summary_view: std::collections::HashSet::new(),
@@ -2398,6 +2401,138 @@ impl ContentView {
         self.keep_animated_object(hash, AnimatedSlot::Loading(rx));
     }
 
+    /// The Monsters page: the list on the left, the picked variety's numbers on the right and its model between.
+    pub fn show_monsters(&mut self, ui: &mut egui::Ui, reader: Option<std::sync::Arc<GgpkReader>>, is_poe2: bool, index: &std::sync::Arc<crate::bundles::index::Index>) {
+        let Some(schema) = self.dat_viewer.schema.clone() else {
+            ui.label(egui::RichText::new("The table schema is not loaded yet.").weak());
+            return;
+        };
+        if self.monsters.needs_reading((std::sync::Arc::as_ptr(index) as usize, is_poe2)) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (index, steam, reader) = (index.clone(), self.steam_loader.clone(), reader.clone());
+            std::thread::spawn(move || {
+                let fetch = |p: &str| -> Option<Vec<u8>> {
+                    let fi = find_file_info_by_path(&index, p)?;
+                    extract_bundle_file_sync(fi, &index, reader.as_deref(), steam.as_ref())
+                };
+                // The list first, then again once each variety's mods, skills and spawns are read.
+                let mut catalog = match crate::monsters::Catalog::read(&fetch, &schema, is_poe2) {
+                    Ok(catalog) => catalog,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                if tx.send(Ok(catalog.clone())).is_err() {
+                    return;
+                }
+                if let Err(e) = catalog.read_details(&fetch, &schema, is_poe2) {
+                    catalog.details_problem = Some(e);
+                }
+                let _ = tx.send(Ok(catalog));
+            });
+            self.monsters.start(rx);
+        }
+        self.monsters.poll(ui.ctx());
+        match self.monsters.catalog() {
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Reading the monster tables").weak());
+                });
+                return;
+            }
+            Some(Err(e)) => {
+                ui.label(egui::RichText::new(e.clone()).color(egui::Color32::from_rgb(220, 120, 110)));
+                return;
+            }
+            Some(Ok(_)) => {}
+        }
+        self.monsters.list(ui);
+        let actions = self.monsters.details(ui);
+        let picked = self.monsters.picked().cloned();
+        if let (Some(action), Some(variety)) = (&actions.play, &picked) {
+            let hash = variety_hash(&variety.id);
+            let model = match self.animated_objects.iter().find(|(h, _)| *h == hash) {
+                Some((_, AnimatedSlot::Ready(Some(model)))) => Some(model.clone()),
+                _ => None,
+            };
+            self.monsters.played = Some(match model {
+                None => "The model is not ready yet.".to_string(),
+                Some(model) => match self.animation_state.entry(hash).or_default().play_action(&model, action) {
+                    Some((action, clip)) => format!("Playing {} as {}", action, clip),
+                    None => format!("The action files give {} no clip this model has", action.join(" or ")),
+                },
+            });
+        }
+        let opened = match picked {
+            None => {
+                ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Pick a monster from the list").weak()));
+                None
+            }
+            Some(variety) => self.show_variety_model(ui, &variety, reader.clone(), index),
+        };
+        if let Some((table, row)) = actions.open_row {
+            let found = crate::dat::relational::DAT_DIRS
+                .iter()
+                .find_map(|dir| find_file_info_by_path(index, &format!("{}{}{}", dir, table.to_ascii_lowercase(), crate::dat::relational::DAT_EXT)));
+            match found {
+                Some(fi) => {
+                    self.dat_viewer.pending_scroll_row = Some(row as u32);
+                    self.selection_requested = Some(crate::ui::app::FileSelection::BundleFile(fi.path_hash));
+                }
+                None => self.last_error = Some(format!("{} is not in the index", table)),
+            }
+        }
+        if let Some(path) = actions.open.or(opened) {
+            self.open_path(index, &path);
+        }
+    }
+
+    /// The variety's first object, holding what the variety holds and playing its own action files.
+    fn show_variety_model(&mut self, ui: &mut egui::Ui, variety: &crate::monsters::Variety, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<String> {
+        let Some(object) = variety.objects.first().map(String::clone) else {
+            ui.centered_and_justified(|ui| ui.label(egui::RichText::new("This variety names no object to draw").weak()));
+            return None;
+        };
+        let hash = variety_hash(&variety.id);
+        if !self.animated_objects.iter().any(|(h, _)| *h == hash) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (index, steam) = (index.clone(), self.steam_loader.clone());
+            let carried = crate::ui::animated_object_viewer::Carried { variety: Some(variety.id.clone()), items: variety.items.clone(), acts: variety.acts.clone() };
+            let (reader, object) = (reader.clone(), object.clone());
+            std::thread::spawn(move || {
+                let mut loader = |p: &str| -> Option<Vec<u8>> {
+                    let fi = find_file_info_by_path(&index, p)?;
+                    extract_bundle_file_sync(fi, &index, reader.as_deref(), steam.as_ref())
+                };
+                let _ = tx.send(crate::ui::animated_object_viewer::AnimatedObject::load_carrying(&object, Some(&carried), &mut loader).map(std::sync::Arc::new));
+            });
+            self.keep_animated_object(hash, AnimatedSlot::Loading(rx));
+        }
+        match self.animated_object(ui.ctx(), hash) {
+            (true, _) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new("Assembling the model").weak());
+                });
+                None
+            }
+            (false, None) => {
+                ui.centered_and_justified(|ui| ui.label(egui::RichText::new(format!("{} names no skeleton or mesh", object)).weak()));
+                None
+            }
+            (false, Some(model)) => {
+                let anim = self.animation_state.entry(hash).or_default();
+                let state = self.mesh_view_state.entry(hash).or_default();
+                let mut wanted = Vec::new();
+                let opened = crate::ui::animated_object_viewer::AnimatedObjectViewer::show(ui, hash, &model, anim, state, &self.mesh_textures.cache, &mut wanted);
+                self.ensure_mesh_textures(reader, index, wanted);
+                opened
+            }
+        }
+    }
+
     /// Starts building the hideout or tile at `path` off the UI thread, once.
     fn ensure_hideout(&mut self, hash: u64, path: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) {
         if self.hideouts.iter().any(|(h, _)| *h == hash) {
@@ -2991,6 +3126,14 @@ fn json_body(text: &str) -> Option<(String, serde_json::Value)> {
     let (header, body) = crate::parsers::utils::split_json_body(text)?;
     let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
     Some((header.join(" · "), value))
+}
+
+/// A key for a monster variety's model among the path hashes of opened files.
+fn variety_hash(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ("monster variety", id).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// What monsters carry, with the index (by address) and game it was read for.

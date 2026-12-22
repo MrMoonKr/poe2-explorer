@@ -35,6 +35,8 @@ pub struct AnimatedObject {
     pub variety: Option<String>,
     /// The box the model fills in the bind pose, with what it holds in place.
     rest: Option<([f32; 3], [f32; 3])>,
+    /// Each action its action files name (`Melee`, `SpellProjectile`), with the clips it plays.
+    pub actions: Vec<(String, Vec<String>)>,
 }
 
 /// What the monster varieties drawn with an object say about it.
@@ -303,24 +305,10 @@ pub fn carried_items(source: &dyn crate::dat::relational::FileSource, schema: &c
     if varieties.fit.is_broken() || visuals.fit.is_broken() {
         return HashMap::new();
     }
-    // The second file is the item as it is held; the first is how it lies on the ground.
-    let file = |k: usize| visuals.row(k).and_then(|r| [r.str("AOFile2"), r.str("AOFile")].into_iter().find(|f| !f.is_empty()).map(str::to_string));
-    let slots: [(&'static str, [&str; 2], &str, bool); 4] = [
-        ("main hand", ["Weapon1_ItemVisualIdentity", "Weapon1_ItemVisualIdentityKeys"], "R_Weapon", true),
-        ("off hand", ["Weapon2_ItemVisualIdentity", "Weapon2_ItemVisualIdentityKeys"], "L_Weapon", true),
-        ("back", ["Back_ItemVisualIdentity", "Back_ItemVisualIdentityKey"], "Back", false),
-        ("helmet", ["Helmet_ItemVisualIdentity", "Helmet_ItemVisualIdentityKey"], "Head_Attachment", false),
-    ];
-    let columns: Vec<_> = slots.iter().filter_map(|(role, names, socket, list)| varieties.pick(names).map(|c| (*role, c, *socket, *list))).collect();
+    let reader = crate::monsters::ItemReader::new(&varieties, &visuals);
     let mut out: HashMap<String, Carried> = HashMap::new();
     for row in varieties.rows() {
-        let items: Vec<(&'static str, String, String)> = columns
-            .iter()
-            .filter_map(|(role, column, socket, list)| {
-                let key = if *list { row.list_keys(column).first().copied() } else { row.key(column) };
-                key.and_then(file).map(|f| (*role, socket.to_string(), f))
-            })
-            .collect();
+        let items = reader.items(row);
         let acts = row.list_str("ACTFiles");
         if items.is_empty() && acts.is_empty() {
             continue;
@@ -393,13 +381,19 @@ const MAX_TIMELINE_RIGS: usize = 24;
 /// The clips the object plays with a timeline, each with its timeline, from the action files of its monster varieties, else from the `.act` beside it of the same name.
 ///
 /// A clip the object's own skeleton lacks is taken from the skeleton the timeline names, the same rig with the clips that go with it.
-fn timelines(path: &str, carried: Option<&Carried>, skeleton: &mut Skeleton, sources: &mut Vec<Source>, loader: &mut Loader<'_>) -> Vec<(String, std::sync::Arc<Timeline>)> {
+/// The action files that say what the object at `path` plays: its monster varieties', else the `.act` beside it of the same name.
+fn action_files(path: &str, carried: Option<&Carried>) -> Vec<String> {
     let mut acts: Vec<String> = carried.map(|c| c.acts.clone()).unwrap_or_default();
     if acts.is_empty() {
         if let Some((stem, _)) = path.rsplit_once('.') {
             acts.push(format!("{}.act", stem));
         }
     }
+    acts
+}
+
+fn timelines(path: &str, carried: Option<&Carried>, skeleton: &mut Skeleton, sources: &mut Vec<Source>, loader: &mut Loader<'_>) -> Vec<(String, std::sync::Arc<Timeline>)> {
+    let acts = action_files(path, carried);
     let named = crate::ui::effects::timeline::clips_with_timelines(&acts, loader);
     let has = |skeleton: &Skeleton, pattern: &str| skeleton.clips.iter().any(|c| crate::ui::effects::matches(pattern, &c.name));
     let mut read: Vec<(String, Option<std::sync::Arc<Timeline>>)> = Vec::new();
@@ -506,14 +500,15 @@ impl AnimatedObject {
             (Some(m), _) => Some((m.min, m.max)),
             _ => None,
         };
-        Some(Self { sources, skeleton, stand_in, mesh, hidden: (recipe.hide, hidden), links, effects, variety: carried.and_then(|c| c.variety.clone()), rest })
+        let actions = if skeleton.is_some() { crate::ui::effects::timeline::action_clips(&action_files(path, carried), loader) } else { Vec::new() };
+        Some(Self { sources, skeleton, stand_in, mesh, hidden: (recipe.hide, hidden), links, effects, variety: carried.and_then(|c| c.variety.clone()), rest, actions })
     }
 
     /// A bare skeleton, played on its bones.
     pub fn from_skeleton(path: &str, ast: &crate::parsers::model::ast::AstFile) -> Self {
         let skeleton = Skeleton::from_ast(ast);
         let links = bone_links(&skeleton);
-        Self { sources: vec![Source { role: "skeleton", path: path.to_string(), problem: None }], skeleton: Some(skeleton), stand_in: false, mesh: None, hidden: (Vec::new(), 0), links, effects: None, variety: None, rest: None }
+        Self { sources: vec![Source { role: "skeleton", path: path.to_string(), problem: None }], skeleton: Some(skeleton), stand_in: false, mesh: None, hidden: (Vec::new(), 0), links, effects: None, variety: None, rest: None, actions: Vec::new() }
     }
 }
 
@@ -570,6 +565,20 @@ impl Default for AnimationState {
 }
 
 impl AnimationState {
+    /// Plays from its start the first of the object's clips that the first of the actions it can plays, and says which action and clip; `None` when the action files name no such clip or the skeleton has none of them.
+    pub fn play_action(&mut self, object: &AnimatedObject, actions: &[String]) -> Option<(String, String)> {
+        let skeleton = object.skeleton.as_ref()?;
+        let (action, clip) = actions.iter().find_map(|action| {
+            let (_, patterns) = object.actions.iter().find(|(a, _)| a.eq_ignore_ascii_case(action))?;
+            let clip = patterns.iter().find_map(|p| skeleton.clips.iter().position(|c| c.base.is_none() && crate::ui::effects::matches(p, &c.name)))?;
+            Some((action.clone(), clip))
+        })?;
+        self.picked = true;
+        self.pick(Some(clip));
+        self.playing = true;
+        Some((action, skeleton.clips[clip].name.clone()))
+    }
+
     fn pick(&mut self, clip: Option<usize>) {
         self.clip = clip;
         self.time = 0.0;

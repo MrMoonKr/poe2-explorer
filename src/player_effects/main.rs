@@ -26,6 +26,8 @@ pub mod export;
 mod ggpk;
 #[path = "../locale_export.rs"]
 mod locale_export;
+#[path = "../monsters/mod.rs"]
+pub mod monsters;
 #[path = "../ooz/mod.rs"]
 mod ooz;
 #[path = "../parsers/mod.rs"]

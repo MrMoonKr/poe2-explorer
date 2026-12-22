@@ -135,6 +135,17 @@
             "preLaunchTask": "cargo test build (debug)"
         },
         {
+            "name": "Rust: test Monsters (debug)",
+            "type": "cppvsdbg",
+            "request": "launch",
+            "program": "${workspaceFolder}/target/debug/ggpk-explorer-tests.exe",
+            "args": ["${input:monstersTest}", "--include-ignored", "--nocapture", "--test-threads=1"],
+            "cwd": "${workspaceFolder}",
+            "environment": [{ "name": "RUST_BACKTRACE", "value": "1" }],
+            "console": "integratedTerminal",
+            "preLaunchTask": "cargo test build (debug)"
+        },
+        {
             "name": "Rust: CLI export-data --ls (Steam, debug)",
             "type": "cppvsdbg",
             "request": "launch",
@@ -182,6 +193,13 @@
             "description": "Player Effects test (a name filter; the real_data ones read the installed game)",
             "options": ["scenes_real_data", "a_projectile_model_flies_real_data", "projectile_models_point_along_minus_y_real_data", "projectile::", "actions::", "weapons::", "marks::"],
             "default": "scenes_real_data"
+        },
+        {
+            "id": "monstersTest",
+            "type": "pickString",
+            "description": "Monsters test (a name filter; the real_data ones read the installed game, monster_skills_play_real_data takes about 3 minutes in release and longer in debug)",
+            "options": ["monsters_real_data", "monster_skills_play_real_data", "monsters::", "monster_viewer::", "actions_name_their_clips"],
+            "default": "monsters_real_data"
         },
         {
             "id": "lsPrefix",

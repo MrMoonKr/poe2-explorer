@@ -222,6 +222,56 @@ pub fn clips_with_timelines(acts: &[String], loader: &mut Loader<'_>) -> Vec<(St
     out
 }
 
+/// Each action the action files `acts` and their parents name (`Melee`, `SpellProjectile`), with the clips it plays, which may hold `*`.
+/// The first a file names holds, each file before its parents; an action given as `@Other` plays what `Other` does.
+pub fn action_clips(acts: &[String], loader: &mut Loader<'_>) -> Vec<(String, Vec<String>)> {
+    let mut raw: Vec<(String, String)> = Vec::new();
+    for act in acts {
+        let own = !is_players(act);
+        for (path, doc) in chain(&links::normalize(act), loader).iter().rev() {
+            if own && is_players(path) {
+                continue;
+            }
+            for component in &doc.components {
+                named_actions(component, &mut raw);
+            }
+        }
+    }
+    let clips_of = |value: &str| -> Vec<String> {
+        // A lone quoted value comes without its quotes; one with a timeline keeps them.
+        let list = match words(value).first() {
+            Some((_, first)) => first.to_string(),
+            None => return Vec::new(),
+        };
+        list.split(',').filter_map(|c| c.split(|c: char| c.is_whitespace() || c == ':').find(|w| !w.is_empty())).map(str::to_string).collect()
+    };
+    let find = |name: &str| raw.iter().find(|(a, _)| a.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
+    raw.iter()
+        .map(|(action, value)| {
+            let mut value = value.as_str();
+            for _ in 0..MAX_VIEWS {
+                match value.trim().strip_prefix('@').and_then(|other| find(other.trim_matches(|c: char| c == '"' || c == ';' || c.is_whitespace()))) {
+                    Some(next) => value = next,
+                    None => break,
+                }
+            }
+            (action.clone(), if value.trim().starts_with('@') { Vec::new() } else { clips_of(value) })
+        })
+        .collect()
+}
+
+fn named_actions(component: &Component, out: &mut Vec<(String, String)>) {
+    for prop in &component.props {
+        let starts_upper = prop.key.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        if starts_upper && !out.iter().any(|(a, _)| a.eq_ignore_ascii_case(&prop.key)) {
+            out.push((prop.key.clone(), prop.value.clone()));
+        }
+    }
+    for child in &component.children {
+        named_actions(child, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +283,19 @@ mod tests {
         assert_eq!(action(r#""idle_01""#), None);
         let run = "\"\n\t\twalk_*_01\n\t\t\t: speed = 222\n\t\t\t: max_speed = 275,\n\t\tjog_*_01\n\t\t\t: speed = 333.\n\t\" timeline \"M/b.atl\" tag Base;";
         assert_eq!(action(run).map(|a| a.0), Some(vec!["walk_*_01".to_string(), "jog_*_01".to_string()]));
+    }
+
+    #[test]
+    fn actions_name_their_clips_and_follow_aliases() {
+        let act = "animated_object \"M/a.ao\"\n{\n\tmovement_speed 97.82\n\tIdle = \"idle_01\";\n\tMelee = \"attack_01, attack_02\" timeline \"M/t.atl\";\n\tTaunt = \"@Idle\";\n\tDeathLeft = \"@Nothing\";\n}\n";
+        let mut loader = |p: &str| (p == "M/a.act").then(|| act.as_bytes().to_vec());
+        let clips = action_clips(&["M/a.act".to_string()], &mut loader);
+        let of = |name: &str| clips.iter().find(|(a, _)| a == name).map(|(_, c)| c.clone());
+        assert_eq!(of("Idle"), Some(vec!["idle_01".to_string()]));
+        assert_eq!(of("Melee"), Some(vec!["attack_01".to_string(), "attack_02".to_string()]));
+        assert_eq!(of("Taunt"), Some(vec!["idle_01".to_string()]));
+        assert_eq!(of("DeathLeft"), Some(Vec::new()));
+        assert_eq!(of("movement_speed"), None);
     }
 
     #[test]
