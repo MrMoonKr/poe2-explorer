@@ -588,7 +588,7 @@ pub fn frame_without(effects: &Effects, skeleton: &Skeleton, clock: &Clock, pose
                     colour: times(colour, life_colour),
                     fade,
                     seed,
-                    cell: look.flipbook.map_or(cell, |fl| (f * fl[0] * fl[1]).floor().min(fl[0] * fl[1] - 1.0)),
+                    cell: look.flipbook.map_or(cell, |fl| super::look::flipbook_cell(look.flipbook_play, fl[0] * fl[1], f, now as f32, seed)),
                     face: e.face,
                     mesh: mesh.map(|(m, turned)| (m, turned.map(|row| std::array::from_fn(|j| row[j] * k[j])))),
                     start: add(at, look.lift),

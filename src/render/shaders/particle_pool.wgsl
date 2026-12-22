@@ -25,6 +25,7 @@ struct Record {
     tag: vec4<f32>,
     // The rows its model is turned by; turn_x.w its custom flags (bit n the engine's CustomFlag<n>), a whole number.
     turn_x: vec4<f32>,
+    // turn_y.w how the look's flipbook plays, as `effects::look::flipbook_cell` reads it.
     turn_y: vec4<f32>,
     turn_z: vec4<f32>,
     // What its dice gave, for one that moves with its bones: x how far along the bones it starts, y how far out,
@@ -39,6 +40,21 @@ struct Record {
     strays: vec4<f32>,
     // xyz its velocity in the first bone's frame.
     local: vec4<f32>,
+}
+
+// The cell of a flipbook of `count` cells, by `play`: 0 once over life, above 0 that many times over life, looping, below 0
+// by the clock from a start the seed picks. As `effects::look::flipbook_cell`.
+fn flipbook_cell(play: f32, count: f32, f: f32, now: f32, seed: f32) -> f32 {
+    let n = max(count, 1.0);
+    if (play > 0.0) {
+        let k = floor(f * play * n);
+        return k - floor(k / n) * n;
+    }
+    if (play < 0.0) {
+        let k = floor((now * -play + seed) * n);
+        return k - floor(k / n) * n;
+    }
+    return clamp(floor(f * n), 0.0, n - 1.0);
 }
 
 struct State {
@@ -375,7 +391,7 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     var cell = -1.0;
     if (r.cells.y > 0.0) {
-        cell = min(floor(f * r.cells.y), r.cells.y - 1.0);
+        cell = flipbook_cell(r.turn_y.w, r.cells.y, f, now, r.shape.z);
     } else if (r.cells.x > 0.0) {
         cell = floor(f * r.cells.x);
     }

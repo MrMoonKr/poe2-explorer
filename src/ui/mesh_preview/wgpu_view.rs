@@ -3666,7 +3666,9 @@ mod tests {
         if !device_flies(&state) {
             return;
         }
-        crate::ui::effects::graph::ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        // `CONE_GRAPHS=0` draws the materials as the explorer does, from what it reads of their modules, uncompiled.
+        let compiled = std::env::var("CONE_GRAPHS").map_or(true, |v| v != "0");
+        crate::ui::effects::graph::ENABLED.store(compiled, std::sync::atomic::Ordering::Relaxed);
         let (reader, steam, index) = crate::parsers::real_install();
         let mut loader = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
         let pet = std::env::var("CONE_PET").unwrap_or_else(|_| "Metadata/Effects/Spells/spell_surges/FX/surgeWave_Fire_01.pet".to_string());

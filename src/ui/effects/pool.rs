@@ -370,7 +370,7 @@ impl Pool {
                             rate, flipbook, e.card, run as f32,
                             f32::from_bits(self.generation), stretches, e.locked as u8 as f32, e.lock_flags as f32,
                             x[0], x[1], x[2], custom_flags(e, k as u32) as f32,
-                            y[0], y[1], y[2], 0.0,
+                            y[0], y[1], y[2], look.flipbook_play,
                             z[0], z[1], z[2], 0.0,
                             r.along, r.radius, r.speed, r.local.is_some() as u8 as f32,
                             r.side[0], r.side[1], r.side[2], 0.0,

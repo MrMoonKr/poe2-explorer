@@ -77,8 +77,11 @@ pub struct Look {
     pub lift: [f32; 3],
     /// The edge of a trail fades, from its width mask.
     pub soft_edge: bool,
-    /// A flipbook that plays once over each particle's life, its cells across and down.
+    /// A flipbook that plays over each particle's life, its cells across and down.
     pub flipbook: Option<[f32; 2]>,
+    /// How the flipbook plays, as `flipbook_cell` reads it: 0 once over life, above 0 that many times over life, looping,
+    /// below 0 by the clock, that many times a second.
+    pub flipbook_play: f32,
     /// What the colour is multiplied by.
     pub tint: [f32; 3],
     /// Alpha is also taken from how bright the colour is.
@@ -127,6 +130,7 @@ impl Default for Look {
             lift: [0.0; 3],
             soft_edge: false,
             flipbook: None,
+            flipbook_play: 0.0,
             tint: [1.0; 3],
             luminance_alpha: false,
             standing: false,
@@ -232,6 +236,20 @@ fn smooth_step(x: f32, centre: f32, steepness: f32) -> f32 {
 }
 
 /// The game's `Vibrance`: a smoothstep raised to one over each colour channel, so the weakest channels fall away first.
+/// The cell of a flipbook of `count` cells a particle `f` through its life shows at `now`, with its `seed` from 0 to 1, by
+/// `play` (`Look::flipbook_play`): once over life (SampleFlipbookOnce2), `play` times over life looping
+/// (SampleFlipbookLooping2), or by the clock from a start the seed picks. `particle_pool.wgsl` picks it the same way.
+pub fn flipbook_cell(play: f32, count: f32, f: f32, now: f32, seed: f32) -> f32 {
+    let count = count.max(1.0);
+    if play > 0.0 {
+        (f * play * count).floor().rem_euclid(count)
+    } else if play < 0.0 {
+        ((now * -play + seed) * count).floor().rem_euclid(count)
+    } else {
+        (f * count).floor().clamp(0.0, count - 1.0)
+    }
+}
+
 fn vibrance(value: f32, colour: [f32; 3]) -> [f32; 3] {
     let v = value.clamp(0.0, 1.0);
     let s = (3.0 * v * v - 2.0 * v * v * v).clamp(0.0, 1.0);
@@ -251,6 +269,12 @@ pub struct Graphs {
     defaults: HashMap<String, Graph>,
 }
 
+/// A parameter's values by name: the first by the parameter's own, each after it (a fragment's further uniforms, such as a
+/// sampled texture's size) by the name and `#1`, `#2`, ...
+fn each_value<'a>(name: &'a str, list: &'a [Value]) -> impl Iterator<Item = (String, Value)> + 'a {
+    list.iter().enumerate().map(move |(i, v)| (if i == 0 { name.to_string() } else { format!("{name}#{i}") }, v.clone()))
+}
+
 pub fn read_json(path: &str, loader: &mut Loader<'_>) -> Option<Value> {
     let text = crate::parsers::utils::decode_text_lossy(&loader(path)?);
     let (_, body) = crate::parsers::utils::split_json_body(&text)?;
@@ -262,7 +286,7 @@ impl Graphs {
         self.defaults.entry(graph.to_ascii_lowercase()).or_insert_with(|| {
             let doc = read_json(graph, loader);
             let nodes = doc.as_ref().and_then(|d| d.get("nodes")).and_then(Value::as_array);
-            let params = nodes.into_iter().flatten().filter_map(|n| Some((n.get("custom_parameter")?.as_str()?.to_string(), n.pointer("/parameters/0")?.clone()))).collect();
+            let params = nodes.into_iter().flatten().filter_map(|n| Some((n.get("custom_parameter")?.as_str()?, n.get("parameters")?.as_array()?))).flat_map(|(name, list)| each_value(name, list)).collect();
             let blend = doc.as_ref().and_then(|d| d.get("overriden_blend_mode")).and_then(Value::as_str).map(str::to_string);
             let unlit = doc.as_ref().and_then(|d| d.get("lighting_disabled")).and_then(Value::as_bool).unwrap_or(false);
             Graph { params, blend, unlit }
@@ -279,7 +303,14 @@ impl Graphs {
                 let graph = self.defaults(parent, loader);
                 let (mut params, blend, unlit) = (graph.params.clone(), graph.blend.clone(), graph.unlit);
                 for custom in g.get("custom_parameters").and_then(Value::as_array).into_iter().flatten() {
-                    let (Some(name), Some(own)) = (custom.get("name").and_then(Value::as_str), custom.pointer("/parameters/0")) else { continue };
+                    let (Some(name), Some(list)) = (custom.get("name").and_then(Value::as_str), custom.get("parameters").and_then(Value::as_array)) else { continue };
+                    // A fragment's uniforms after the first, by `name#1`, `name#2`, ...
+                    for (extra, own) in each_value(name, list).skip(1) {
+                        if !own.as_object().is_some_and(|o| o.is_empty()) {
+                            params.insert(extra, own);
+                        }
+                    }
+                    let Some(own) = list.first() else { continue };
                     // A parameter written as `{}` was left at zero, except a curve, which the file then does not carry.
                     let curve_default = params.get(name).is_some_and(|d| d.get("points").is_some() || d.get("A").is_some());
                     if own.as_object().is_some_and(|o| o.is_empty()) && curve_default {
@@ -364,6 +395,8 @@ impl Look {
         let (mut blur, mut shimmering, mut shimmer) = (None, false, 1.0);
         // How far the material's coordinates move a second before any layer reads them (`Scroll_UVs`).
         let mut uv_scroll = [0.0f32; 2];
+        // The grid a UV_Flipbook cuts the coordinates into, a cell to each particle.
+        let mut uv_cells: Option<[f32; 2]> = None;
         for (at, g) in instances.iter().enumerate() {
             if g.unlit {
                 look.lit = false;
@@ -520,6 +553,81 @@ impl Look {
                     }
                     layers.push(Layer { texture: Some(texture), target: BOTH, frames, ..Layer::plain() });
                 }
+                // Flipbooks the game plays once over life or loops: their colour into albedo (and, where the module says so,
+                // their alpha into alpha), the frame by the particle's age unless each particle picks its own.
+                "basic_flipbookpbr" | "basic_flipbooksmoke" | "basic_flipbookloop" | "basic_flipbooklooppbr" | "basic_flipbooklooppbr_trunk" => {
+                    let (texture, size, speed) = match g.name.as_str() {
+                        "basic_flipbookpbr" => ("00. Flipbook Albedo", "04. Number of Frames X & Y", ""),
+                        "basic_flipbooksmoke" => ("00. Flipbook Albedo", "03. Number of Frames X & Y", ""),
+                        "basic_flipbookloop" => ("00. Looping Flipbook Texture", "01. Number of Frames X & Y", "02. Animation Speed & Curve"),
+                        _ => ("00. Looping Flipbook Albedo", "04. Number of Frames X & Y", "05. Animation Speed & Curve"),
+                    };
+                    let Some(map) = g.texture(texture) else { continue };
+                    let frames = if g.has(size) { g.floats::<2>(size).map(|f| f.max(1.0)) } else { [16.0; 2] };
+                    if g.float("- Random Frame per Particle") == 0.0 {
+                        look.flipbook = Some(frames);
+                        look.flipbook_play = if speed.is_empty() {
+                            0.0
+                        } else if g.float("- Fixed Animation") != 0.0 {
+                            // By the clock, the fixed speed's plays a second.
+                            -(if g.has("- Fixed Animation Speed") { g.float("- Fixed Animation Speed") } else { 1.0 }).abs().max(1e-3)
+                        } else {
+                            (if g.has(speed) { g.floats::<2>(speed)[0] } else { 1.0 }).abs().max(1e-3)
+                        };
+                    }
+                    let both = g.name.starts_with("basic_flipbooklooppbr") && g.float("00. Use_FlipbookAlbedoAlpha") != 0.0;
+                    layers.push(Layer { texture: Some(map), srgb: g.srgb(texture), channel: 0, target: if both { BOTH } else { 0 }, op: 3, frames, ..Layer::plain() });
+                }
+                // A flipbook each particle picks one cell of, its colour and alpha both read.
+                "flipbookrandompick_basic" | "flipbookrandompick_dielectricspecglossbn" => {
+                    let texture = if g.name == "flipbookrandompick_basic" { "base_color_texture" } else { "AlbedoTransparency_TEX" };
+                    let Some(map) = g.texture(texture) else { continue };
+                    let n = if g.has("Flipbook_Size(XY)") { g.float("Flipbook_Size(XY)").max(1.0) } else { 2.0 };
+                    layers.push(Layer { texture: Some(map), srgb: g.srgb(texture), target: BOTH, frames: [n, n], ..Layer::plain() });
+                }
+                // A flame baked into a square flipbook (SIM_Fire_TexInit, SIM_Fire_Loop_TexInit): its density in blue and
+                // its cover in alpha, the alpha their product; no albedo, and a glow of the cover through the hue. The
+                // first plays once over life, the loop by the clock from a start each particle picks.
+                "sim_fire_texinit" | "sim_fire_loop_texinit" => {
+                    let Some(map) = g.texture("02.MVDensity_Tex") else { continue };
+                    let n = if g.has("01.FlipbookSize(X,Y)") { g.float("01.FlipbookSize(X,Y)").max(1.0) } else { 8.0 };
+                    let frames = [n, n];
+                    look.flipbook = Some(frames);
+                    look.flipbook_play = if g.name == "sim_fire_texinit" { 0.0 } else { -(if g.has("Time Multi") { g.float("Time Multi") } else { 1.0 }).abs().max(1e-3) };
+                    layers.push(Layer { texture: Some(map.clone()), channel: 4, target: 1, frames, ..Layer::plain() });
+                    layers.push(Layer { texture: Some(map), channel: 3, target: 1, op: 2, frames, ..Layer::plain() });
+                    let hue = if g.has("03.Hue") { g.floats::<3>("03.Hue") } else { [1.0, 0.35, 0.1] };
+                    let boost = if g.has("04.RGB Channel Boost") { g.floats::<3>("04.RGB Channel Boost") } else { [1.0; 3] };
+                    let range = if g.has("06.Range") { g.float("06.Range") } else { 1.0 };
+                    let multi = if g.has("05.Emissive_Multi") { g.float("05.Emissive_Multi") } else { 1.0 };
+                    look.ramp_from_alpha = true;
+                    look.ramp = Some(std::array::from_fn(|i| {
+                        let glow = vibrance(i as f32 / (RAMP - 1) as f32 * range, hue);
+                        std::array::from_fn(|k| glow[k] * boost[k] * multi)
+                    }));
+                }
+                // The old flipbook (FlipbookVtx): every texture's coordinates cut into a strip of cells across, stepped by the
+                // clock at its speed in cells a second from where each particle's offset starts it.
+                "flipbookold" => {
+                    let n = match g.uint("flipbook_params") {
+                        0 => 4.0,
+                        n => n as f32,
+                    };
+                    let speed = if g.has("flipbook_params#1") { g.float("flipbook_params#1") } else { 2.0 };
+                    uv_cells = Some([n, 1.0]);
+                    look.flipbook = Some([n, 1.0]);
+                    look.flipbook_play = -(speed / n).abs().max(1e-3);
+                }
+                // A flipbook stepped by the particle's alpha (SampleFlipbook), which mostly fades over its life: played once
+                // over life here, its colour and alpha both read.
+                "flipbookfromalpha" => {
+                    let Some(map) = g.texture("Flipbook_tex") else { continue };
+                    let frames = if g.has("Flipbook_tex#2") { g.floats::<2>("Flipbook_tex#2").map(|f| f.round().max(1.0)) } else { [4.0; 2] };
+                    look.flipbook = Some(frames);
+                    layers.push(Layer { texture: Some(map), srgb: g.srgb("Flipbook_tex"), target: BOTH, frames, ..Layer::plain() });
+                }
+                // Each particle reads one cell of a grid of the texture coordinates, for every texture the material reads.
+                "uv_flipbook" => uv_cells = Some(if g.has("Flipbook Size") { g.floats::<2>("Flipbook Size").map(|f| f.round().max(1.0)) } else { [2.0; 2] }),
                 // A smoke simulation baked into a square flipbook (SIM_Smoke, SIM_Smoke2): each cell holds the normal in red
                 // and green, the smoke's density in blue and its cover in alpha. SampleFlipbookOnce2 plays it once over
                 // the particle's life; the main colour is the light it lets through (the SSS colour) times the density.
@@ -680,6 +788,10 @@ impl Look {
         // The coordinates every texture is read at moved, so each layer's own tiling scales the move.
         for layer in layers.iter_mut().filter(|l| l.texture.is_some()) {
             layer.scroll = std::array::from_fn(|i| layer.scroll[i] + uv_scroll[i] * layer.tiling[i]);
+            // Set up before any texture is read, the grid holds for each one that is not a flipbook of its own.
+            if let Some(cells) = uv_cells.filter(|_| layer.frames == [1.0; 2]) {
+                layer.frames = cells;
+            }
         }
         let mut textures = 0;
         look.layers = layers
@@ -876,6 +988,97 @@ mod tests {
         assert!(look.ramp_from_alpha && ramp[RAMP - 1][2] > 20.0 && ramp[RAMP - 1][2] > ramp[RAMP - 1][0] * 5.0, "{:?}", ramp[RAMP - 1]);
     }
 
+    /// A flipbook plays once over life and holds its last cell, loops a number of times over life, or runs by the clock
+    /// from where each particle's seed starts it.
+    #[test]
+    fn flipbooks_play_once_loop_or_run_by_the_clock() {
+        let cells = |play: f32, f: f32, now: f32, seed: f32| flipbook_cell(play, 4.0, f, now, seed);
+        assert_eq!([0.0, 0.3, 0.99, 1.0].map(|f| cells(0.0, f, 0.0, 0.0)), [0.0, 1.0, 3.0, 3.0]);
+        assert_eq!([0.0, 0.3, 0.5, 0.8].map(|f| cells(2.0, f, 0.0, 0.0)), [0.0, 2.0, 0.0, 2.0]);
+        assert_eq!([0.0, 0.25, 0.5, 1.0].map(|now| cells(-1.0, 0.0, now, 0.0)), [0.0, 1.0, 2.0, 0.0]);
+        assert_eq!(cells(-1.0, 0.0, 0.0, 0.5), 2.0, "the seed starts each particle elsewhere");
+        assert_eq!(cells(-1.0, 0.0, 0.0, 0.0), cells(-1.0, 0.9, 0.0, 0.0), "by the clock the particle's age does not count");
+    }
+
+    /// The flipbook samplers the game plays by age or loops read their sheet as one, a cell at a time.
+    #[test]
+    fn looping_and_pbr_flipbooks_play_their_cells() {
+        let pbr = Look::from_instances(&[instance("basic_flipbookpbr", r#"{"00. Flipbook Albedo": {"path": "Art/a.dds"}, "04. Number of Frames X & Y": {"value": [8.0, 4.0]}}"#)]);
+        assert_eq!((pbr.flipbook, pbr.flipbook_play, pbr.layers[0].frames, pbr.layers[0].target), (Some([8.0, 4.0]), 0.0, [8.0, 4.0], 0));
+        let looping = Look::from_instances(&[instance("basic_flipbookloop", r#"{"00. Looping Flipbook Texture": {"path": "Art/a.dds"}, "01. Number of Frames X & Y": {"value": [4.0, 4.0]}, "02. Animation Speed & Curve": {"value": [3.0, 1.0]}}"#)]);
+        assert_eq!((looping.flipbook, looping.flipbook_play), (Some([4.0, 4.0]), 3.0));
+        let fixed = Look::from_instances(&[instance("basic_flipbookloop", r#"{"00. Looping Flipbook Texture": {"path": "Art/a.dds"}, "01. Number of Frames X & Y": {"value": [4.0, 4.0]}, "- Fixed Animation": {"value": true}, "- Fixed Animation Speed": {"value": 0.5}}"#)]);
+        assert_eq!(fixed.flipbook_play, -0.5, "a fixed animation runs by the clock");
+        let alpha = Look::from_instances(&[instance("basic_flipbooklooppbr", r#"{"00. Looping Flipbook Albedo": {"path": "Art/a.dds"}, "04. Number of Frames X & Y": {"value": [4.0, 4.0]}, "00. Use_FlipbookAlbedoAlpha": {"value": true}}"#)]);
+        assert_eq!(alpha.layers[0].target, BOTH);
+        let random = Look::from_instances(&[instance("basic_flipbookloop", r#"{"00. Looping Flipbook Texture": {"path": "Art/a.dds"}, "01. Number of Frames X & Y": {"value": [4.0, 4.0]}, "- Random Frame per Particle": {"value": true}}"#)]);
+        assert_eq!((random.flipbook, random.layers[0].frames), (None, [4.0, 4.0]), "each particle picks its own cell");
+    }
+
+    /// Flipbooks each particle picks one cell of, and a UV grid that cuts every texture the material reads.
+    #[test]
+    fn a_picked_cell_and_a_uv_grid_read_one_cell_of_the_sheet() {
+        let picked = Look::from_instances(&[instance("flipbookrandompick_dielectricspecglossbn", r#"{"AlbedoTransparency_TEX": {"path": "Art/rocks.dds"}, "Flipbook_Size(XY)": {"value": 3.0}}"#)]);
+        assert_eq!((picked.flipbook, picked.layers[0].frames, picked.layers[0].target), (None, [3.0, 3.0], BOTH));
+        let basic = Look::from_instances(&[instance("flipbookrandompick_basic", r#"{"base_color_texture": {"path": "Art/leaf.dds"}}"#)]);
+        assert_eq!(basic.layers[0].frames, [2.0, 2.0], "the graph's own size, two a side");
+        let grid = Look::from_instances(&[
+            instance("uv_flipbook", r#"{"Flipbook Size": {"value": [4.0, 2.0]}}"#),
+            instance("trail_sampler", r#"{"00. Mask Texture ( GRAYSCALE )": {"path": "Art/b.dds"}}"#),
+            instance("basic_flipbook", r#"{"00. Flipbook Texture": {"path": "Art/c.dds"}, "01. Number of Frames X & Y": {"value": [8.0, 8.0]}}"#),
+        ]);
+        let framed: Vec<_> = grid.layers.iter().filter(|l| l.texture.is_some()).map(|l| (l.texture.clone().unwrap(), l.frames)).collect();
+        assert_eq!(framed, vec![("Art/b.dds".to_string(), [4.0, 2.0]), ("Art/c.dds".to_string(), [8.0, 8.0])]);
+        assert!(!grid.skipped.contains(&"uv_flipbook".to_string()));
+    }
+
+    /// A fragment's further uniforms (a sampled flipbook's size, the old flipbook's speed) are read by `name#1`, `name#2`,
+    /// from the material where it sets them and from the graph where it does not.
+    #[test]
+    fn a_fragments_later_uniforms_are_read_by_their_place() {
+        let graph = br#"{"nodes": [{"type": "SampleFlipbook", "index": 0, "custom_parameter": "Flipbook_tex", "parameters": [{"srgb": true}, {}, {"value": [4.0, 0.99]}]}], "links": []}"#.to_vec();
+        let mut loader = |p: &str| (p == "Metadata/G/FlipbookFromAlpha.fxgraph").then(|| graph.clone());
+        let material: Value = serde_json::from_str(r#"{"graphinstances": [{"parent": "Metadata/G/FlipbookFromAlpha.fxgraph", "custom_parameters": [{"name": "Flipbook_tex", "parameters": [{"path": "Art/static_7x7.dds", "srgb": true}, {}, {"value": [7.0, 7.0]}]}]}]}"#).unwrap();
+        let unset: Value = serde_json::from_str(r#"{"graphinstances": [{"parent": "Metadata/G/FlipbookFromAlpha.fxgraph", "custom_parameters": [{"name": "Flipbook_tex", "parameters": [{"path": "Art/static.dds"}]}]}]}"#).unwrap();
+        let mut graphs = Graphs::default();
+        let set = graphs.instances(&material, &mut loader);
+        assert_eq!((set[0].texture("Flipbook_tex").as_deref(), set[0].floats::<2>("Flipbook_tex#2")), (Some("Art/static_7x7.dds"), [7.0, 7.0]));
+        let look = Look::from_instances(&set);
+        assert_eq!((look.flipbook, look.layers[0].frames, look.layers[0].target), (Some([7.0, 7.0]), [7.0, 7.0], BOTH));
+        let from_graph = graphs.instances(&unset, &mut loader);
+        assert_eq!(from_graph[0].floats::<2>("Flipbook_tex#2"), [4.0, 0.99]);
+        assert_eq!(Look::from_instances(&from_graph).flipbook, Some([4.0, 1.0]));
+    }
+
+    /// The old flipbook cuts every texture into a strip across, stepped by the clock at its speed in cells a second.
+    #[test]
+    fn the_old_flipbook_steps_a_strip_by_the_clock() {
+        let old = Look::from_instances(&[
+            instance("flipbookold", r#"{"flipbook_params": {}, "flipbook_params#1": {"value": 8.0}}"#),
+            instance("trail_sampler", r#"{"00. Mask Texture ( GRAYSCALE )": {"path": "Art/bolts.dds"}}"#),
+        ]);
+        assert_eq!((old.flipbook, old.flipbook_play, old.layers[0].frames), (Some([4.0, 1.0]), -2.0, [4.0, 1.0]));
+        assert_eq!(flipbook_cell(old.flipbook_play, 4.0, 0.0, 0.125, 0.0), 1.0, "eight cells a second: the second cell an eighth in");
+        assert!(old.skipped.is_empty(), "{:?}", old.skipped);
+        // The smoke and trunk versions read as their families do.
+        let smoke = Look::from_instances(&[instance("basic_flipbooksmoke", r#"{"00. Flipbook Albedo": {"path": "Art/smoke.dds"}, "03. Number of Frames X & Y": {"value": [6.0, 6.0]}}"#)]);
+        assert_eq!((smoke.flipbook, smoke.flipbook_play), (Some([6.0, 6.0]), 0.0));
+        let trunk = Look::from_instances(&[instance("basic_flipbooklooppbr_trunk", r#"{"00. Looping Flipbook Albedo": {"path": "Art/swarm.dds"}, "04. Number of Frames X & Y": {"value": [4.0, 4.0]}, "05. Animation Speed & Curve": {"value": [2.0, 1.0]}}"#)]);
+        assert_eq!((trunk.flipbook, trunk.flipbook_play), (Some([4.0, 4.0]), 2.0));
+    }
+
+    /// A baked flame: cover times density for alpha, the cover through the hue for colour, once over life or by the clock.
+    #[test]
+    fn a_fire_simulation_glows_through_its_hue() {
+        let fire = Look::from_instances(&[instance("sim_fire_texinit", r#"{"02.MVDensity_Tex": {"path": "Art/flame_8X8.dds"}, "01.FlipbookSize(X,Y)": {"value": 8.0}, "03.Hue": {"value": [1.0, 0.35, 0.1]}}"#)]);
+        assert_eq!((fire.flipbook, fire.flipbook_play), (Some([8.0, 8.0]), 0.0));
+        assert_eq!(fire.layers.iter().map(|l| (l.channel, l.target, l.op)).collect::<Vec<_>>(), vec![(4, 1, 3), (3, 1, 2)]);
+        let ramp = fire.ramp.unwrap();
+        assert!(fire.ramp_from_alpha && ramp[0] == [0.0; 3] && ramp[RAMP - 1][0] > 0.99 && ramp[RAMP / 2][0] > ramp[RAMP / 2][2], "{:?}", ramp);
+        let looping = Look::from_instances(&[instance("sim_fire_loop_texinit", r#"{"02.MVDensity_Tex": {"path": "Art/flame.dds"}, "Time Multi": {"value": 2.0}}"#)]);
+        assert_eq!(looping.flipbook_play, -2.0);
+    }
+
     /// A baked smoke simulation is a square flipbook played once over life: its density is the colour, tinted by the
     /// light it lets through, and its last channel the alpha; never the whole sheet at once.
     #[test]
@@ -947,11 +1150,17 @@ mod survey {
         let mut graphs = Graphs { defaults: HashMap::new() };
         let (mut skipped, mut left, mut bends, mut chains, mut done, mut lit, mut darkened) = (HashMap::<String, usize>::new(), HashMap::<&str, usize>::new(), 0, 0, 0, 0, 0);
         let mut modules = HashMap::<String, usize>::new();
+        let find: Vec<String> = std::env::var("SURVEY_FIND").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+        let mut found = HashMap::<String, Vec<String>>::new();
         for path in &paths {
             let Some(doc) = read_json(path, &mut loader) else { continue };
             let instances = graphs.instances(&doc, &mut loader);
             for i in &instances {
                 *modules.entry(i.name.clone()).or_default() += 1;
+                // `SURVEY_FIND=a,b`: a few of the materials that use these modules, to look one up.
+                if find.contains(&i.name) && found.entry(i.name.clone()).or_default().len() < 3 {
+                    found.get_mut(&i.name).unwrap().push(path.clone());
+                }
             }
             let look = Look::from_instances(&instances);
             done += 1;
@@ -979,6 +1188,9 @@ mod survey {
         modules.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         for (name, n) in modules.iter().take(80) {
             println!("module {n:>6} {name}");
+        }
+        for (name, paths) in &found {
+            println!("found {name} in {paths:?}");
         }
         // Every module that plays a flipbook or a baked simulation, and whether this view reads it.
         for (name, n) in modules.iter().filter(|(name, _)| name.contains("flip") || name.starts_with("sim_")) {
