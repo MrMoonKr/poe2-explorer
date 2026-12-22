@@ -2,6 +2,7 @@
 // as the game's AddDiffuseEnvironmentLight and AddSpecularEnvironmentLight read them (shaders/renderer/lighting.ffx).
 // With no area around the picture, the preview's sky above and ground below stand in for the cubes.
 #include "frame"
+#include "lighting"
 #include "shadow_lookup"
 
 @group(0) @binding(3) var diffuse_cube: texture_cube<f32>;
@@ -53,6 +54,39 @@ fn reflected_light(reflected: vec3<f32>, normal: vec3<f32>, roughness: f32, dire
     return mix(sky_light(reflected), sky_light(normal), roughness);
 }
 
+// The glossiest the player's light treats a surface as.
+const PLAYER_GLOSS = 0.55;
+
+// The player's light on a surface at `world`: a point light that fades smoothly to nothing at its reach. It casts no shadow.
+fn player_lit(world: vec3<f32>, normal: vec3<f32>, view_dir: vec3<f32>, gloss: f32, specular: vec3<f32>) -> Lit {
+    var out: Lit;
+    out.diffuse = vec3<f32>(0.0);
+    out.specular = vec3<f32>(0.0);
+    let range = frame.player.w;
+    if (range <= 0.0) {
+        return out;
+    }
+    let to_light = frame.player.xyz - world;
+    let distance = length(to_light);
+    let fade = clamp(1.0 - (distance * distance) / (range * range), 0.0, 1.0);
+    if (fade <= 0.0) {
+        return out;
+    }
+    // It stands on the camera's side, so its highlight on a glossy surface faces the camera: from a light that small a mirror's
+    // highlight is a few pixels far too bright, which come and go as the model moves and flash through the bloom. Its highlight
+    // is drawn as if from a rougher surface.
+    return light_surface(to_light / max(distance, 1e-4), frame.player_light.rgb * fade * fade, normal, view_dir, min(gloss, PLAYER_GLOSS), specular);
+}
+
+// `lit` with the player's light added.
+fn with_player(lit: Lit, world: vec3<f32>, normal: vec3<f32>, view_dir: vec3<f32>, gloss: f32, specular: vec3<f32>) -> Lit {
+    let player = player_lit(world, normal, view_dir, gloss, specular);
+    var out: Lit;
+    out.diffuse = lit.diffuse + player.diffuse;
+    out.specular = lit.specular + player.specular;
+    return out;
+}
+
 // The diffuse light on a surface with no specular of its own (a particle, a decal): Lambert from the key light where its
 // shadow lets it through and from the fill, and the sky by the normal. `n` need not be unit length, nor face the camera.
 fn diffuse_light(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
@@ -61,7 +95,7 @@ fn diffuse_light(n: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
         normal = n * sign(dot(n, normal) + 1e-20);
     }
     normal = normalize(normal);
-    var direct = frame.fill_light.rgb * max(dot(normal, frame.fill.xyz), 0.0);
+    var direct = frame.fill_light.rgb * max(dot(normal, frame.fill.xyz), 0.0) + player_lit(world, normal, normalize(world - frame.eye.xyz), 0.0, vec3<f32>(0.0)).diffuse;
     let key = dot(normal, frame.key.xyz);
     if (key > 0.0) {
         direct += frame.key_light.rgb * key * light_reaching(world);

@@ -1131,6 +1131,10 @@ pub struct MeshPreviewState {
     pub sky: bool,
     /// Show the mirror and matte reference balls and what lights the picture, while it is lit.
     pub probes: bool,
+    /// Light with the area's player light too, standing in front of the model, when the area has one.
+    pub player: bool,
+    /// The area's bloom: the glow it spreads around bright light.
+    pub bloom: bool,
     /// The key light's yaw and pitch, around the model like the camera's.
     light: [f32; 2],
     pub shape: Option<usize>,
@@ -1142,11 +1146,51 @@ pub struct MeshPreviewState {
     /// The last picture drawn and the hash of everything it was drawn from.
     picture: Option<(u64, egui::TextureHandle)>,
     shadow: Option<(u64, Arc<ShadowMap>)>,
+    /// Whether it has taken the settings the last view was left with.
+    shared: bool,
+}
+
+/// The toggles of a view, and the way its light turns, which a view takes from the one before it: they stay as they were
+/// left when another model is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewSettings {
+    wireframe: bool,
+    cull: bool,
+    z_up: bool,
+    textured: bool,
+    lit: bool,
+    env: bool,
+    sky: bool,
+    probes: bool,
+    player: bool,
+    bloom: bool,
+    light: [f32; 2],
+    bones: bool,
+    gpu: bool,
+    timings: bool,
+}
+
+impl ViewSettings {
+    fn of(s: &MeshPreviewState) -> Self {
+        let MeshPreviewState { wireframe, cull, z_up, textured, lit, env, sky, probes, player, bloom, light, bones, gpu, timings, .. } = *s;
+        Self { wireframe, cull, z_up, textured, lit, env, sky, probes, player, bloom, light, bones, gpu, timings }
+    }
+
+    fn apply(self, s: &mut MeshPreviewState) {
+        let Self { wireframe, cull, z_up, textured, lit, env, sky, probes, player, bloom, light, bones, gpu, timings } = self;
+        (s.wireframe, s.cull, s.z_up, s.textured, s.lit, s.env, s.sky, s.probes, s.player, s.bloom, s.light, s.bones, s.gpu, s.timings) =
+            (wireframe, cull, z_up, textured, lit, env, sky, probes, player, bloom, light, bones, gpu, timings);
+    }
+}
+
+/// Where the views keep the settings the last of them was left with.
+fn settings_key() -> egui::Id {
+    egui::Id::unique("mesh preview settings")
 }
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, env: true, sky: true, probes: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, timings: false, picture: None, shadow: None }
+        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, env: true, sky: true, probes: true, player: true, bloom: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, timings: false, picture: None, shadow: None, shared: false }
     }
 }
 
@@ -1355,6 +1399,13 @@ impl MeshPreview {
         let joints = motion.map_or(&mesh.positions[..], |m| m.joints);
         let links = motion.map_or(&mesh.lines[..], |m| m.links);
         let pose_version = motion.map_or(0, |m| m.version);
+        // A view shown for the first time takes the settings the last one was left with.
+        if !state.shared {
+            if let Some(settings) = ui.ctx().data(|d| d.get_temp::<ViewSettings>(settings_key())) {
+                settings.apply(state);
+            }
+            state.shared = true;
+        }
         ui.horizontal_wrapped(|ui| {
             if is_skeleton {
                 crate::ui::components::badge(ui, &format!("{} bones", mesh.positions.len()));
@@ -1378,6 +1429,18 @@ impl MeshPreview {
                     ui.add_enabled_ui(state.lit, |ui| ui.toggle_value(&mut state.env, "Env").on_hover_text(hint).on_disabled_hover_text("Turn Lit on to light with the area's environment"));
                     ui.add_enabled_ui(state.lit && state.env, |ui| {
                         ui.toggle_value(&mut state.sky, "Sky").on_hover_text("Show the area's specular cube behind the model: the light each way it comes from").on_disabled_hover_text("Turn Lit and Env on to see the area's sky")
+                    });
+                    if lighting.env.player_light.iter().any(|c| *c > 0.0) {
+                        ui.add_enabled_ui(state.lit && state.env, |ui| {
+                            ui.toggle_value(&mut state.player, "Player")
+                                .on_hover_text("Light with the light the area has the player carry, as if the player stood in front of the model on the camera's side")
+                                .on_disabled_hover_text("Turn Lit and Env on to light with the area's player light")
+                        });
+                    }
+                    ui.add_enabled_ui(state.lit && state.env, |ui| {
+                        ui.toggle_value(&mut state.bloom, "Bloom")
+                            .on_hover_text("The area's bloom: the glow it spreads around bright light")
+                            .on_disabled_hover_text("Turn Lit and Env on to see the area's bloom")
                     });
                 }
                 ui.add_enabled_ui(state.lit, |ui| {
@@ -1423,6 +1486,7 @@ impl MeshPreview {
                     });
             }
         });
+        ui.ctx().data_mut(|d| d.insert_temp(settings_key(), ViewSettings::of(state)));
 
         let avail = ui.available_size();
         let size = Vec2::new(avail.x.max(200.0), avail.y.max(280.0));
@@ -1576,7 +1640,8 @@ impl MeshPreview {
             };
             let timings = gpu::timings(ui.ctx(), state.timings);
             let light_colour = lighting.map_or(wgpu_view::KEY_LIGHT, |l| l.env.light);
-            if gpu::draw(&painter, view, gpu::Surround { sky: state.sky, probes: state.probes }) {
+            let player = lighting.filter(|l| state.player && l.env.player_light.iter().any(|c| *c > 0.0)).map(|l| (player_spot(centre, radius, floor, fwd, world_up), l.env.player_light));
+            if gpu::draw(&painter, view, gpu::Surround { sky: state.sky, probes: state.probes, player: player.map(|(spot, _)| spot), bloom: state.bloom }) {
                 if state.bones {
                     draw_bones(&painter, 1.5);
                 }
@@ -1585,8 +1650,11 @@ impl MeshPreview {
                     let moved = light_ball(ui, &painter, &cam, centre, radius, key, light_colour, resp.id, lighting.is_none());
                     state.light = turn_light(state.light, moved);
                 }
+                if let Some((spot, colour)) = player.filter(|_| lit) {
+                    player_ball(ui, &painter, &cam, spot, floor, state.z_up, colour, resp.id);
+                }
                 if lit && state.probes {
-                    light_summary(&painter, rect, lighting.map(|l| &**l), key, world_up, dark);
+                    light_summary(&painter, rect, lighting.map(|l| &**l), key, world_up, player.is_some(), dark);
                 }
                 gizmo.draw(&painter, dark);
                 if let Some(timings) = timings.filter(|_| state.timings) {
@@ -1738,8 +1806,9 @@ impl MeshPreview {
 
 /// What lights the picture, in a box beside the reference balls: the area's sun, its cubes and the player's light, or the
 /// preview's own lights. `toward` is the way to the key light and `up` the world's up.
-fn light_summary(painter: &egui::Painter, rect: Rect, lighting: Option<&lighting::Lighting>, toward: [f32; 3], up: [f32; 3], dark: bool) {
-    let lines = summary_lines(lighting, toward, up);
+#[allow(clippy::too_many_arguments)]
+fn light_summary(painter: &egui::Painter, rect: Rect, lighting: Option<&lighting::Lighting>, toward: [f32; 3], up: [f32; 3], player: bool, dark: bool) {
+    let lines = summary_lines(lighting, toward, up, player);
     let font = egui::FontId::proportional(11.0);
     let (text_colour, weak) = if dark { (Color32::from_gray(225), Color32::from_gray(150)) } else { (Color32::from_gray(30), Color32::from_gray(100)) };
     let line_height = 15.0;
@@ -1762,7 +1831,7 @@ fn light_summary(painter: &egui::Painter, rect: Rect, lighting: Option<&lighting
 }
 
 /// The lines `light_summary` shows, each with the colour of the light it names when it names one.
-fn summary_lines(lighting: Option<&lighting::Lighting>, toward: [f32; 3], up: [f32; 3]) -> Vec<(Option<[f32; 3]>, String)> {
+fn summary_lines(lighting: Option<&lighting::Lighting>, toward: [f32; 3], up: [f32; 3], player: bool) -> Vec<(Option<[f32; 3]>, String)> {
     let rgb = |c: [f32; 3]| format!("{:.2} {:.2} {:.2}", c[0], c[1], c[2]);
     let height = dot(toward, up).clamp(-1.0, 1.0).asin().to_degrees();
     let Some(lighting) = lighting else {
@@ -1785,7 +1854,8 @@ fn summary_lines(lighting: Option<&lighting::Lighting>, toward: [f32; 3], up: [f
         _ => (None, "Cubes not read: the sky over ground stands in".to_string()),
     });
     if env.player_light.iter().any(|c| *c > 0.0) {
-        lines.push((Some(env.player_light), format!("Player light {} · not drawn", rgb(env.player_light))));
+        let how = if player { "in front of the model, no shadow" } else { "off" };
+        lines.push((Some(env.player_light), format!("Player light {} · {}", rgb(env.player_light), how)));
     }
     if (env.exposure - 1.0).abs() > 1e-3 {
         lines.push((None, format!("Exposure × {:.2}", env.exposure)));
@@ -1823,12 +1893,19 @@ fn light_ball(ui: &egui::Ui, painter: &egui::Painter, cam: &Camera, centre: [f32
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
     let alpha = if depth > middle_depth { 0.45 } else { 1.0 };
+    paint_ball(painter, ball, middle, size, rgb, alpha, response.hovered() || response.dragged());
+    if movable && response.dragged() { response.drag_delta() } else { Vec2::ZERO }
+}
+
+/// A ball of `rgb` at `ball` with a dashed line to `to`, `alpha` opaque, with a glow around it while `lit_up`.
+#[allow(clippy::too_many_arguments)]
+fn paint_ball(painter: &egui::Painter, ball: Pos2, to: Pos2, size: f32, rgb: [f32; 3], alpha: f32, lit_up: bool) {
     let paint = |shade: f32, white: f32, a: f32| {
         let c = rgb.map(|c| ((c * shade) * (1.0 - white) + white).clamp(0.0, 1.0) * 255.0);
         Color32::from_rgba_unmultiplied(c[0] as u8, c[1] as u8, c[2] as u8, (a * alpha * 255.0) as u8)
     };
-    painter.add(egui::Shape::dashed_line(&[ball, middle], Stroke::new(1.0, paint(1.0, 0.0, 0.6)), 4.0, 4.0));
-    if response.hovered() || response.dragged() {
+    painter.add(egui::Shape::dashed_line(&[ball, to], Stroke::new(1.0, paint(1.0, 0.0, 0.6)), 4.0, 4.0));
+    if lit_up {
         painter.circle_filled(ball, size + 6.0, paint(1.0, 0.0, 0.25));
     }
     painter.circle_filled(ball, size + 1.5, Color32::from_rgba_unmultiplied(0, 0, 0, (150.0 * alpha) as u8));
@@ -1838,7 +1915,46 @@ fn light_ball(ui: &egui::Ui, painter: &egui::Painter, cam: &Camera, centre: [f32
         let off = Vec2::new(-1.0, -1.0) * size * 0.32 * t;
         painter.circle_filled(ball + off, size * (1.0 - 0.72 * t), paint(0.5 + 0.5 * t, (t - 0.6).max(0.0) * 1.5, 1.0));
     }
-    if movable && response.dragged() { response.drag_delta() } else { Vec2::ZERO }
+}
+
+/// Where the area's player light stands for a model of `radius` about `centre` on the floor at `floor`: the `.env` gives
+/// only the light's colour and intensity, so it stands as a player near the model would, on the floor between the model and
+/// the camera (`fwd` is the camera's view), its light raised over the player's head, reaching a few times the model's size.
+fn player_spot(centre: [f32; 3], radius: f32, floor: f32, fwd: [f32; 3], up: [f32; 3]) -> gpu::PlayerLight {
+    let back = fwd.map(|v| -v);
+    let rise = dot(back, up);
+    let mut flat = [0, 1, 2].map(|i| back[i] - up[i] * rise);
+    if dot(flat, flat) < 1e-6 {
+        // Looking straight down: any way along the floor will do.
+        flat = if up[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let off = dot(flat, up);
+        flat = [0, 1, 2].map(|i| flat[i] - up[i] * off);
+    }
+    let flat = norm(flat);
+    let axis = if up[2] != 0.0 { 2 } else { 1 };
+    let mut ground = centre;
+    ground[axis] = floor;
+    let at = [0, 1, 2].map(|i| ground[i] + flat[i] * radius * PLAYER_AWAY + up[i] * radius * PLAYER_HEIGHT);
+    gpu::PlayerLight { at, reach: radius * PLAYER_REACH, centre }
+}
+
+/// How far the player's light stands from the model along the floor, how high it is, and how far it reaches, in the
+/// model's radii.
+const PLAYER_AWAY: f32 = 1.3;
+const PLAYER_HEIGHT: f32 = 1.4;
+const PLAYER_REACH: f32 = 4.0;
+
+/// The player's light as a small ball in its colour, with a dashed line down to the floor where the player stands.
+#[allow(clippy::too_many_arguments)]
+fn player_ball(ui: &egui::Ui, painter: &egui::Painter, cam: &Camera, spot: gpu::PlayerLight, floor: f32, z_up: bool, colour: [f32; 3], id: egui::Id) {
+    let mut ground = spot.at;
+    ground[if z_up { 2 } else { 1 }] = floor;
+    let (Some((ball, depth)), Some((feet, _)), Some((_, middle_depth))) = (cam.project(spot.at), cam.project(ground), cam.project(spot.centre)) else { return };
+    let size = 7.0;
+    let response = ui.interact(Rect::from_center_size(ball, Vec2::splat(size * 2.0 + 6.0)), id.with("player light ball"), egui::Sense::hover());
+    let response = response.on_hover_text(format!("Player light · {:.2} {:.2} {:.2}\nFrom the area's environment; it stands where a player near the model would", colour[0], colour[1], colour[2]));
+    let alpha = if depth > middle_depth { 0.45 } else { 1.0 };
+    paint_ball(painter, ball, feet, size, light_display(colour), alpha, response.hovered());
 }
 
 #[cfg(test)]
@@ -1855,6 +1971,55 @@ mod tests {
         assert_eq!(blue[2], 1.0);
         assert!(blue[0] < blue[1] && blue[1] < 1.0, "{:?}", blue);
         assert_eq!(light_display([0.0; 3]), [0.0; 3]);
+    }
+
+    /// The player's light stands on the camera's side of the model, over the floor, close enough to reach the model.
+    #[test]
+    fn the_player_light_stands_between_the_model_and_the_camera() {
+        let (centre, radius, floor, up) = ([10.0, 20.0, -50.0], 50.0, 0.0, [0.0, 0.0, -1.0]);
+        // The camera looks along +x and down.
+        let fwd = norm([1.0, 0.0, 0.6]);
+        let spot = player_spot(centre, radius, floor, fwd, up);
+        assert!(spot.at[0] < centre[0] - radius, "{:?} should stand toward the camera, at lower x", spot.at);
+        assert!((spot.at[1] - centre[1]).abs() < 1e-3, "{:?}", spot.at);
+        assert!(spot.at[2] < floor - radius, "{:?} should be raised over the floor (up is -z)", spot.at);
+        let to_centre = (0..3).map(|i| (spot.at[i] - centre[i]).powi(2)).sum::<f32>().sqrt();
+        assert!(to_centre < spot.reach * 0.6, "the light at {} from the centre should reach well past it ({})", to_centre, spot.reach);
+        // Straight down, it still stands somewhere off the model.
+        let down = player_spot(centre, radius, floor, [0.0, 0.0, 1.0], up);
+        assert!(down.at.iter().all(|v| v.is_finite()) && (down.at[0] - centre[0]).abs() > radius, "{:?}", down.at);
+        let lines = summary_lines(Some(&lighting::Lighting { path: "a/b.env".into(), env: crate::parsers::env::Environment { player_light: [1.0; 3], ..Default::default() }, diffuse: None, specular: None }), [0.0, 0.0, -1.0], up, true);
+        assert!(lines.iter().any(|(_, l)| l.starts_with("Player light") && l.contains("in front of the model")), "{:?}", lines);
+    }
+
+    /// A model shown after another keeps the toggles and the light the last view was left with, but not its camera or shape.
+    #[test]
+    fn a_new_model_keeps_the_last_views_settings() {
+        let mut mesh = empty();
+        mesh.positions = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        mesh.normals = vec![[0.0, 0.0, -1.0]; 3];
+        mesh.indices = vec![0, 1, 2];
+        let mesh = mesh.finish();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+        let show = |state: &mut MeshPreviewState| {
+            crate::ui::run_ui(&ctx, input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| MeshPreview::show(ui, 1, &mesh, state, &Materials::new(), &mut Vec::new()));
+            });
+        };
+        let mut first = MeshPreviewState { gpu: false, ..Default::default() };
+        show(&mut first);
+        (first.wireframe, first.lit, first.bloom, first.sky, first.player, first.light, first.shape) = (true, false, false, false, false, [0.4, 0.5], Some(0));
+        first.pose.pitch = 1.2;
+        show(&mut first);
+        let mut second = MeshPreviewState::default();
+        show(&mut second);
+        assert_eq!(ViewSettings::of(&second), ViewSettings::of(&first));
+        assert_eq!((second.shape, second.pose.pitch), (None, MeshPreviewState::default().pose.pitch), "the camera and the shape are the model's own");
+        // A view already shown keeps its own.
+        second.cull = false;
+        show(&mut second);
+        assert!(!second.cull);
     }
 
     #[test]

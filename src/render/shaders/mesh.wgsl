@@ -195,7 +195,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         reach = light_reaching(in.world + face * frame.eye.w * 0.008);
     }
     let key_lit = light_surface(key, frame.key_light.rgb * reach, normal, view_dir, gloss, specular);
-    let fill_lit = light_surface(frame.fill.xyz, frame.fill_light.rgb, normal, view_dir, gloss, specular);
+    // The fill, and the player's light with it.
+    let fill_lit = with_player(light_surface(frame.fill.xyz, frame.fill_light.rgb, normal, view_dir, gloss, specular), in.world, normal, view_dir, gloss, specular);
     // The environment: diffuse light by the normal and specular light by the reflection, both held back by occlusion,
     // as AddDiffuseEnvironmentLight and AddSpecularEnvironmentLight do with the area's cubes.
     let direct = key_lit.diffuse + fill_lit.diffuse;

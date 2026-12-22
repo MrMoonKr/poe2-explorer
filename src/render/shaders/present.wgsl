@@ -23,8 +23,11 @@ fn fs_main(in: ScreenOut) -> @location(0) vec4<f32> {
     var c = textureSample(picture, picture_sampler, in.uv).rgb;
     // ApplyBloom: the gathered bloom, a quarter of the picture's size, read linearly under the pixel and added to the
     // picture times original_intensity (postprocessuber.hlsl).
+    // With the bloom turned off the picture is still multiplied, so it keeps its brightness and only loses the glow.
     if (settings.bloom.w > 0.0) {
         c = c * settings.bloom.z + textureSampleLevel(bloom_map, bloom_sampler, in.uv, 0.0).rgb;
+    } else if (settings.bloom.z > 0.0) {
+        c = c * settings.bloom.z;
     }
     c = tonemap(c * settings.exposure.x);
 #ifdef TARGET_SRGB

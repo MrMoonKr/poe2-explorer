@@ -1,6 +1,6 @@
 // Two reference balls in a corner of the picture, lit as the model is, to show what the light is like: a mirror ball, which
 // shows the area's specular cube (or the preview's sky and ground) and a highlight of the key light, and a matte ball of
-// mid grey, which takes the key and fill lights and the diffuse cube. Neither takes the shadow; each faces the camera.
+// mid grey, which takes the key, fill and player lights and the diffuse cube. Neither takes the shadow; each faces the camera.
 #include "frame"
 #include "screen"
 #include "lighting"
@@ -48,7 +48,9 @@ fn fs_main(in: ScreenOut) -> @location(0) vec4<f32> {
     } else {
         let key = light_surface(frame.key.xyz, frame.key_light.rgb, normal, view_dir, 0.0, vec3<f32>(0.0));
         let fill = light_surface(frame.fill.xyz, frame.fill_light.rgb, normal, view_dir, 0.0, vec3<f32>(0.0));
-        let direct = key.diffuse + fill.diffuse;
+        // The player's light as it reaches the model's centre, from where it stands.
+        let player = player_lit(frame.centre.xyz, normal, view_dir, 0.0, vec3<f32>(0.0));
+        let direct = key.diffuse + fill.diffuse + player.diffuse;
         colour = (direct + ambient_light(normal, direct)) * GREY;
     }
     // No brighter than white, keeping the hue, so the balls hardly bloom.

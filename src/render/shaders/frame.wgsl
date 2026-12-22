@@ -41,6 +41,11 @@ struct Frame {
     probe: vec4<f32>,
     // x: 1 when the background is the area's specular cube; y: the cube's mip it is read at.
     sky: vec4<f32>,
+    // The light the area has the player carry: where it stands (w: how far it reaches, 0 for none) and its intensity.
+    player: vec4<f32>,
+    player_light: vec4<f32>,
+    // The model's centre, where the reference balls take the player's light as the model does.
+    centre: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

@@ -264,6 +264,9 @@ struct FrameUniform {
     occlusion: [f32; 4],
     probe: [f32; 4],
     sky: [f32; 4],
+    player: [f32; 4],
+    player_light: [f32; 4],
+    centre: [f32; 4],
 }
 
 /// The preview's own lights, for a picture with no area around it: a warm key that casts the shadow and a cool fill.
@@ -298,7 +301,7 @@ impl PresentUniform {
         // As ApplyToneMapping in postprocessuber.hlsl does for PoE 2: an exposure below 1 leaves the picture as it is.
         let env = scene.lighting.as_ref().map(|l| &l.env);
         let exposure = env.map_or(1.0, |e| e.exposure.max(1.0));
-        let bloom = env.map_or([0.0; 4], |e| [0.0, 0.0, e.original_intensity, f32::from(mips > 0)]);
+        let bloom = env.map_or([0.0; 4], |e| [0.0, 0.0, e.original_intensity, f32::from(mips > 0 && scene.bloom)]);
         Self { exposure: [exposure, 0.0, 0.0, 0.0], bloom }
     }
 }
@@ -343,6 +346,9 @@ impl FrameUniform {
             occlusion: [lighting.map_or(3.0, |l| l.env.occlusion_power), 0.0, 0.0, 0.0],
             probe: scene.probe,
             sky: [(scene.sky && cubes.is_some()) as u8 as f32, 0.0, 0.0, 0.0],
+            player: scene.player,
+            player_light: with(scene.player_light, 0.0),
+            centre: with(scene.centre, 0.0),
             clip,
             unclip: render::invert(clip).unwrap_or([0.0; 16]),
             light_clip: render::depth_zero_to_one(scene.light_clip),
@@ -2450,7 +2456,7 @@ impl Preview {
         }
         // The bloom's chain from the finished picture, for `present` to gather.
         if scene.lighting.is_some() {
-            if let Some(steps) = picture.bloom_groups.as_ref() {
+            if let Some(steps) = picture.bloom_groups.as_ref().filter(|_| scene.bloom) {
                 for step in steps {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("preview bloom"),
@@ -3040,7 +3046,7 @@ mod tests {
             }
         };
         let plain = shot(gpu::Surround::default(), "surround_plain");
-        let shown = shot(gpu::Surround { sky: true, probes: true }, "surround_shown");
+        let shown = shot(gpu::Surround { sky: true, probes: true, ..Default::default() }, "surround_shown");
         let greenish = |c: [u8; 3]| c[1] as i32 > c[0] as i32 + 60 && c[1] as i32 > c[2] as i32 + 60;
         // The top right corner: the backdrop's grey without the sky, the green cube with it.
         assert!(!greenish(plain(width - 3, 3)), "without the sky the corner is {:?}", plain(width - 3, 3));
@@ -3053,6 +3059,84 @@ mod tests {
         assert!(shown(matte, y)[1] > shown(matte, y)[0] && shown(matte, y)[1] < shown(mirror, y)[1], "the matte ball's middle is {:?}", shown(matte, y));
         let (spot, edge) = (plain(mirror, y), plain(width - 3, y));
         assert!(spot.iter().zip(edge).all(|(a, b)| a.abs_diff(b) <= 2), "without the balls their corner is {:?}, the backdrop {:?}", spot, edge);
+    }
+
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn the_player_light_lights_what_is_near_it() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let (width, height) = (256u32, 192u32);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        let corner = |a: f32, b: f32| [0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b);
+        let mut mesh = empty();
+        mesh.positions = vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+        mesh.normals = vec![cam.fwd.map(|v| -v); 4];
+        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        let mesh = mesh.finish();
+        let green = {
+            let mut level = Vec::new();
+            for _ in 0..6 * 16 * 16 {
+                level.extend([0.0f32, 2.0, 0.0, 1.0].map(|v| half::f16::from_f32(v).to_bits()));
+            }
+            Cube { size: 16, levels: vec![level] }
+        };
+        let env = crate::parsers::env::Environment { light: [0.0; 3], env_brightness: 0.2, player_light: [0.0, 0.0, 3.0], ..Default::default() };
+        let lighting = Arc::new(Lighting { path: String::new(), env, diffuse: Some(green.clone()), specular: Some(green) });
+        let shot = |surround: gpu::Surround, name: &str| {
+            let view = gpu::View {
+                mesh: &mesh,
+                positions: &mesh.positions,
+                normals: &mesh.normals,
+                tangents: &mesh.tangents,
+                pose: 1,
+                draws: vec![Draw { first: 0, count: 6, material: None, tint: [0.9, 0.1, 0.1], darkest: 0.3, hidden: false }],
+                cam: &cam,
+                rect,
+                lit: true,
+                cull: false,
+                wireframe: false,
+                dark: true,
+                key: cam.fwd.map(|v| -v),
+                fill: cam.right,
+                up: [0.0, 0.0, -1.0],
+                flat_light: cam.fwd.map(|v| -v),
+                centre: [0.0; 3],
+                target: [0.0; 3],
+                radius: 3.0,
+                reach: 3.0,
+                z_up: true,
+                floor: f32::NAN,
+                step: 1.0,
+                line: egui::Color32::GRAY,
+                effects: None,
+                skinning: None,
+                extras: Vec::new(),
+                decals: Vec::new(),
+                lighting: Some(lighting.clone()),
+            };
+            let mut scene = gpu::scene(view, |_| None);
+            scene.surround(surround, rect.size());
+            let pixels = capture(&state, &scene, [width, height], name);
+            move |x: u32, y: u32| {
+                let i = ((y * width + x) * 4) as usize;
+                [pixels[i], pixels[i + 1], pixels[i + 2]]
+            }
+        };
+        // The light stands between the square and the camera, reaching past the square but not to the camera.
+        let near = gpu::PlayerLight { at: cam.fwd.map(|v| v * -3.0), reach: 6.0, centre: [0.0; 3] };
+        let dark = shot(gpu::Surround { probes: true, ..Default::default() }, "player_off");
+        let lit = shot(gpu::Surround { probes: true, player: Some(near), ..Default::default() }, "player_on");
+        let far = shot(gpu::Surround { probes: true, player: Some(gpu::PlayerLight { at: [40.0, 0.0, 0.0], ..near }), ..Default::default() }, "player_far");
+        let (x, y) = (width / 2, height / 2);
+        assert!(lit(x, y)[2] > dark(x, y)[2] + 40, "the square's middle is {:?} lit by the player, {:?} without", lit(x, y), dark(x, y));
+        assert!(far(x, y)[2].abs_diff(dark(x, y)[2]) <= 2, "a player light out of reach still shows: {:?} against {:?}", far(x, y), dark(x, y));
+        let r = gpu::PROBE_RADIUS;
+        let (matte, ball_y) = ((gpu::PROBE_MARGIN + r + 2.4 * r) as u32, height - (gpu::PROBE_MARGIN + r) as u32);
+        assert!(lit(matte, ball_y)[2] > dark(matte, ball_y)[2] + 20, "the matte ball is {:?} with the player light, {:?} without", lit(matte, ball_y), dark(matte, ball_y));
     }
 
     /// A real hideout drawn whole from above as the hideout view draws it, with its doodads, decals and textures, lit by
@@ -3172,9 +3256,12 @@ mod tests {
                 lighting,
             };
             let mut scene = gpu::scene(view, |_| None);
-            // SURROUND=1 shows the area's sky and the reference balls as the preview's Sky and Balls do.
+            // SURROUND=1 shows the area's sky and the reference balls as the preview's Sky and Balls do, and the area's
+            // player light over the middle of the room.
             if std::env::var("SURROUND").is_ok_and(|v| v == "1") {
-                scene.surround(gpu::Surround { sky: true, probes: true }, rect.size());
+                let player = gpu::PlayerLight { at: [centre[0], centre[1], centre[2] - radius * 0.1], reach: radius * 0.35, centre };
+                scene.surround(gpu::Surround { sky: true, probes: true, bloom: true, player: Some(player).filter(|_| std::env::var("PLAYER").map_or(true, |v| v != "0")) }, rect.size());
+                eprintln!("player light {:?} at {:?}", scene.player_light, scene.player);
             }
             let pixels = capture(&state, &scene, size, &name);
             let lit = pixels.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();

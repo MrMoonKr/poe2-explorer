@@ -176,15 +176,42 @@ pub(super) struct Scene {
     pub probe: [f32; 4],
     /// Whether the background is the area's specular cube.
     pub sky: bool,
+    /// The player's light as `frame.wgsl` reads it: where it stands and how far it reaches (nought for none), its
+    /// intensity, and the model's centre for the reference balls.
+    pub player: [f32; 4],
+    pub player_light: [f32; 3],
+    pub centre: [f32; 3],
+    /// Whether the area's bloom is drawn.
+    pub bloom: bool,
 }
 
 /// What the picture shows around the model, beyond the model itself.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct Surround {
     /// The area's specular cube as the background, where the picture is lit by an area.
     pub sky: bool,
     /// The mirror and matte reference balls in the bottom left corner, where the picture is lit.
     pub probes: bool,
+    /// Where the area's player light stands, where the picture is lit by an area that has one.
+    pub player: Option<PlayerLight>,
+    /// The area's bloom around bright light.
+    pub bloom: bool,
+}
+
+impl Default for Surround {
+    fn default() -> Self {
+        Self { sky: false, probes: false, player: None, bloom: true }
+    }
+}
+
+/// Where the player's light stands for a picture: the area's `.env` gives only its colour and intensity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PlayerLight {
+    pub at: [f32; 3],
+    /// How far it reaches: it fades to nothing there.
+    pub reach: f32,
+    /// The model's centre.
+    pub centre: [f32; 3],
 }
 
 /// The reference balls' radius and their gap from the picture's edges, in points.
@@ -195,6 +222,7 @@ impl Scene {
     /// Shows what `look` asks for around the model in a picture of `size` points.
     pub fn surround(&mut self, look: Surround, size: egui::Vec2) {
         self.sky = look.sky && self.lit && self.lighting.is_some();
+        self.bloom = look.bloom;
         self.probe = match (look.probes && self.lit, size.x > 0.0 && size.y > 0.0) {
             (true, true) => {
                 let centre = egui::vec2(PROBE_MARGIN + PROBE_RADIUS, size.y - PROBE_MARGIN - PROBE_RADIUS);
@@ -202,6 +230,15 @@ impl Scene {
             }
             _ => [0.0; 4],
         };
+        let intensity = self.lighting.as_ref().map_or([0.0; 3], |l| l.env.player_light);
+        match look.player.filter(|_| self.lit && intensity.iter().any(|c| *c > 0.0)) {
+            Some(player) => {
+                self.player = [player.at[0], player.at[1], player.at[2], player.reach];
+                self.player_light = intensity;
+                self.centre = player.centre;
+            }
+            None => self.player = [0.0; 4],
+        }
     }
 }
 
@@ -330,6 +367,10 @@ pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> S
         lighting: view.lighting,
         probe: [0.0; 4],
         sky: false,
+        player: [0.0; 4],
+        player_light: [0.0; 3],
+        centre: view.centre,
+        bloom: true,
     }
 }
 
