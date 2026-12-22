@@ -599,6 +599,12 @@ impl AnimatedObjectViewer {
     /// Returns a path when a link is clicked.
     #[allow(clippy::too_many_arguments)]
     pub fn show(ui: &mut egui::Ui, id: u64, object: &AnimatedObject, anim: &mut AnimationState, preview: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) -> Option<String> {
+        Self::show_lit(ui, id, object, anim, preview, materials, wanted, None)
+    }
+
+    /// As [`Self::show`], lit by an area's `.env` when one is given and the view's Env toggle is on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_lit(ui: &mut egui::Ui, id: u64, object: &AnimatedObject, anim: &mut AnimationState, preview: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>, lighting: Option<&std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>>) -> Option<String> {
         let mut opened = None;
         if let (false, Some(skeleton)) = (anim.picked, &object.skeleton) {
             anim.picked = true;
@@ -639,7 +645,8 @@ impl AnimatedObjectViewer {
             effects: object.effects.as_ref().zip(anim.effect_frame.as_ref()).map(|(effects, (_, frame, pool))| Shown { frame, looks: &effects.looks, meshes: &effects.meshes, pool: pool.as_ref() }),
             bounds: anim.view,
         });
-        MeshPreview::show_posed(ui, id, mesh, motion.as_ref(), preview, materials, wanted);
+        let room = crate::ui::mesh_preview::Room { lighting, ..Default::default() };
+        MeshPreview::show_posed_in(ui, id, mesh, motion.as_ref(), &room, preview, materials, wanted);
         opened
     }
 

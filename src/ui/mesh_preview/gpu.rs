@@ -172,6 +172,37 @@ pub(super) struct Scene {
     pub bones: Option<Vec<Mat4>>,
     pub decals: Vec<DecalDraw>,
     pub lighting: Option<Arc<super::lighting::Lighting>>,
+    /// The reference balls as `frame.wgsl`'s `probe` reads them: nought for none.
+    pub probe: [f32; 4],
+    /// Whether the background is the area's specular cube.
+    pub sky: bool,
+}
+
+/// What the picture shows around the model, beyond the model itself.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Surround {
+    /// The area's specular cube as the background, where the picture is lit by an area.
+    pub sky: bool,
+    /// The mirror and matte reference balls in the bottom left corner, where the picture is lit.
+    pub probes: bool,
+}
+
+/// The reference balls' radius and their gap from the picture's edges, in points.
+pub(super) const PROBE_RADIUS: f32 = 26.0;
+pub(super) const PROBE_MARGIN: f32 = 14.0;
+
+impl Scene {
+    /// Shows what `look` asks for around the model in a picture of `size` points.
+    pub fn surround(&mut self, look: Surround, size: egui::Vec2) {
+        self.sky = look.sky && self.lit && self.lighting.is_some();
+        self.probe = match (look.probes && self.lit, size.x > 0.0 && size.y > 0.0) {
+            (true, true) => {
+                let centre = egui::vec2(PROBE_MARGIN + PROBE_RADIUS, size.y - PROBE_MARGIN - PROBE_RADIUS);
+                [centre.x / size.x * 2.0 - 1.0, 1.0 - centre.y / size.y * 2.0, PROBE_RADIUS / (size.y * 0.5), size.x / size.y]
+            }
+            _ => [0.0; 4],
+        };
+    }
 }
 
 pub(super) struct Geometry {
@@ -231,8 +262,8 @@ pub(super) fn can_measure(ctx: &egui::Context) -> bool {
 }
 
 /// Queues the picture for egui's painter; false when the graphics card cannot draw it and the caller should.
-pub(super) fn draw(painter: &egui::Painter, view: View) -> bool {
-    super::wgpu_view::installed(painter.ctx()) && super::wgpu_view::draw(painter, view)
+pub(super) fn draw(painter: &egui::Painter, view: View, look: Surround) -> bool {
+    super::wgpu_view::installed(painter.ctx()) && super::wgpu_view::draw(painter, view, look)
 }
 
 /// One model to draw: `known` is the pose the card holds for the mesh, `None` if it has not seen the mesh:
@@ -297,6 +328,8 @@ pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> S
         bones: view.skinning.map(|m| m.to_vec()),
         decals: view.decals,
         lighting: view.lighting,
+        probe: [0.0; 4],
+        sky: false,
     }
 }
 

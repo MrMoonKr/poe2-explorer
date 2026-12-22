@@ -102,6 +102,12 @@ impl MonsterPage {
         catalog.varieties.get(self.selected?)
     }
 
+    /// The place whose `.env` lights the picked variety, and whether it is found there rather than lit as most are.
+    pub fn picked_light(&self) -> Option<(&crate::monsters::Spawn, bool)> {
+        let catalog = self.catalog.as_ref()?.as_ref().ok()?;
+        catalog.light_for(catalog.varieties.get(self.selected?)?)
+    }
+
     fn refilter(&mut self) {
         let key = (self.filter.to_lowercase(), self.category.clone(), self.bosses_only, self.show_placeholders);
         if self.shown_for.as_ref() == Some(&key) {
@@ -240,7 +246,7 @@ impl MonsterPage {
                     (false, Some(problem)) => {
                         ui.label(RichText::new(problem).color(egui::Color32::from_rgb(220, 120, 110)));
                     }
-                    (false, None) => details_sections(ui, v, self.played.as_deref(), &mut actions),
+                    (false, None) => details_sections(ui, v, self.picked_light(), self.played.as_deref(), &mut actions),
                 }
                 if !v.items.is_empty() {
                     section(ui, "Carries", |ui| {
@@ -285,7 +291,7 @@ impl MonsterPage {
 }
 
 /// Skills, mods and where the variety is found.
-fn details_sections(ui: &mut egui::Ui, v: &Variety, played: Option<&str>, actions: &mut MonsterActions) {
+fn details_sections(ui: &mut egui::Ui, v: &Variety, light: Option<(&crate::monsters::Spawn, bool)>, played: Option<&str>, actions: &mut MonsterActions) {
     section(ui, &format!("Skills ({})", v.skills.len()), |ui| {
         if v.skills.is_empty() {
             ui.label(RichText::new("None").weak());
@@ -344,6 +350,13 @@ fn details_sections(ui: &mut egui::Ui, v: &Variety, played: Option<&str>, action
     section(ui, &format!("Found in ({})", v.spawns.len()), |ui| {
         if v.spawns.is_empty() {
             ui.label(RichText::new("No pack or area names it").weak());
+        }
+        match light {
+            Some((spawn, true)) => ui.label(RichText::new(format!("The model is lit as in {} (Env above the model)", spawn.area)).small().weak()).on_hover_text(&spawn.environment),
+            Some((spawn, false)) => ui.label(RichText::new(format!("The model is lit as in {}, where the most monsters are found (Env above the model)", spawn.area)).small().weak()).on_hover_text(&spawn.environment),
+            None => ui.label(RichText::new("No area lights the model, so the preview's own lights stand in").small().weak()),
+        };
+        if v.spawns.is_empty() {
             return;
         }
         grid(ui, "monster_spawns", |ui| {
@@ -422,6 +435,7 @@ mod tests {
                 .collect(),
             details_read: false,
             details_problem: None,
+            common_light: None,
         }
     }
 
@@ -482,7 +496,7 @@ mod tests {
         let lich = &mut c.varieties[0];
         lich.skills = vec![crate::monsters::Skill { id: "LichNova".into(), animations: vec!["SpellAreaOfEffect".into()], name: "Frost Nova".into(), cast_time: 800, cooldown: Some(4000), text: crate::monsters::Text { lines: vec!["Deals 10% less damage".into()], hidden: vec!["secret_stat 1".into()] }, ..Default::default() }];
         lich.mods = vec![crate::monsters::ModLine { list: "mods", id: "MonsterCannotBeStunned".into(), text: crate::monsters::Text { lines: vec!["Cannot be Stunned".into()], hidden: Vec::new() }, ..Default::default() }];
-        lich.spawns = vec![crate::monsters::Spawn { area: "The Crypt (Act 1)".into(), area_id: "G1_10".into(), level: 12, how: "area boss", pack: None }];
+        lich.spawns = vec![crate::monsters::Spawn { area: "The Crypt (Act 1)".into(), area_id: "G1_10".into(), level: 12, how: "area boss", pack: None, environment: "Metadata/EnvironmentSettings/crypt.env".into() }];
         c.details_read = true;
         let p = std::cell::RefCell::new(page(c));
         p.borrow_mut().selected = Some(0);
@@ -491,7 +505,7 @@ mod tests {
             p.list(ui);
             p.details(ui);
         });
-        for wanted in ["Wolf", "2 of 2", "250%", "30% / 40%", "Boss", "Monsters/Undead/Lich.ao", "Frost Nova", "4.0 s cooldown", "Deals 10% less damage", "1 hidden stats", "Cannot be Stunned", "The Crypt (Act 1)", "level 12 · area boss", "▶"] {
+        for wanted in ["Wolf", "2 of 2", "250%", "30% / 40%", "Boss", "Monsters/Undead/Lich.ao", "Frost Nova", "4.0 s cooldown", "Deals 10% less damage", "1 hidden stats", "Cannot be Stunned", "The Crypt (Act 1)", "level 12 · area boss", "lit as in The Crypt (Act 1)", "▶"] {
             assert!(text.contains(wanted), "{} missing from\n{}", wanted, text);
         }
     }

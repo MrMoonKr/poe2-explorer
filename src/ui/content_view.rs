@@ -82,6 +82,8 @@ pub struct ContentView {
     carried: std::sync::Arc<std::sync::Mutex<Option<CarriedItems>>>,
     /// The Monsters page: its catalog, filters and pick.
     pub monsters: crate::ui::monster_viewer::MonsterPage,
+    /// Each area `.env` a monster is lit with, by its path: read once, in the background.
+    monster_lighting: HashMap<String, LightingSlot>,
     animation_state: HashMap<u64, crate::ui::animated_object_viewer::AnimationState>,
     /// Objects with a model that the user switched to the inspector.
     object_inspector: std::collections::HashSet<u64>,
@@ -212,6 +214,7 @@ impl Default for ContentView {
             hideout_json_view: std::collections::HashSet::new(),
             carried: Default::default(),
             monsters: Default::default(),
+            monster_lighting: HashMap::new(),
             animation_state: HashMap::new(),
             object_inspector: std::collections::HashSet::new(),
             model_summary_view: std::collections::HashSet::new(),
@@ -2525,13 +2528,42 @@ impl ContentView {
                 None
             }
             (false, Some(model)) => {
+                let env = self.monsters.picked_light().map(|(spawn, _)| spawn.environment.clone());
+                let lighting = env.and_then(|env| self.area_lighting(ui.ctx(), &env, reader.clone(), index));
                 let anim = self.animation_state.entry(hash).or_default();
                 let state = self.mesh_view_state.entry(hash).or_default();
                 let mut wanted = Vec::new();
-                let opened = crate::ui::animated_object_viewer::AnimatedObjectViewer::show(ui, hash, &model, anim, state, &self.mesh_textures.cache, &mut wanted);
+                let opened = crate::ui::animated_object_viewer::AnimatedObjectViewer::show_lit(ui, hash, &model, anim, state, &self.mesh_textures.cache, &mut wanted, lighting.as_ref());
                 self.ensure_mesh_textures(reader, index, wanted);
                 opened
             }
+        }
+    }
+
+    /// The area light at `env`, once read; `None` while it is read and when it cannot be.
+    fn area_lighting(&mut self, ctx: &egui::Context, env: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>> {
+        let slot = self.monster_lighting.entry(env.to_string()).or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (index, steam, path) = (index.clone(), self.steam_loader.clone(), crate::ui::links::normalize(env));
+            std::thread::spawn(move || {
+                let one = |p: &str| -> Option<Vec<u8>> {
+                    let fi = find_file_info_by_path(&index, p)?;
+                    extract_bundle_file_sync(fi, &index, reader.as_deref(), steam.as_ref())
+                };
+                let _ = tx.send(crate::ui::mesh_preview::lighting::Lighting::load(&path, &one).map(std::sync::Arc::new));
+            });
+            LightingSlot::Loading(rx)
+        });
+        if let LightingSlot::Loading(rx) = slot {
+            match rx.try_recv() {
+                Ok(lighting) => *slot = LightingSlot::Ready(lighting),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => *slot = LightingSlot::Ready(None),
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+            }
+        }
+        match slot {
+            LightingSlot::Ready(lighting) => lighting.clone(),
+            LightingSlot::Loading(_) => None,
         }
     }
 
@@ -3128,6 +3160,12 @@ fn json_body(text: &str) -> Option<(String, serde_json::Value)> {
     let (header, body) = crate::parsers::utils::split_json_body(text)?;
     let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
     Some((header.join(" · "), value))
+}
+
+/// An area light being read, or read: `None` when its `.env` could not be.
+enum LightingSlot {
+    Loading(std::sync::mpsc::Receiver<Option<std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>>>),
+    Ready(Option<std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>>),
 }
 
 /// A key for a monster variety's model among the path hashes of opened files.

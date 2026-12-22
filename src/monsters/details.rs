@@ -55,6 +55,8 @@ pub struct Spawn {
     /// `pack`, `pack boss`, `pack extra`, `area monster` or `area boss`.
     pub how: &'static str,
     pub pack: Option<String>,
+    /// The `.env` the area is drawn with, empty when its row names none.
+    pub environment: String,
 }
 
 /// The mod lists of `MonsterVarieties`, under either game's names.
@@ -96,12 +98,47 @@ impl Catalog {
                 .collect();
             variety.spawns = spawns.remove(&variety.row).unwrap_or_default();
         }
+        // An area with its sun turned off (a refuge, a cave) lights only from its cubes, so the one most are found in that has a sun.
+        let has_sun = |env: &str| {
+            let text = source.fetch(&crate::ui::links::normalize(env)).map(|b| crate::parsers::utils::decode_text_lossy(&b));
+            text.and_then(|t| crate::parsers::env::Environment::parse(&t)).is_some_and(|e| e.light.iter().any(|c| *c > 0.0))
+        };
+        self.common_light = most_common_light(&self.varieties, has_sun);
         self.details_read = true;
         Ok(())
     }
 }
 
+impl Catalog {
+    /// The place whose `.env` lights the variety's model, and whether it is one the variety is found in: else the one most are.
+    pub fn light_for<'a>(&'a self, variety: &'a Variety) -> Option<(&'a Spawn, bool)> {
+        variety.first_lit_spawn().map(|s| (s, true)).or_else(|| self.common_light.as_ref().map(|s| (s, false)))
+    }
+}
+
+/// The place whose `.env` the most varieties are found under, each counted once for each `.env`, of those `usable` takes;
+/// ties go to the first by name.
+pub(super) fn most_common_light(varieties: &[Variety], usable: impl Fn(&str) -> bool) -> Option<Spawn> {
+    let mut counts: HashMap<&str, (usize, &Spawn)> = HashMap::new();
+    for variety in varieties {
+        let mut seen = HashSet::new();
+        for spawn in variety.spawns.iter().filter(|s| !s.environment.is_empty()) {
+            if seen.insert(spawn.environment.as_str()) {
+                counts.entry(spawn.environment.as_str()).or_insert((0, spawn)).0 += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<(&str, (usize, &Spawn))> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
+    ranked.into_iter().find(|(env, _)| usable(env)).map(|(_, (_, spawn))| spawn.clone())
+}
+
 impl Variety {
+    /// The first place it turns up, the lowest level first, whose area names a `.env` to light it with.
+    pub fn first_lit_spawn(&self) -> Option<&Spawn> {
+        self.spawns.iter().find(|s| !s.environment.is_empty())
+    }
+
     /// Lines of every mod, for a quick look in the list's search.
     pub fn mod_text(&self) -> impl Iterator<Item = &str> {
         self.mods.iter().flat_map(|m| m.text.lines.iter().map(String::as_str))
@@ -183,7 +220,8 @@ fn spawns(tables: &RelationalReader<'_>) -> HashMap<usize, Vec<Spawn>> {
     let mut out: HashMap<usize, Vec<Spawn>> = HashMap::new();
     let Some(areas) = tables.table("WorldAreas") else { return out };
     let area_tags = areas.pick(&["Tags", "TagsKeys"]);
-    let place = |area: Row<'_>| -> Option<(String, String, i64)> {
+    let area_env = areas.pick(&["Environment", "EnvironmentsKey"]);
+    let place = |area: Row<'_>| -> Option<(String, String, i64, String)> {
         let name = area.str("Name");
         if name.is_empty() || name == "NULL" || name.contains("DNT") {
             return None;
@@ -195,7 +233,8 @@ fn spawns(tables: &RelationalReader<'_>) -> HashMap<usize, Vec<Spawn>> {
             (false, 1..=9) => format!("{} (Act {})", name, act),
             _ => name.to_string(),
         };
-        Some((shown, area.id().to_string(), area.int("AreaLevel")))
+        let environment = area_env.and_then(|c| tables.deref(area, c)).map(|e| e.row().str("Base_ENVFile").trim().to_string()).unwrap_or_default();
+        Some((shown, area.id().to_string(), area.int("AreaLevel"), environment))
     };
     // The areas each pack fills: its own list, and the endgame maps that name it.
     let mut pack_areas: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -219,8 +258,8 @@ fn spawns(tables: &RelationalReader<'_>) -> HashMap<usize, Vec<Spawn>> {
         }
     }
     let mut add = |variety: usize, how: &'static str, pack: Option<&str>, area: usize| {
-        let Some((shown, id, level)) = areas.row(area).and_then(place) else { return };
-        out.entry(variety).or_default().push(Spawn { area: shown, area_id: id, level, how, pack: pack.map(str::to_string) });
+        let Some((shown, id, level, environment)) = areas.row(area).and_then(place) else { return };
+        out.entry(variety).or_default().push(Spawn { area: shown, area_id: id, level, how, pack: pack.map(str::to_string), environment });
     };
     if let (Some(packs), Some(entries)) = (&packs, tables.table("MonsterPackEntries")) {
         let mut members: Vec<(usize, &'static str, usize)> = Vec::new();

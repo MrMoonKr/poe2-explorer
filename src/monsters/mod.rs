@@ -117,6 +117,8 @@ pub struct Catalog {
     pub details_read: bool,
     /// Why they could not be, when they could not.
     pub details_problem: Option<String>,
+    /// The place whose `.env` the most varieties are found under, to light those found nowhere.
+    pub common_light: Option<Spawn>,
 }
 
 impl Catalog {
@@ -171,7 +173,7 @@ impl Catalog {
                 entry
             })
             .collect();
-        Ok(Self { varieties: list, details_read: false, details_problem: None })
+        Ok(Self { varieties: list, details_read: false, details_problem: None, common_light: None })
     }
 }
 
@@ -195,6 +197,32 @@ fn resistances(tables: &RelationalReader<'_>, kind: Row<'_>, is_poe2: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One found nowhere is lit as in the area whose `.env` the most varieties are found under.
+    #[test]
+    fn a_variety_found_nowhere_is_lit_as_most_are() {
+        let spawn = |area: &str, environment: &str| Spawn { area: area.into(), environment: environment.into(), ..Default::default() };
+        let mut c = Catalog::default();
+        for spawns in [vec![spawn("Woods", "woods.env")], vec![spawn("Woods (Map)", "woods.env"), spawn("Woods", "woods.env")], vec![spawn("Cave", "cave.env")], Vec::new()] {
+            c.varieties.push(Variety { spawns, ..Default::default() });
+        }
+        c.common_light = details::most_common_light(&c.varieties, |_| true);
+        assert_eq!(c.common_light.as_ref().map(|s| s.environment.as_str()), Some("woods.env"));
+        // An area without a sun is passed over for the next most common.
+        assert_eq!(details::most_common_light(&c.varieties, |env| env != "woods.env").map(|s| s.environment), Some("cave.env".to_string()));
+        assert_eq!(c.light_for(&c.varieties[2]).map(|(s, own)| (s.area.as_str(), own)), Some(("Cave", true)));
+        assert_eq!(c.light_for(&c.varieties[3]).map(|(s, own)| (s.environment.as_str(), own)), Some(("woods.env", false)));
+    }
+
+    /// The model is lit by the first place it turns up whose area names a `.env`, the spawns being held lowest level first.
+    #[test]
+    fn the_first_spawn_with_an_environment_lights_the_model() {
+        let spawn = |area: &str, environment: &str| Spawn { area: area.into(), environment: environment.into(), ..Default::default() };
+        let mut v = Variety::default();
+        assert!(v.first_lit_spawn().is_none());
+        v.spawns = vec![spawn("Town", ""), spawn("Woods", "Metadata/EnvironmentSettings/woods.env"), spawn("Cave", "Metadata/EnvironmentSettings/cave.env")];
+        assert_eq!(v.first_lit_spawn().map(|s| s.area.as_str()), Some("Woods"));
+    }
 
     #[test]
     fn placeholders_are_unnamed_or_marked() {
@@ -303,5 +331,23 @@ mod tests {
         println!("skill lines {}: {:?}", skill_lines.len(), skill_lines.iter().take(5).collect::<Vec<_>>());
         assert!(real.len() > 100);
         assert!(count(&|v| v.life > 0) * 10 > real.len() * 9, "life multipliers look misread");
+
+        // The first area each is found in names the `.env` its model is lit with, and that file reads.
+        let lit = count(&|v| v.first_lit_spawn().is_some());
+        let mut envs: Vec<&str> = real.iter().filter_map(|v| v.first_lit_spawn()).map(|s| s.environment.as_str()).collect();
+        envs.sort();
+        envs.dedup();
+        let read = envs.iter().filter(|e| fetch(&crate::ui::links::normalize(e)).is_some_and(|b| crate::parsers::env::Environment::parse(&crate::parsers::utils::decode_text_lossy(&b)).is_some())).count();
+        println!("lit by their first area {} of {} found somewhere · {} .env files, {} read · e.g. {:?}", lit, count(&|v| !v.spawns.is_empty()), envs.len(), read, envs.iter().take(3).collect::<Vec<_>>());
+        assert!(lit * 10 > count(&|v| !v.spawns.is_empty()) * 8, "few areas name an environment");
+        assert!(read * 10 > envs.len() * 9, "{} of {} .env files read", read, envs.len());
+        let sample: Vec<&&str> = envs.iter().step_by((envs.len() / 6).max(1)).collect();
+        let cubed = sample.iter().filter(|e| crate::ui::mesh_preview::lighting::Lighting::load(&crate::ui::links::normalize(e), &|p: &str| fetch(p)).is_some_and(|l| l.diffuse.is_some() && l.specular.is_some())).count();
+        println!("{} of {} sampled areas light with both cubes", cubed, sample.len());
+        assert!(cubed * 2 > sample.len(), "few sampled areas' cubes decode");
+        let common = catalog.common_light.as_ref().expect("an area most are found in");
+        let common_lit = crate::ui::mesh_preview::lighting::Lighting::load(&crate::ui::links::normalize(&common.environment), &|p: &str| fetch(p));
+        println!("found nowhere, lit as in {} ({}) · cubes {:?}", common.area, common.environment, common_lit.as_ref().map(|l| (l.diffuse.is_some(), l.specular.is_some())));
+        assert!(common_lit.is_some_and(|l| l.diffuse.is_some() && l.specular.is_some()), "the common area's light does not read");
     }
 }

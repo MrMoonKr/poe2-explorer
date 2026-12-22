@@ -160,7 +160,7 @@ pub(super) fn problem(ctx: &egui::Context) -> Option<String> {
 }
 
 /// Queues the picture for egui's painter; false when the graphics card cannot draw it and the caller should.
-pub(super) fn draw(painter: &egui::Painter, view: gpu::View) -> bool {
+pub(super) fn draw(painter: &egui::Painter, view: gpu::View, look: gpu::Surround) -> bool {
     let Some(status) = status(painter.ctx()) else {
         return false;
     };
@@ -173,8 +173,10 @@ pub(super) fn draw(painter: &egui::Painter, view: gpu::View) -> bool {
     };
     let rect = view.rect;
     let started = std::time::Instant::now();
-    let scene = gpu::scene(view, |serial| known.get(&serial).copied());
+    let mut scene = gpu::scene(view, |serial| known.get(&serial).copied());
     note(painter.ctx(), "scene", started.elapsed().as_secs_f64() * 1000.0);
+
+    scene.surround(look, rect.size());
     let picture = Picture { scene, rect, pass: painter.ctx().cumulative_pass_nr(), slot: AtomicUsize::new(usize::MAX) };
     painter.add(egui_wgpu::Callback::new_paint_callback(rect, picture));
     true
@@ -260,11 +262,13 @@ struct FrameUniform {
     environment: [f32; 4],
     cube_turn: [f32; 4],
     occlusion: [f32; 4],
+    probe: [f32; 4],
+    sky: [f32; 4],
 }
 
 /// The preview's own lights, for a picture with no area around it: a warm key that casts the shadow and a cool fill.
 pub(super) const KEY_LIGHT: [f32; 3] = [1.7, 1.65, 1.56];
-const FILL_LIGHT: [f32; 3] = [0.37, 0.4, 0.45];
+pub(super) const FILL_LIGHT: [f32; 3] = [0.37, 0.4, 0.45];
 
 /// What `present.wgsl` reads: what the picture is multiplied by before its tone curve.
 #[repr(C)]
@@ -337,6 +341,8 @@ impl FrameUniform {
             },
             cube_turn: [cos, sin, 0.0, 0.0],
             occlusion: [lighting.map_or(3.0, |l| l.env.occlusion_power), 0.0, 0.0, 0.0],
+            probe: scene.probe,
+            sky: [(scene.sky && cubes.is_some()) as u8 as f32, 0.0, 0.0, 0.0],
             clip,
             unclip: render::invert(clip).unwrap_or([0.0; 16]),
             light_clip: render::depth_zero_to_one(scene.light_clip),
@@ -828,6 +834,8 @@ struct Pipelines {
     decals: [wgpu::RenderPipeline; 2],
     /// Ambient occlusion from the depth, multiplied into the picture.
     occlusion: wgpu::RenderPipeline,
+    /// The reference balls, over the finished picture.
+    probe: wgpu::RenderPipeline,
     /// The bloom's steps, by `BloomStep::pipeline`: the cutoff, a step down, the blur along x and along y, the gather.
     bloom: [wgpu::RenderPipeline; 5],
     bloom_layout: wgpu::BindGroupLayout,
@@ -1325,6 +1333,23 @@ impl Pipelines {
             )
         };
         let decals = [decal(false)?, decal(true)?];
+        let probe_module = render::module(device, "probe", &[])?;
+        let probe = render::pipeline(
+            device,
+            PipelineParts {
+                label: "preview probe",
+                layout: &screen_layout,
+                module: &probe_module,
+                vertex_entry: "vs_screen",
+                fragment_entry: "fs_main",
+                topology: triangles,
+                buffers: &[],
+                target: Some((SCENE_FORMAT, Some(wgpu::BlendState { color: premultiplied, alpha: premultiplied }))),
+                depth: None,
+                cull: None,
+                samples,
+            },
+        )?;
         let occlusion_module = render::module(device, "occlusion", if samples > 1 { &["MULTISAMPLED"] } else { &[] })?;
         let occlusion = render::pipeline(
             device,
@@ -1417,6 +1442,7 @@ impl Pipelines {
         Ok(Self {
             decals,
             occlusion,
+            probe,
             bloom,
             bloom_layout,
             flight,
@@ -2411,6 +2437,17 @@ impl Preview {
         }
 
         mark!(self.profiler, encoder, "haze");
+        // The reference balls, over everything the picture drew and before the bloom, so they glow as the model does.
+        if scene.probe[2] > 0.0 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("preview probe"),
+                color_attachments: &[Some(targets.colour_attachment(None))],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.probe);
+            pass.set_bind_group(0, &picture.frame_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
         // The bloom's chain from the finished picture, for `present` to gather.
         if scene.lighting.is_some() {
             if let Some(steps) = picture.bloom_groups.as_ref() {
@@ -2935,6 +2972,89 @@ mod tests {
         assert_eq!(dim(facing, 0.5, "cube_underexposed"), plain);
     }
 
+    /// With the area's cubes, the sky shows them behind the model, and the reference balls stand in the bottom left corner:
+    /// the mirror ball shows the cube, the matte one the light on grey. Without them, the backdrop and the corner stay as they were.
+    #[test]
+    #[ignore = "needs a graphics card"]
+    fn the_sky_and_the_reference_balls_draw_when_asked() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let (width, height) = (256u32, 192u32);
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
+        let cam = Camera::orbit(&navigate::Pose::default(), true, [0.0; 3], 10.0, rect);
+        let corner = |a: f32, b: f32| [0, 1, 2].map(|k| cam.right[k] * a + cam.up[k] * b);
+        let mut mesh = empty();
+        mesh.positions = vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+        mesh.normals = vec![cam.fwd.map(|v| -v); 4];
+        mesh.indices = vec![0, 1, 2, 0, 2, 3];
+        let mesh = mesh.finish();
+        let green = {
+            let mut level = Vec::new();
+            for _ in 0..6 * 16 * 16 {
+                level.extend([0.0f32, 2.0, 0.0, 1.0].map(|v| half::f16::from_f32(v).to_bits()));
+            }
+            Cube { size: 16, levels: vec![level] }
+        };
+        let env = crate::parsers::env::Environment { light: [0.0; 3], env_brightness: 1.0, ..Default::default() };
+        let lighting = Arc::new(Lighting { path: String::new(), env, diffuse: Some(green.clone()), specular: Some(green) });
+        let shot = |surround: gpu::Surround, name: &str| {
+            let view = gpu::View {
+                mesh: &mesh,
+                positions: &mesh.positions,
+                normals: &mesh.normals,
+                tangents: &mesh.tangents,
+                pose: 1,
+                draws: vec![Draw { first: 0, count: 6, material: None, tint: [0.9, 0.1, 0.1], darkest: 0.3, hidden: false }],
+                cam: &cam,
+                rect,
+                lit: true,
+                cull: false,
+                wireframe: false,
+                dark: true,
+                key: cam.fwd.map(|v| -v),
+                fill: cam.right,
+                up: [0.0, 0.0, -1.0],
+                flat_light: cam.fwd.map(|v| -v),
+                centre: [0.0; 3],
+                target: [0.0; 3],
+                radius: 3.0,
+                reach: 3.0,
+                z_up: true,
+                floor: f32::NAN,
+                step: 1.0,
+                line: egui::Color32::GRAY,
+                effects: None,
+                skinning: None,
+                extras: Vec::new(),
+                decals: Vec::new(),
+                lighting: Some(lighting.clone()),
+            };
+            let mut scene = gpu::scene(view, |_| None);
+            scene.surround(surround, rect.size());
+            let pixels = capture(&state, &scene, [width, height], name);
+            move |x: u32, y: u32| {
+                let i = ((y * width + x) * 4) as usize;
+                [pixels[i], pixels[i + 1], pixels[i + 2]]
+            }
+        };
+        let plain = shot(gpu::Surround::default(), "surround_plain");
+        let shown = shot(gpu::Surround { sky: true, probes: true }, "surround_shown");
+        let greenish = |c: [u8; 3]| c[1] as i32 > c[0] as i32 + 60 && c[1] as i32 > c[2] as i32 + 60;
+        // The top right corner: the backdrop's grey without the sky, the green cube with it.
+        assert!(!greenish(plain(width - 3, 3)), "without the sky the corner is {:?}", plain(width - 3, 3));
+        assert!(greenish(shown(width - 3, 3)), "with the sky the corner is {:?}", shown(width - 3, 3));
+        let r = gpu::PROBE_RADIUS;
+        let (mirror, matte) = ((gpu::PROBE_MARGIN + r) as u32, (gpu::PROBE_MARGIN + r + 2.4 * r) as u32);
+        let y = height - (gpu::PROBE_MARGIN + r) as u32;
+        // The mirror ball reflects the green cube; the matte ball is grey lit by green, so green too, and darker.
+        assert!(greenish(shown(mirror, y)), "the mirror ball's middle is {:?}", shown(mirror, y));
+        assert!(shown(matte, y)[1] > shown(matte, y)[0] && shown(matte, y)[1] < shown(mirror, y)[1], "the matte ball's middle is {:?}", shown(matte, y));
+        let (spot, edge) = (plain(mirror, y), plain(width - 3, y));
+        assert!(spot.iter().zip(edge).all(|(a, b)| a.abs_diff(b) <= 2), "without the balls their corner is {:?}, the backdrop {:?}", spot, edge);
+    }
+
     /// A real hideout drawn whole from above as the hideout view draws it, with its doodads, decals and textures, lit by
     /// its `.env` and again by the preview's own lights, for the eye: `%TEMP%\ggpk_wgpu_hideout_*.png`.
     /// `HIDEOUT` picks another `.hideout`.
@@ -3051,7 +3171,11 @@ mod tests {
                 decals: super::super::decal_draws(&hideout.decals, true, &materials, &mut asked),
                 lighting,
             };
-            let scene = gpu::scene(view, |_| None);
+            let mut scene = gpu::scene(view, |_| None);
+            // SURROUND=1 shows the area's sky and the reference balls as the preview's Sky and Balls do.
+            if std::env::var("SURROUND").is_ok_and(|v| v == "1") {
+                scene.surround(gpu::Surround { sky: true, probes: true }, rect.size());
+            }
             let pixels = capture(&state, &scene, size, &name);
             let lit = pixels.chunks_exact(4).filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 30).count();
             assert!(lit * 4 > pixels.len() / 4, "{name}: only {lit} pixels show anything");

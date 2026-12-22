@@ -36,6 +36,11 @@ struct Frame {
     cube_turn: vec4<f32>,
     // x: the power the ambient occlusion is raised to.
     occlusion: vec4<f32>,
+    // The reference balls: x, y the mirror ball's centre on screen (-1 to 1, up positive), z its radius as a share of half
+    // the picture's height (0 for no balls), w the picture's width over its height. The matte ball stands to its right.
+    probe: vec4<f32>,
+    // x: 1 when the background is the area's specular cube; y: the cube's mip it is read at.
+    sky: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;

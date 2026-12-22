@@ -39,6 +39,8 @@ pub struct Environment {
     pub bloom_radius: f32,
     /// What the picture is multiplied by before the bloom is added.
     pub original_intensity: f32,
+    /// The light the game carries with the player (`player_light`): its colour times its intensity.
+    pub player_light: [f32; 3],
 }
 
 impl Default for Environment {
@@ -59,6 +61,7 @@ impl Default for Environment {
             bloom_cutoff: 0.0,
             bloom_radius: 1.0,
             original_intensity: 1.0,
+            player_light: [0.0; 3],
         }
     }
 }
@@ -95,6 +98,10 @@ impl Environment {
             env.env_brightness = float(mapping.get("env_brightness"), 1.0);
             env.direct_light_env_ratio = float(mapping.get("direct_light_env_ratio"), 0.0);
             env.cube_turn = float(mapping.get("hor_angle"), 0.0);
+        }
+        if let Some(player) = doc.get("player_light") {
+            let intensity = float(player.get("intensity"), 1.0);
+            env.player_light = colour(player.get("colour")).unwrap_or([1.0; 3]).map(|c| c * intensity);
         }
         env.exposure = float(doc.pointer("/camera/exposure"), 1.0);
         env.grading = path(doc.pointer("/post_transform/texture"));
@@ -174,7 +181,8 @@ mod tests {
           "environment_mapping": { "diffuse_cube": "Art/a_diffuse.dds", "specular_cube": "", "env_brightness": 0.3, "hor_angle": 1.57 },
           "camera": { "exposure": 1.25 },
           "post_transform": { "texture": "Metadata/x.env.post.dds" },
-          "post_processing": { "hdr_bloom_cutoff": 0.2, "hdr_bloom_radius": 1.5 }
+          "post_processing": { "hdr_bloom_cutoff": 0.2, "hdr_bloom_radius": 1.5 },
+          "player_light": { "colour": [1.0, 0.5, 0.25], "intensity": 2.0 }
         }"#;
         let env = Environment::parse(text).unwrap();
         assert_eq!(env.light, [2.0, 1.0, 0.5]);
@@ -185,6 +193,7 @@ mod tests {
         assert_eq!(env.grading.as_deref(), Some("Metadata/x.env.post.dds"));
         assert_eq!((env.bloom_cutoff, env.bloom_radius, env.occlusion_power), (0.2, 1.5, 3.0));
         assert!((env.bloom_intensity() - 1.25 * 0.3).abs() < 1e-6);
+        assert_eq!(env.player_light, [2.0, 1.0, 0.5]);
         let up = env.toward_light();
         assert!(up[2] < 0.0 && (up.iter().map(|v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
         assert_eq!(Environment::parse("{}").unwrap(), Environment::default());

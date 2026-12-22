@@ -1125,6 +1125,12 @@ pub struct MeshPreviewState {
     pub z_up: bool,
     pub textured: bool,
     pub lit: bool,
+    /// Light from the area's `.env` when one is given, rather than the preview's own lights.
+    pub env: bool,
+    /// Show the area's specular cube behind the model while it lights it.
+    pub sky: bool,
+    /// Show the mirror and matte reference balls and what lights the picture, while it is lit.
+    pub probes: bool,
     /// The key light's yaw and pitch, around the model like the camera's.
     light: [f32; 2],
     pub shape: Option<usize>,
@@ -1140,7 +1146,7 @@ pub struct MeshPreviewState {
 
 impl Default for MeshPreviewState {
     fn default() -> Self {
-        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, timings: false, picture: None, shadow: None }
+        Self { pose: navigate::Pose::default(), home: navigate::Pose::default(), goal: None, wireframe: false, cull: true, z_up: true, textured: true, lit: true, env: true, sky: true, probes: true, light: [-0.35, 0.95], shape: None, bones: false, gpu: true, timings: false, picture: None, shadow: None }
     }
 }
 
@@ -1325,7 +1331,13 @@ impl MeshPreview {
 
     /// The mesh as `motion` moves it, with its bones drawn over it when asked; the camera still frames the bind pose.
     pub fn show_posed(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_all(ui, id, mesh, motion, &[], motion.and_then(|m| m.effects.as_ref()), &Room::default(), state, materials, wanted);
+        Self::show_posed_in(ui, id, mesh, motion, &Room::default(), state, materials, wanted);
+    }
+
+    /// As [`Self::show_posed`], lit by the room's `.env` while its Env toggle is on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_posed_in(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
+        Self::show_all(ui, id, mesh, motion, &[], motion.and_then(|m| m.effects.as_ref()), room, state, materials, wanted);
     }
 
     /// The mesh with other still models standing around it, each at its places. Only the graphics card draws those;
@@ -1361,6 +1373,18 @@ impl MeshPreview {
             }
             if !is_skeleton {
                 ui.toggle_value(&mut state.lit, "Lit").on_hover_text("Light the model with its normal and gloss maps and cast a shadow; shift-drag moves the light");
+                if let Some(lighting) = room.lighting {
+                    let hint = format!("Light with {}: its sun, its colour and its environment cubes. Off, the preview's own lights stand in.", lighting.path);
+                    ui.add_enabled_ui(state.lit, |ui| ui.toggle_value(&mut state.env, "Env").on_hover_text(hint).on_disabled_hover_text("Turn Lit on to light with the area's environment"));
+                    ui.add_enabled_ui(state.lit && state.env, |ui| {
+                        ui.toggle_value(&mut state.sky, "Sky").on_hover_text("Show the area's specular cube behind the model: the light each way it comes from").on_disabled_hover_text("Turn Lit and Env on to see the area's sky")
+                    });
+                }
+                ui.add_enabled_ui(state.lit, |ui| {
+                    ui.toggle_value(&mut state.probes, "Balls")
+                        .on_hover_text("Show a mirror ball and a grey ball lit as the model is, and what the light is made of")
+                        .on_disabled_hover_text("Turn Lit on to see the reference balls")
+                });
             }
             if !is_skeleton && !links.is_empty() {
                 ui.toggle_value(&mut state.bones, "Bones").on_hover_text("Draw the skeleton over the model");
@@ -1483,7 +1507,7 @@ impl MeshPreview {
         let hidden = |tri: usize| shape_materials.get(shape_of(tri)).copied().flatten().is_some_and(|m| m.hidden);
         if state.gpu {
             // A room with an environment is lit from where its `.env` puts the light; the preview's own light turns otherwise.
-            let lighting = room.lighting.filter(|_| state.z_up);
+            let lighting = room.lighting.filter(|_| state.z_up && state.env);
             let key = match lighting {
                 Some(lighting) => lighting.env.toward_light(),
                 None => look(state.light[0], state.light[1], state.z_up).map(|axis| -axis),
@@ -1552,13 +1576,17 @@ impl MeshPreview {
             };
             let timings = gpu::timings(ui.ctx(), state.timings);
             let light_colour = lighting.map_or(wgpu_view::KEY_LIGHT, |l| l.env.light);
-            if gpu::draw(&painter, view) {
+            if gpu::draw(&painter, view, gpu::Surround { sky: state.sky, probes: state.probes }) {
                 if state.bones {
                     draw_bones(&painter, 1.5);
                 }
-                if lit {
+                // An area with its sun turned off has no light to place.
+                if lit && light_colour.iter().any(|c| *c > 0.0) {
                     let moved = light_ball(ui, &painter, &cam, centre, radius, key, light_colour, resp.id, lighting.is_none());
                     state.light = turn_light(state.light, moved);
+                }
+                if lit && state.probes {
+                    light_summary(&painter, rect, lighting.map(|l| &**l), key, world_up, dark);
                 }
                 gizmo.draw(&painter, dark);
                 if let Some(timings) = timings.filter(|_| state.timings) {
@@ -1706,6 +1734,63 @@ impl MeshPreview {
         }
         gizmo.draw(&painter, dark);
     }
+}
+
+/// What lights the picture, in a box beside the reference balls: the area's sun, its cubes and the player's light, or the
+/// preview's own lights. `toward` is the way to the key light and `up` the world's up.
+fn light_summary(painter: &egui::Painter, rect: Rect, lighting: Option<&lighting::Lighting>, toward: [f32; 3], up: [f32; 3], dark: bool) {
+    let lines = summary_lines(lighting, toward, up);
+    let font = egui::FontId::proportional(11.0);
+    let (text_colour, weak) = if dark { (Color32::from_gray(225), Color32::from_gray(150)) } else { (Color32::from_gray(30), Color32::from_gray(100)) };
+    let line_height = 15.0;
+    let left = rect.left() + gpu::PROBE_MARGIN * 2.0 + gpu::PROBE_RADIUS * 4.4;
+    let top = rect.bottom() - gpu::PROBE_MARGIN - line_height * lines.len() as f32;
+    let galleys: Vec<_> = lines.iter().enumerate().map(|(i, (_, text))| painter.layout_no_wrap(text.clone(), font.clone(), if i == 0 { text_colour } else { weak })).collect();
+    let width = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max) + 22.0;
+    let back = Rect::from_min_size(Pos2::new(left - 6.0, top - 4.0), Vec2::new(width + 12.0, line_height * lines.len() as f32 + 6.0));
+    painter.rect_filled(back, 4.0, if dark { Color32::from_black_alpha(150) } else { Color32::from_white_alpha(190) });
+    for (i, ((swatch, _), galley)) in lines.iter().zip(galleys).enumerate() {
+        let y = top + i as f32 * line_height;
+        if let Some(colour) = swatch {
+            let rgb = light_display(*colour).map(|c| (c * 255.0) as u8);
+            let square = Rect::from_min_size(Pos2::new(left, y + 2.0), Vec2::splat(10.0));
+            painter.rect_filled(square, 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+            painter.rect_stroke(square, 2.0, Stroke::new(1.0, Color32::from_black_alpha(120)), egui::StrokeKind::Inside);
+        }
+        painter.galley(Pos2::new(left + if swatch.is_some() { 16.0 } else { 0.0 }, y), galley, text_colour);
+    }
+}
+
+/// The lines `light_summary` shows, each with the colour of the light it names when it names one.
+fn summary_lines(lighting: Option<&lighting::Lighting>, toward: [f32; 3], up: [f32; 3]) -> Vec<(Option<[f32; 3]>, String)> {
+    let rgb = |c: [f32; 3]| format!("{:.2} {:.2} {:.2}", c[0], c[1], c[2]);
+    let height = dot(toward, up).clamp(-1.0, 1.0).asin().to_degrees();
+    let Some(lighting) = lighting else {
+        return vec![
+            (None, "The preview's own lights".to_string()),
+            (Some(wgpu_view::KEY_LIGHT), format!("Key {} · {:.0}° up · drag the ball", rgb(wgpu_view::KEY_LIGHT), height)),
+            (Some(wgpu_view::FILL_LIGHT), format!("Fill {} · beside the camera", rgb(wgpu_view::FILL_LIGHT))),
+            (None, "Sky over ground stands in for the cubes".to_string()),
+        ];
+    };
+    let env = &lighting.env;
+    let name = lighting.path.rsplit('/').next().unwrap_or(&lighting.path);
+    let mut lines = vec![(None, format!("Lit as in {}", name))];
+    lines.push(match env.light.iter().any(|c| *c > 0.0) {
+        true => (Some(env.light), format!("Sun {} · {:.0}° up{}", rgb(env.light), height, if env.shadows { " · shadows" } else { "" })),
+        false => (None, "No sun: only the cubes light it".to_string()),
+    });
+    lines.push(match (lighting.diffuse.is_some(), lighting.specular.is_some()) {
+        (true, true) => (None, format!("Cubes × {:.2}{}", env.env_brightness, if env.direct_light_env_ratio > 0.0 { format!(", sun back through them × {:.2}", env.direct_light_env_ratio) } else { String::new() })),
+        _ => (None, "Cubes not read: the sky over ground stands in".to_string()),
+    });
+    if env.player_light.iter().any(|c| *c > 0.0) {
+        lines.push((Some(env.player_light), format!("Player light {} · not drawn", rgb(env.player_light))));
+    }
+    if (env.exposure - 1.0).abs() > 1e-3 {
+        lines.push((None, format!("Exposure × {:.2}", env.exposure)));
+    }
+    lines
 }
 
 /// The light's yaw and pitch after a drag of `d` points, as shift-dragging the picture turns it.
