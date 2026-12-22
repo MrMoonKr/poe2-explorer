@@ -1280,7 +1280,7 @@ impl Pipelines {
         let colour = |src, dst| wgpu::BlendState { color: wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add }, alpha: keep };
         use wgpu::BlendFactor::{One, OneMinusSrcAlpha, SrcAlpha};
         let blends = [colour(SrcAlpha, OneMinusSrcAlpha), colour(One, One), colour(One, OneMinusSrcAlpha)];
-        let card_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3];
+        let card_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4];
         let corner_attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 8 => Float32x3];
         let instance_attributes = wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Float32x3, 7 => Float32x3, 9 => Float32];
         let card_buffers = [Some(wgpu::VertexBufferLayout { array_stride: (VERTEX * 4) as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &card_attributes })];
@@ -2538,8 +2538,8 @@ mod tests {
             vertices.extend_from_slice(&near(a, b));
             vertices.extend_from_slice(&[u, v]);
             vertices.extend_from_slice(&colour);
-            // Full life, the first seed, no atlas cell.
-            vertices.extend_from_slice(&[1.0, 0.0, -1.0]);
+            // Full life, the first seed, no atlas cell, newly born.
+            vertices.extend_from_slice(&[1.0, 0.0, -1.0, 0.0]);
         }
         assert_eq!(vertices.len(), 6 * VERTEX);
         let draw = gpu::EffectDraw { first: 0, count: 6, model: None, flown: false, pooled: false, low: false, blend, look, cells: [1.0, 1.0], textures: Vec::new(), shader_textures: Vec::new() };
@@ -2744,6 +2744,7 @@ mod tests {
         let mut p = vec![start[0], start[1], start[2], age, launch[0], launch[1], launch[2], 0.0, half, half, 0.0, 0.0];
         p.extend_from_slice(&colour);
         p.extend_from_slice(&[1.0, 0.5, -1.0, 0.0]);
+        p.extend_from_slice(&[0.0; 4]);
         assert_eq!(p.len(), PARTICLE);
         p
     }

@@ -101,8 +101,8 @@ struct EffectOut {
     @builtin(position) position: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) colour: vec4<f32>,
-    // x life, y seed, z atlas cell (negative: picked from the seed).
-    @location(2) extra: vec3<f32>,
+    // x the share of alpha its life leaves, y seed, z atlas cell (negative: picked from the seed), w the share of its life gone.
+    @location(2) extra: vec4<f32>,
     // A model particle's centre in clip space.
     @location(3) centre: vec4<f32>,
     @location(4) world: vec3<f32>,
@@ -161,7 +161,7 @@ fn vs_main(
     let p = centre + at.x * axis_x + at.y * axis_y + at.z * axis_z;
     out.uv = uv;
     out.colour = colour;
-    out.extra = extra;
+    out.extra = vec4<f32>(extra, phase);
     out.centre = frame.clip * vec4<f32>(centre, 1.0);
     out.world = p;
     out.normal = normal.x * axis_x + normal.y * axis_y + normal.z * axis_z;
@@ -206,7 +206,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> EffectOut {
     var out: EffectOut;
     out.uv = vec2<f32>(0.5 + 0.5 * corner.x, 0.5 - 0.5 * corner.y);
     out.colour = p.colour;
-    out.extra = p.extra.xyz;
+    out.extra = vec4<f32>(p.extra.xyz, p.life.x);
     out.centre = vec4<f32>(0.0, 0.0, 0.0, 1.0);
     out.world = world;
     out.normal = vec3<f32>(0.0);
@@ -215,7 +215,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> EffectOut {
 }
 #else
 @vertex
-fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) colour: vec4<f32>, @location(3) extra: vec3<f32>) -> EffectOut {
+fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) colour: vec4<f32>, @location(3) extra: vec4<f32>) -> EffectOut {
     var out: EffectOut;
     out.uv = uv;
     out.colour = colour;
@@ -457,6 +457,9 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
             }
         } else if (shape == 8) {
             value = vec4<f32>(mix(remap_at(i * 8), remap_at(i * 8 + 1), seed3));
+        } else if (shape == 10) {
+            // LifetimeData_ToChannel: its curve at the share of the particle's life gone.
+            value = vec4<f32>(remap(i, in.extra.w));
         } else if (shape >= 5) {
             // The particle's colour carries the albedo curve over its life, which the game applies before channels are copied.
             var source = glow;

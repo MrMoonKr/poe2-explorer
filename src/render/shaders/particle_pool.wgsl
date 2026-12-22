@@ -343,7 +343,7 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
     let r = records[i];
     let now = settings.eye.w;
     if (r.life.x <= 0.0) {
-        particles[i] = Particle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, -1.0, EMPTY_RUN));
+        particles[i] = Particle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, -1.0, EMPTY_RUN), vec4<f32>(0.0));
         flights[i] = Flight(vec4<f32>(0.0), vec4<f32>(0.0));
         renders[i] = RenderParticle(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, EMPTY_RUN), vec4<f32>(0.0), vec4<f32>(0.0, 0.0, -1.0, 0.0), vec4<f32>(0.0));
         write_engine(i, renders[i]);
@@ -395,7 +395,7 @@ fn advance(@builtin(global_invocation_id) id: vec3<u32>) {
     } else if (r.cells.x > 0.0) {
         cell = floor(f * r.cells.x);
     }
-    particles[i] = Particle(start, launch, vec4<f32>(half, r.life.z + r.life.w * age, r.shape.w), colour, vec4<f32>(fade, r.shape.z, cell, r.cells.w));
+    particles[i] = Particle(start, launch, vec4<f32>(half, r.life.z + r.life.w * age, r.shape.w), colour, vec4<f32>(fade, r.shape.z, cell, r.cells.w), vec4<f32>(f, 0.0, 0.0, 0.0));
     flights[i] = Flight(vec4<f32>(s.at.xyz, distance(s.at.xyz, settings.eye.xyz)), vec4<f32>(s.velocity.xyz, 0.0));
     let roll = r.life.z + r.life.w * age;
     // As a model: its size along each axis, the card's halves undone by the card size and the same for depth, then

@@ -15,11 +15,11 @@ const MAX_SPRITES: usize = 30_000;
 pub const MAX_MODEL_VERTICES: usize = 3_000_000;
 const STILL: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 /// Floats per vertex: position, texture coordinates, colour, then life, seed and atlas cell.
-pub const VERTEX: usize = 12;
+pub const VERTEX: usize = 13;
 /// Floats per model particle: colour, life, seed and atlas cell, then its centre and the model's three axes.
 pub const INSTANCE: usize = 20;
 /// Floats per particle the graphics card moves itself: its start and age, its launch and emitter, its card, colour and the rest.
-pub const PARTICLE: usize = 20;
+pub const PARTICLE: usize = 24;
 /// Floats per emitter's motion as the graphics card plays it: acceleration and drag, wind and turbulence, then whether it bounces.
 pub const PHYSICS: usize = 12;
 
@@ -103,6 +103,8 @@ pub struct RibbonPoint {
     pub u: f32,
     pub colour: [f32; 4],
     pub fade: f32,
+    /// The share of its life gone.
+    pub phase: f32,
 }
 
 pub struct Batch {
@@ -646,6 +648,7 @@ pub fn frame_without(effects: &Effects, skeleton: &Skeleton, clock: &Clock, pose
                     u,
                     colour: times(t.colour.at(f), life_colour),
                     fade,
+                    phase: f,
                 });
             }
             if ribbon.len() >= 2 {
@@ -675,11 +678,12 @@ pub struct Pieces {
     pub runs: Vec<Run>,
 }
 
-fn vertex(out: &mut Vec<f32>, p: [f32; 3], uv: [f32; 2], colour: [f32; 4], fade: f32, seed: f32, cell: f32) {
+#[allow(clippy::too_many_arguments)]
+fn vertex(out: &mut Vec<f32>, p: [f32; 3], uv: [f32; 2], colour: [f32; 4], fade: f32, seed: f32, cell: f32, phase: f32) {
     out.extend_from_slice(&p);
     out.extend_from_slice(&uv);
     out.extend_from_slice(&colour);
-    out.extend_from_slice(&[fade, seed, cell]);
+    out.extend_from_slice(&[fade, seed, cell, phase]);
 }
 
 /// The cards the graphics card flies and turns itself, `PARTICLE` floats each, a run a batch, unsorted.
@@ -706,6 +710,7 @@ pub fn particles(frame: &Frame) -> Particles {
             out.data.extend_from_slice(&[s.half[0], s.half[1], s.roll, face]);
             out.data.extend_from_slice(&s.colour);
             out.data.extend_from_slice(&[s.fade, s.seed, s.cell, group]);
+            out.data.extend_from_slice(&[s.phase, 0.0, 0.0, 0.0]);
         }
         let count = out.data.len() / PARTICLE - first;
         if count > 0 {
@@ -770,7 +775,7 @@ pub fn triangles(frame: &Frame, meshes: &[ParticleMesh], right: [f32; 3], up: [f
             let corner = |sx: f32, sy: f32| add(s.centre, add(scale(x, sx * s.half[0]), scale(y, sy * s.half[1])));
             let quad = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
             for (sx, sy) in quad {
-                vertex(&mut out, corner(sx, sy), [0.5 + 0.5 * sx, 0.5 - 0.5 * sy], s.colour, s.fade, s.seed, s.cell);
+                vertex(&mut out, corner(sx, sy), [0.5 + 0.5 * sx, 0.5 - 0.5 * sy], s.colour, s.fade, s.seed, s.cell, s.phase);
             }
         }
         for ribbon in &batch.ribbons {
@@ -789,7 +794,7 @@ pub fn triangles(frame: &Frame, meshes: &[ParticleMesh], right: [f32; 3], up: [f
                 let (p, q) = (&ribbon[i], &ribbon[i + 1]);
                 let ((pa, pb), (qa, qb)) = (edges[i], edges[i + 1]);
                 for (at, uv, point) in [(pa, [p.u, 0.0], p), (pb, [p.u, 1.0], p), (qb, [q.u, 1.0], q), (pa, [p.u, 0.0], p), (qb, [q.u, 1.0], q), (qa, [q.u, 0.0], q)] {
-                    vertex(&mut out, at, uv, point.colour, point.fade, 0.5, -1.0);
+                    vertex(&mut out, at, uv, point.colour, point.fade, 0.5, -1.0, point.phase);
                 }
             }
         }

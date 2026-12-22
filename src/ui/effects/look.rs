@@ -29,6 +29,55 @@ pub const FACING: u8 = 4;
 pub const FROM: u8 = 5;
 /// The shape of a layer that is one number per particle, picked between its first two remap values.
 pub const PICKED: u8 = 8;
+/// The shape of a layer that is one number per particle, its remap read at the share of its life gone (`LifetimeData_ToChannel`).
+pub const LIFE: u8 = 10;
+
+/// Graph modules that write the ambient occlusion, which otherwise stays the game's 1 (`IndirectColor.w`): a later copy
+/// from it reads what this view does not know.
+const WRITES_OCCLUSION: &[&str] = &[
+    "addnormalaogloss_texinit",
+    "aotex",
+    "basic_flipbooklooppbr",
+    "basic_flipbookpbr",
+    "data_groundnormals",
+    "data_groundnormals_triplanar",
+    "data_inheritnormals",
+    "data_inheritoriginalmaterial",
+    "data_samplenormals",
+    "decal_sampler_dielectric_flipbook",
+    "decal_sampler_dieletric",
+    "dielectric",
+    "dielectricspecgloss_grdtbn",
+    "disablereprojectedlight",
+    "explosion_normalaoheat",
+    "extranormal_local",
+    "extranormal_world",
+    "flipbookrandompick_dielectricspecglossbn",
+    "flipbookrandompick_dielectricspecglossbn_ssrefrac",
+    "groundbreak_direction",
+    "groundbreak_radial",
+    "groundtexture_onmeshparticles",
+    "inherit_samplenormal_texcalc",
+    "inherit_samplenormal_texturing",
+    "innermaterial_local",
+    "innermaterial_world",
+    "innermaterial_tileground",
+    "normal_add",
+    "normalonly",
+    "pbr_normalaogloss",
+    "pbrspeccolouraoglossalpha",
+    "prtcl_pbr_alpha",
+    "prtcl_pbrspeccolouraoglossalpha",
+    "shattered_insidematerial",
+    "sim_smoke",
+    "sim_smoke_samplegroundalbedo",
+    "smoke",
+    "specularpbr",
+    "trail_samplerpbr",
+    "vertex_ground_cracks",
+    "vtx_ground_cracks",
+    "vtx_ground_cracks_byalpha",
+];
 /// The shape of a `DISTORT` layer that is the game's muddle (`UTILITY_MuddleTexture`): a remapped grey noise the masks after it
 /// may move their coordinates by, each as far as its `muddle` says.
 pub const MUDDLE: u8 = 9;
@@ -459,7 +508,12 @@ impl Look {
         let mut distort: Option<Layer> = None;
         // The vertex alpha over life, which a ring may be scaled by.
         let mut vertex_alpha: Option<[f32; 8]> = None;
+        // The ambient occlusion is still the game's 1, no module having written it.
+        let mut occlusion_known = true;
         for (at, g) in instances.iter().enumerate() {
+            if WRITES_OCCLUSION.contains(&g.name.as_str()) {
+                occlusion_known = false;
+            }
             if g.unlit {
                 look.lit = false;
             }
@@ -589,6 +643,20 @@ impl Look {
                 // Over the particle's life: the other times it may run over are taken as that.
                 "lifetimedata_to_vertexcolor" if g.uint("Channel") == 3 => vertex_alpha = Some(sampled(g.curve("Lifetime Control"))),
                 "lifetimedata_to_vertexcolor" => {}
+                // Over the particle's own life; the emitter's, a timeline's or custom data are not known to the cards here.
+                "lifetimedata_tochannel" if g.uint("Lifetime Type") != 0 || g.uint("Operation on Channel") > 7 => look.skipped.push(g.name.clone()),
+                // Its channels past emissive are subsurface, specular, glossiness and occlusion, which this view does not draw.
+                "lifetimedata_tochannel" => match drawn(g.uint("Channel to Affect")) {
+                    Some(target) => layers.push(Layer {
+                        shape: LIFE,
+                        target,
+                        op: g.uint("Operation on Channel") as u8,
+                        scalar: g.float("Operations Scalar"),
+                        remap: sampled(g.curve("Lifetime Control Curve")),
+                        ..Layer::plain()
+                    }),
+                    None => occlusion_known &= g.uint("Channel to Affect") != 6,
+                },
                 "uv_ctrls" => {
                     // The game's ScaleUVMaya: scaled about its pivot, given in Maya's coordinates with v upward, then moved.
                     let [sx, sy, mx, my] = g.floats::<4>("00. Scale & Move UV");
@@ -810,6 +878,15 @@ impl Look {
                         }
                     }
                     (from, Some(target)) if from <= 2 => layers.push(Layer { shape: FROM + from as u8, target, op: g.uint("Operation") as u8, remap: sampled(g.curve("Adjustment Curve")), ..Layer::plain() }),
+                    // From the occlusion no module has written: the game's 1 through the curve, the same for every particle.
+                    (5, Some(target)) if occlusion_known => {
+                        let one = g.curve("Adjustment Curve").map_or(1.0, |c| c.at(1.0));
+                        let mut remap = [0.0; 8];
+                        remap[..2].copy_from_slice(&[one, one]);
+                        layers.push(Layer { shape: PICKED, target, op: g.uint("Operation") as u8, scalar: g.float("Operations Scalar"), remap, ..Layer::plain() });
+                    }
+                    // Into a channel this view does not draw: nothing changes here, but the occlusion may be no longer 1.
+                    (_, None) if g.uint("Operation") <= 7 => occlusion_known &= g.uint("To Channel") != 5,
                     _ => look.skipped.push(g.name.clone()),
                 },
                 "channel_randomness" => match drawn(g.uint("Channel to Affect")) {
@@ -1285,6 +1362,40 @@ mod tests {
         assert_eq!(look.layers.iter().map(|l| (l.radial, l.collapse)).collect::<Vec<_>>(), vec![(true, 0.0), (true, -1.0), (false, 0.0)]);
     }
 
+    /// LifetimeData_ToChannel lays its curve over the particle's life on a channel; over another time it is skipped, and
+    /// onto a channel this view does not draw it changes nothing.
+    #[test]
+    fn a_lifetime_curve_onto_a_channel() {
+        let curve = r#""Lifetime Control Curve": {"A": {"points": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 1.0}]}}"#;
+        let look = Look::from_instances(&[
+            instance("lifetimedata_tochannel", &format!(r#"{{"Channel to Affect": {{"value": 1}}, "Operation on Channel": {{"value": 6}}, "Operations Scalar": {{"value": 0.3}}, {curve}}}"#)),
+            instance("lifetimedata_tochannel", &format!(r#"{{"Channel to Affect": {{"value": 4}}, {curve}}}"#)),
+            instance("lifetimedata_tochannel", &format!(r#"{{"Channel to Affect": {{"value": 2}}, "Lifetime Type": {{"value": 5}}, {curve}}}"#)),
+        ]);
+        assert_eq!(look.layers.len(), 1);
+        let layer = &look.layers[0];
+        assert_eq!((layer.shape, layer.target, layer.op, layer.scalar), (LIFE, 1, 6, 0.3));
+        assert!(layer.remap[0].abs() < 1e-6 && (layer.remap[7] - 1.0).abs() < 1e-6, "{:?}", layer.remap);
+        assert_eq!(look.skipped, vec!["lifetimedata_tochannel".to_string()]);
+    }
+
+    /// A copy from the ambient occlusion reads the game's 1 through its curve while nothing has written it; after a module
+    /// that does, it is skipped. A copy into a channel this view does not draw changes nothing.
+    #[test]
+    fn a_copy_from_the_occlusion_no_module_wrote() {
+        let copy = || instance("channeltochannel", r#"{"From Channel": {"value": 5}, "To Channel": {"value": 2}, "Operation": {"value": 2}, "Adjustment Curve": {"A": {"points": [{"time": 0.0, "value": 0.0}, {"time": 1.0, "value": 0.4}]}}}"#);
+        let look = Look::from_instances(&[copy(), instance("channeltochannel", r#"{"From Channel": {"value": 1}, "To Channel": {"value": 3}}"#)]);
+        assert_eq!(look.layers.len(), 1);
+        let layer = &look.layers[0];
+        assert_eq!((layer.shape, layer.target, layer.op), (PICKED, 2, 2));
+        assert!((layer.remap[0] - 0.4).abs() < 1e-6 && (layer.remap[1] - 0.4).abs() < 1e-6);
+        assert!(look.skipped.is_empty(), "{:?}", look.skipped);
+        let written = Look::from_instances(&[instance("pbr_normalaogloss", "{}"), copy()]);
+        assert!(written.skipped.contains(&"channeltochannel".to_string()), "{:?}", written.skipped);
+        let copied_in = Look::from_instances(&[instance("channeltochannel", r#"{"From Channel": {"value": 1}, "To Channel": {"value": 5}}"#), copy()]);
+        assert_eq!(copied_in.skipped, vec!["channeltochannel".to_string()]);
+    }
+
     /// The old flipbook cuts every texture into a strip across, stepped by the clock at its speed in cells a second.
     #[test]
     fn the_old_flipbook_steps_a_strip_by_the_clock() {
@@ -1387,6 +1498,18 @@ mod survey {
         let mut modules = HashMap::<String, usize>::new();
         let find: Vec<String> = std::env::var("SURVEY_FIND").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
         let mut found = HashMap::<String, Vec<String>>::new();
+        // `SURVEY_PARAMS=module:a,b`: how many of that module's uses set its parameters `a` and `b` to each pair of values.
+        let asked = std::env::var("SURVEY_PARAMS").ok();
+        let (wanted_module, wanted_params) = asked.as_deref().and_then(|v| v.split_once(':')).map_or(("", Vec::new()), |(m, ps)| (m, ps.split(',').collect()));
+        let mut settings = HashMap::<String, usize>::new();
+        // `SURVEY_ALONGSIDE=module:param=value`: the modules that come before such a use in its material, by how many.
+        let alongside = std::env::var("SURVEY_ALONGSIDE").ok();
+        let beside: Option<(&str, &str, &str)> = alongside.as_deref().and_then(|v| {
+            let (m, rest) = v.split_once(':')?;
+            let (p, value) = rest.split_once('=')?;
+            Some((m, p, value))
+        });
+        let mut before = HashMap::<String, usize>::new();
         for path in &paths {
             let Some(doc) = read_json(path, &mut loader) else { continue };
             let instances = graphs.instances(&doc, &mut loader);
@@ -1395,6 +1518,18 @@ mod survey {
                 // `SURVEY_FIND=a,b`: a few of the materials that use these modules, to look one up.
                 if find.contains(&i.name) && found.entry(i.name.clone()).or_default().len() < 3 {
                     found.get_mut(&i.name).unwrap().push(path.clone());
+                }
+                if i.name == wanted_module {
+                    let values: Vec<String> = wanted_params.iter().map(|p| i.value(p).map_or("-".to_string(), Value::to_string)).collect();
+                    *settings.entry(values.join(" ")).or_default() += 1;
+                }
+            }
+            if let Some((m, p, value)) = beside {
+                if let Some(at) = instances.iter().position(|i| i.name == m && i.value(p).map(Value::to_string).as_deref() == Some(value)) {
+                    for name in instances[..at].iter().map(|i| &i.name).collect::<std::collections::HashSet<_>>() {
+                        *before.entry(name.clone()).or_default() += 1;
+                    }
+                    *before.entry(format!("(uses) {m}")).or_default() += 1;
                 }
             }
             let look = Look::from_instances(&instances);
@@ -1426,6 +1561,16 @@ mod survey {
         }
         for (name, paths) in &found {
             println!("found {name} in {paths:?}");
+        }
+        let mut before: Vec<_> = before.into_iter().collect();
+        before.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for (name, n) in before.iter().take(40) {
+            println!("before {n:>6} {name}");
+        }
+        let mut settings: Vec<_> = settings.into_iter().collect();
+        settings.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        for (values, n) in settings.iter().take(40) {
+            println!("set {n:>6} {wanted_module} {wanted_params:?} = {values}");
         }
         // Every module that plays a flipbook or a baked simulation, and whether this view reads it.
         for (name, n) in modules.iter().filter(|(name, _)| name.contains("flip") || name.starts_with("sim_")) {

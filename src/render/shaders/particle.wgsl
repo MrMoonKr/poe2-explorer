@@ -9,6 +9,8 @@ struct Particle {
     colour: vec4<f32>,
     // x the share of alpha its life leaves, y its seed, z its atlas cell, w its run, by which it is sorted.
     extra: vec4<f32>,
+    // x the share of its life gone.
+    life: vec4<f32>,
 }
 
 struct Flight {
