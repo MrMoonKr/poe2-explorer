@@ -128,9 +128,18 @@ impl Default for AppSettings {
 
 use std::path::PathBuf;
 
-/// The file the settings are kept in: `config.ini` beside the program, so each copy of it keeps its own.
+/// The file the settings are kept in: `config.ini` beside the program, so each copy of it keeps its own. Cargo puts the
+/// tests, and the programs they run, in the `deps` folder below the programs, and those share the programs' file.
 pub fn config_path() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join(CONFIG_FILENAME))
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    Some(beside_the_programs(&dir).join(CONFIG_FILENAME))
+}
+
+fn beside_the_programs(dir: &std::path::Path) -> &std::path::Path {
+    match (dir.file_name(), dir.parent()) {
+        (Some(name), Some(up)) if name == "deps" => up,
+        _ => dir,
+    }
 }
 
 pub const CONFIG_FILENAME: &str = "config.ini";
@@ -586,6 +595,15 @@ mod saved_settings_tests {
 #[cfg(test)]
 mod config_ini_tests {
     use super::*;
+
+    /// A test, in cargo's `deps` folder, reads the settings the programs one folder up keep.
+    #[test]
+    fn tests_share_the_programs_config_ini() {
+        let release = std::path::Path::new("target").join("release");
+        assert_eq!(beside_the_programs(&release.join("deps")), release);
+        assert_eq!(beside_the_programs(&release), release);
+        assert_eq!(config_path().unwrap().parent().unwrap().file_name().unwrap(), std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().file_name().unwrap());
+    }
 
     /// An INI file's section is read and written without disturbing the rest of the file.
     #[test]

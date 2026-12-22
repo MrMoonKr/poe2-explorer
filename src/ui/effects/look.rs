@@ -520,6 +520,26 @@ impl Look {
                     }
                     layers.push(Layer { texture: Some(texture), target: BOTH, frames, ..Layer::plain() });
                 }
+                // A smoke simulation baked into a square flipbook (SIM_Smoke, SIM_Smoke2): each cell holds the normal in red
+                // and green, the smoke's density in blue and its cover in alpha. SampleFlipbookOnce2 plays it once over
+                // the particle's life; the main colour is the light it lets through (the SSS colour) times the density.
+                "sim_smoke" | "sim_smoke2" => {
+                    let (texture, size, sss) = if g.name == "sim_smoke" {
+                        ("- SIMULATION TEXTURE", "00. Number of Frames", "04. SSS Color ( Main Color )")
+                    } else {
+                        ("02.NormalDensity_Tex", "00.FlipbookSize(X,Y)", "06.SSS_RGB")
+                    };
+                    let Some(texture) = g.texture(texture) else { continue };
+                    let n = if g.has(size) { g.float(size).max(1.0) } else { 4.0 };
+                    let frames = [n, n];
+                    if g.float("- Random Frame per Particle") == 0.0 {
+                        look.flipbook = Some(frames);
+                    }
+                    let colour = if g.has(sss) { g.floats::<3>(sss) } else { [0.5; 3] };
+                    look.tint = std::array::from_fn(|i| look.tint[i] * colour[i]);
+                    layers.push(Layer { texture: Some(texture.clone()), channel: 3, target: 0, frames, ..Layer::plain() });
+                    layers.push(Layer { texture: Some(texture), channel: 4, target: 1, frames, ..Layer::plain() });
+                }
                 "col_rgb_mult" | "rgbmult_albedo_hdr" | "rgbmult_albedo_hdr_prelight" => {
                     let (colour, intensity) = if g.name == "col_rgb_mult" { ("Col_RGB_Mult", "Multiplier") } else { ("00. Albedo Multiplier ( R G B )", "01. Final Intensity") };
                     let c = if g.has(colour) { g.floats::<3>(colour) } else { [1.0; 3] };
@@ -856,6 +876,22 @@ mod tests {
         assert!(look.ramp_from_alpha && ramp[RAMP - 1][2] > 20.0 && ramp[RAMP - 1][2] > ramp[RAMP - 1][0] * 5.0, "{:?}", ramp[RAMP - 1]);
     }
 
+    /// A baked smoke simulation is a square flipbook played once over life: its density is the colour, tinted by the
+    /// light it lets through, and its last channel the alpha; never the whole sheet at once.
+    #[test]
+    fn a_smoke_simulation_plays_its_square_flipbook() {
+        let smoke = Look::from_instances(&[instance("sim_smoke", r#"{"- SIMULATION TEXTURE": {"path": "Art/smoke_6X6.dds"}, "00. Number of Frames": {"value": 6.0}, "04. SSS Color ( Main Color )": {"value": [0.5, 0.6, 1.0]}}"#)]);
+        assert_eq!(smoke.flipbook, Some([6.0, 6.0]));
+        assert_eq!(smoke.layers.iter().map(|l| (l.texture.as_deref(), l.channel, l.target, l.frames)).collect::<Vec<_>>(), vec![(Some("Art/smoke_6X6.dds"), 3, 0, [6.0, 6.0]), (Some("Art/smoke_6X6.dds"), 4, 1, [6.0, 6.0])]);
+        assert_eq!(smoke.tint, [0.5, 0.6, 1.0]);
+        assert!(smoke.skipped.is_empty(), "{:?}", smoke.skipped);
+        // The graph's own default is four frames a side; the second version names its size and colour otherwise.
+        let plain = Look::from_instances(&[instance("sim_smoke", r#"{"- SIMULATION TEXTURE": {"path": "Art/smoke.dds"}}"#)]);
+        assert_eq!(plain.flipbook, Some([4.0, 4.0]));
+        let second = Look::from_instances(&[instance("sim_smoke2", r#"{"02.NormalDensity_Tex": {"path": "Art/smoke2.dds"}, "00.FlipbookSize(X,Y)": {"value": 8.0}}"#)]);
+        assert_eq!((second.flipbook, second.layers.len()), (Some([8.0, 8.0]), 2));
+    }
+
     #[test]
     fn a_basic_flipbook_plays_over_life_unless_each_particle_picks_a_frame() {
         let book = |random: bool| Look::from_instances(&[instance("basic_flipbook", &format!(r#"{{"00. Flipbook Texture": {{"path": "Art/tuft.dds"}}, "01. Number of Frames X & Y": {{"value": [4.0, 4.0]}}, "- Random Frame per Particle": {{"value": {random}}}}}"#))]);
@@ -943,6 +979,11 @@ mod survey {
         modules.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
         for (name, n) in modules.iter().take(80) {
             println!("module {n:>6} {name}");
+        }
+        // Every module that plays a flipbook or a baked simulation, and whether this view reads it.
+        for (name, n) in modules.iter().filter(|(name, _)| name.contains("flip") || name.starts_with("sim_")) {
+            let read = if skipped.iter().any(|(s, _)| s == name) { "skipped" } else { "read" };
+            println!("flipbook {n:>6} {name} ({read})");
         }
     }
 }

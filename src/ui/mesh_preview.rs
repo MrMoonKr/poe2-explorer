@@ -1300,6 +1300,17 @@ impl MeshPreviewState {
     }
 }
 
+/// A toggle button that can be greyed out. Added as one widget, it moves to the next row whole where the row is full, as the
+/// toolbar's other buttons do; a nested area (`add_enabled_ui`) would take whatever width is left and break its word.
+fn toggle(ui: &mut egui::Ui, enabled: bool, value: &mut bool, text: &str) -> egui::Response {
+    let mut response = ui.add_enabled(enabled, egui::Button::selectable(*value, text));
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response
+}
+
 /// The timings in a box at the picture's top left: the card's stretches, then the processor's, in milliseconds.
 fn show_timings(painter: &egui::Painter, rect: Rect, timings: &wgpu_view::Timings, frame: f32) {
     let font = egui::FontId::monospace(11.0);
@@ -1526,28 +1537,22 @@ impl MeshPreview {
                 ui.toggle_value(&mut state.lit, "Lit").on_hover_text("Light the model with its normal and gloss maps and cast a shadow; shift-drag moves the light");
                 if let Some(lighting) = room.lighting {
                     let hint = format!("Light with {}: its sun, its colour and its environment cubes. Off, the preview's own lights stand in.", lighting.path);
-                    ui.add_enabled_ui(state.lit, |ui| ui.toggle_value(&mut state.env, "Env").on_hover_text(hint).on_disabled_hover_text("Turn Lit on to light with the area's environment"));
-                    ui.add_enabled_ui(state.lit && state.env, |ui| {
-                        ui.toggle_value(&mut state.sky, "Sky").on_hover_text("Show the area's specular cube behind the model: the light each way it comes from").on_disabled_hover_text("Turn Lit and Env on to see the area's sky")
-                    });
+                    toggle(ui, state.lit, &mut state.env, "Env").on_hover_text(hint).on_disabled_hover_text("Turn Lit on to light with the area's environment");
+                    toggle(ui, state.lit && state.env, &mut state.sky, "Sky")
+                        .on_hover_text("Show the area's specular cube behind the model: the light each way it comes from")
+                        .on_disabled_hover_text("Turn Lit and Env on to see the area's sky");
                     if lighting.env.player_light.iter().any(|c| *c > 0.0) {
-                        ui.add_enabled_ui(state.lit && state.env, |ui| {
-                            ui.toggle_value(&mut state.player, "Player")
-                                .on_hover_text("Light with the light the area has the player carry, as if the player stood in front of the model on the camera's side")
-                                .on_disabled_hover_text("Turn Lit and Env on to light with the area's player light")
-                        });
+                        toggle(ui, state.lit && state.env, &mut state.player, "Player")
+                            .on_hover_text("Light with the light the area has the player carry, as if the player stood in front of the model on the camera's side")
+                            .on_disabled_hover_text("Turn Lit and Env on to light with the area's player light");
                     }
-                    ui.add_enabled_ui(state.lit && state.env, |ui| {
-                        ui.toggle_value(&mut state.bloom, "Bloom")
-                            .on_hover_text("The area's bloom: the glow it spreads around bright light")
-                            .on_disabled_hover_text("Turn Lit and Env on to see the area's bloom")
-                    });
+                    toggle(ui, state.lit && state.env, &mut state.bloom, "Bloom")
+                        .on_hover_text("The area's bloom: the glow it spreads around bright light")
+                        .on_disabled_hover_text("Turn Lit and Env on to see the area's bloom");
                 }
-                ui.add_enabled_ui(state.lit, |ui| {
-                    ui.toggle_value(&mut state.probes, "Balls")
-                        .on_hover_text("Show a mirror ball and a grey ball lit as the model is, and what the light is made of")
-                        .on_disabled_hover_text("Turn Lit on to see the reference balls")
-                });
+                toggle(ui, state.lit, &mut state.probes, "Balls")
+                    .on_hover_text("Show a mirror ball and a grey ball lit as the model is, and what the light is made of")
+                    .on_disabled_hover_text("Turn Lit on to see the reference balls");
             }
             if !is_skeleton && !links.is_empty() {
                 ui.toggle_value(&mut state.bones, "Bones").on_hover_text("Draw the skeleton over the model");
@@ -2142,6 +2147,28 @@ mod tests {
         assert!(!settings.bloom && settings.light == [1.5, 0.2]);
         assert_eq!(settings.wireframe, ViewSettings::default().wireframe, "an unreadable value keeps its default");
         assert_eq!(ViewSettings::from_ini(&settings.to_ini()), settings);
+    }
+
+    /// A toolbar toggle that no longer fits on its row moves to the next one whole, and is never broken a letter a line.
+    #[test]
+    fn toggles_wrap_whole_at_the_end_of_the_toolbar() {
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+        let mut heights = Vec::new();
+        crate::ui::run_ui(&ctx, input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.allocate_ui(Vec2::new(150.0, 400.0), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (i, name) in ["Wireframe", "Cull", "Textures", "Bloom", "Balls"].iter().enumerate() {
+                            let mut on = i % 2 == 0;
+                            heights.push(toggle(ui, i != 3, &mut on, name).rect.height());
+                        }
+                    });
+                });
+            });
+        });
+        let row = heights[0];
+        assert!(heights.iter().all(|h| (h - row).abs() < 1.0), "every toggle one line high: {:?}", heights);
     }
 
     /// A model shown after another keeps the toggles and the light the last view was left with, but not its camera or shape.
