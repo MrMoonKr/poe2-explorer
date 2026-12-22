@@ -47,6 +47,8 @@ struct Effect {
     light: vec4<f32>,
     // Each particle's albedo: x least and y most, picked by its seed through the smoothstep of centre z and steepness w.
     vary: vec4<f32>,
+    // Per layer: x how far the muddle moves its coordinates, y and z how much of it keeps the edges (`effects::look::Layer::muddle`).
+    muddle: array<vec4<f32>, 8>,
 }
 
 @group(1) @binding(0) var layer_sampler: sampler;
@@ -293,6 +295,8 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     }
     // Where the layers read their textures, moved by a distorting layer (`effects::look::DISTORT`) for those after it.
     var shift = vec2<f32>(0.0);
+    // The muddle a `UTILITY_MuddleTexture` layer made, for the masks after it that read it; a half moves nothing.
+    var muddle = 0.5;
     for (var i = 0; i < LAYERS; i++) {
         if (i >= layers) {
             break;
@@ -300,7 +304,8 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
         let kind = effect.kind[i];
         let how = effect.how[i];
         let turn = effect.turn[i];
-        if (i32(kind.w + 0.5) == 6) {
+        let distorts = i32(kind.w + 0.5) == 6;
+        if (distorts && i32(kind.y + 0.5) != 9) {
             // MuddleTexFlipbook: read across as many strips as cells, tiled and scrolled, the red and green less a half.
             if (kind.x > 0.5) {
                 let strips = max(effect.offset_cells[i].z, 1.0);
@@ -317,6 +322,23 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
         let d = in.uv + shift - 0.5;
         var uv = vec2<f32>(c * d.x - s * d.y, s * d.x + c * d.y) + 0.5;
         uv = uv * effect.uv[i].xy + effect.uv[i].zw * time + placing.xy + turn.xy * (vec2<f32>(seed, seed2) * 2.0 - 1.0);
+        if (distorts) {
+            // UTILITY_MuddleTexture: its noise's red through its remap, read whole rather than as the sprite's cells.
+            if (kind.x > 0.5) {
+                let t = sample_layer(i32(how.w + 0.5), uv, dpdx(uv), dpdy(uv));
+                muddle = clamp(remap(i, t.r), 0.0, 1.0);
+            }
+            continue;
+        }
+        // A mask that reads the muddle moves by it, the game's `Muddle Edges Preservation` blending toward the muddle and
+        // then toward the muddle less one.
+        let reads = effect.muddle[i];
+        var moved = 0.0;
+        if (reads.x != 0.0) {
+            moved = mix(mix((muddle - 0.5) * 2.0, muddle, reads.y), muddle - 1.0, reads.z) * reads.x;
+            uv += vec2<f32>(moved);
+        }
+        let local = in.uv + vec2<f32>(moved);
         var value: vec4<f32>;
         let shape = i32(kind.y + 0.5);
         if (kind.x > 0.5) {
@@ -368,9 +390,9 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
         } else {
             var x = -1.0;
             switch shape {
-                case 1: { x = in.uv.x; }
-                case 2: { x = in.uv.y; }
-                case 3: { x = clamp(length(in.uv - 0.5) * 2.0, 0.0, 1.0); }
+                case 1: { x = local.x; }
+                case 2: { x = local.y; }
+                case 3: { x = clamp(length(local - 0.5) * 2.0, 0.0, 1.0); }
                 case 4: { x = facing; }
                 default: {}
             }

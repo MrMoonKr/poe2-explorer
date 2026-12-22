@@ -20,7 +20,8 @@ pub enum Blend {
 /// A layer target past the graphs' own (albedo 0, alpha 1, glow 2): a colour texture, its colour into albedo and its alpha into alpha.
 pub const BOTH: u8 = 3;
 /// A layer target that moves where every later layer reads its texture: by its red and green less a half, times its scalar,
-/// read across `frames[0]` strips of the coordinates, tiled and scrolled (MuddleTexFlipbook).
+/// read across `frames[0]` strips of the coordinates, tiled and scrolled (MuddleTexFlipbook); or, with the shape `MUDDLE`, a
+/// noise the later masks that read it move by.
 pub const DISTORT: u8 = 6;
 /// The shape of a layer that is how squarely the surface faces the camera: 1 face on, 0 edge on.
 pub const FACING: u8 = 4;
@@ -28,6 +29,9 @@ pub const FACING: u8 = 4;
 pub const FROM: u8 = 5;
 /// The shape of a layer that is one number per particle, picked between its first two remap values.
 pub const PICKED: u8 = 8;
+/// The shape of a `DISTORT` layer that is the game's muddle (`UTILITY_MuddleTexture`): a remapped grey noise the masks after it
+/// may move their coordinates by, each as far as its `muddle` says.
+pub const MUDDLE: u8 = 9;
 
 /// One mask or texture the material samples, and what it does with the value.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,12 +55,15 @@ pub struct Layer {
     pub rotation: [f32; 2],
     pub frames: [f32; 2],
     pub remap: [f32; 8],
+    /// How far the muddle moves this layer's coordinates, its `Muddle Intensity`, then the two `Muddle Edges Preservation`
+    /// blends; 0 when it reads no muddle.
+    pub muddle: [f32; 3],
 }
 
 impl Layer {
     /// A layer that overrides albedo with what it reads, untiled and unremapped, to fill in.
     fn plain() -> Self {
-        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None) }
+        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None), muddle: [0.0; 3] }
     }
 }
 
@@ -389,6 +396,17 @@ fn drawn(channel: u32) -> Option<u8> {
     (channel <= 2).then_some(channel as u8)
 }
 
+/// How far a mask moves its coordinates by the muddle a `UTILITY_MuddleTexture` before it made, when it reads it
+/// (`Muddle Data` 1): the middle of its `Muddle Intensity`, and its `Muddle Edges Preservation` where it has one.
+fn muddled(g: &Instance) -> [f32; 3] {
+    if g.uint("Muddle Data") != 1 {
+        return [0.0; 3];
+    }
+    let [low, high] = g.range("Muddle Intensity");
+    let [edges, rounding] = if g.has("Muddle Edges Preservation") { g.floats::<2>("Muddle Edges Preservation") } else { [0.0; 2] };
+    [(low + high) * 0.5, edges, rounding]
+}
+
 impl Look {
     /// The look of a material from its graph modules, in the order the material lists them.
     pub fn from_instances(instances: &[Instance]) -> Self {
@@ -486,6 +504,7 @@ impl Look {
                         rotation: g.range("UV Rotation"),
                         frames,
                         remap: sampled(g.curve("Texture Remap")),
+                        muddle: muddled(g),
                     });
                 }
                 "mask_uvs_static" | "mask_animated_particle" => {
@@ -499,6 +518,26 @@ impl Look {
                         scalar: g.float("Operations Scalar"),
                         tiling: [if scale[0] == 0.0 { 1.0 } else { scale[0] }, if scale[1] == 0.0 { 1.0 } else { scale[1] }],
                         remap: sampled(g.curve("Mask Shape")),
+                        muddle: muddled(g),
+                        ..Layer::plain()
+                    });
+                }
+                // Over world coordinates, which this view does not read the noise by.
+                "utility_muddletexture" if g.uint("UV Type") >= 2 => look.skipped.push(g.name.clone()),
+                "utility_muddletexture" => {
+                    let Some(texture) = g.texture("Texture") else { continue };
+                    // The noise starts at a random place for each particle, anywhere on the tile.
+                    layers.push(Layer {
+                        texture: Some(texture),
+                        shape: MUDDLE,
+                        channel: 1,
+                        target: DISTORT,
+                        tiling: g.pairs_mid("UV Tiling"),
+                        scroll: g.pairs_mid("UV Scrolling"),
+                        offset: [0.5; 2],
+                        jitter: [0.5; 2],
+                        rotation: g.range("UV Rotation"),
+                        remap: sampled(g.curve("Texture Remap")),
                         ..Layer::plain()
                     });
                 }
@@ -1097,6 +1136,29 @@ mod tests {
         assert!((plain.layers[0].scalar - 0.31 / 4.0).abs() < 1e-6);
         let still = read(r#"[{"path": "Art/muddle.dds"}, {}, {}, {}, {"value": 0.0}]"#, &mut loader);
         assert!(still.layers.iter().all(|l| l.target != DISTORT), "no intensity, no move");
+    }
+
+    /// UTILITY_MuddleTexture makes a noise in place, read anywhere on its tile for each particle; the masks after it that read
+    /// it (`Muddle Data` 1) keep how far it moves them, and one over world coordinates is left out.
+    #[test]
+    fn a_muddle_texture_moves_the_masks_that_read_it() {
+        let look = Look::from_instances(&[
+            instance("utility_muddletexture", r#"{"Texture": {"path": "Art/noise.dds"}, "UV Tiling": {"value": [2.0, 4.0, 3.0, 3.0]}, "UV Scrolling": {"value": [0.1, 0.1, 0.0, 0.2]}, "Texture Remap": {"A": {"points": [{"time": 0.0, "value": 1.0}, {"time": 1.0, "value": 0.0}]}}}"#),
+            instance("mask_texturestatic", r#"{"Texture": {"path": "Art/mask.dds"}, "Channel to Affect": {"value": 1}, "Muddle Data": {"value": 1}, "Muddle Intensity": {"value": [0.2, 0.4]}}"#),
+            instance("mask_uvs_static", r#"{"Channel to Affect": {"value": 1}, "Operation on Channel": {"value": 2}, "Muddle Data": {"value": 1}, "Muddle Intensity": {"value": [0.5, 0.5]}, "Muddle Edges Preservation": {"value": [0.25, 0.5]}}"#),
+            instance("mask_texturestatic", r#"{"Texture": {"path": "Art/plain.dds"}, "Channel to Affect": {"value": 1}, "Muddle Intensity": {"value": [0.9, 0.9]}}"#),
+        ]);
+        let noise = &look.layers[0];
+        assert_eq!((noise.texture.as_deref(), noise.shape, noise.target, noise.channel), (Some("Art/noise.dds"), MUDDLE, DISTORT, 1));
+        assert_eq!((noise.tiling, noise.scroll, noise.offset, noise.jitter), ([3.0, 3.0], [0.1, 0.1], [0.5; 2], [0.5; 2]));
+        assert!((noise.remap[0] - 1.0).abs() < 1e-6 && noise.remap[7].abs() < 1e-6, "its remap runs one to nought: {:?}", noise.remap);
+        let moves: Vec<[f32; 3]> = look.layers[1..].iter().map(|l| l.muddle).collect();
+        assert!((moves[0][0] - 0.3).abs() < 1e-6 && moves[0][1..] == [0.0, 0.0], "{moves:?}");
+        assert_eq!(moves[1], [0.5, 0.25, 0.5]);
+        assert_eq!(moves[2], [0.0; 3], "not read without Muddle Data");
+        assert!(look.skipped.is_empty(), "{:?}", look.skipped);
+        let world = Look::from_instances(&[instance("utility_muddletexture", r#"{"Texture": {"path": "Art/noise.dds"}, "UV Type": {"value": 2}}"#)]);
+        assert_eq!((world.layers.len(), world.skipped.clone()), (0, vec!["utility_muddletexture".to_string()]));
     }
 
     /// The old flipbook cuts every texture into a strip across, stepped by the clock at its speed in cells a second.
