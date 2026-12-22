@@ -2434,6 +2434,8 @@ impl ContentView {
             self.monsters.start(rx);
         }
         self.monsters.poll(ui.ctx());
+        // `show` is not drawn while this page is, so the model's textures are taken in here.
+        self.mesh_textures.poll(ui.ctx(), |_, material| std::sync::Arc::new(material));
         match self.monsters.catalog() {
             None => {
                 ui.horizontal(|ui| {

@@ -189,10 +189,10 @@ impl MonsterPage {
                 ui.heading(v.label());
                 ui.horizontal_wrapped(|ui| {
                     if !v.category.is_empty() {
-                        crate::ui::components::badge(ui, &v.category);
+                        tag(ui, &v.category);
                     }
                     if v.boss {
-                        crate::ui::components::badge(ui, "Boss");
+                        tag(ui, "Boss");
                     }
                 });
                 ui.label(RichText::new(&v.id).small().weak());
@@ -257,8 +257,8 @@ impl MonsterPage {
                 if !v.tags.is_empty() {
                     section(ui, "Tags", |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            for tag in &v.tags {
-                                crate::ui::components::badge(ui, tag);
+                            for name in &v.tags {
+                                tag(ui, name);
                             }
                         });
                     });
@@ -374,6 +374,19 @@ fn text(ui: &mut egui::Ui, id: egui::Id, text: &crate::monsters::Text) {
     }
 }
 
+/// A badge that wraps to the next line: sized before it is placed, as a framed label inside a wrapping row is not.
+fn tag(ui: &mut egui::Ui, text: &str) {
+    let visuals = &ui.visuals().widgets.noninteractive;
+    let (fill, stroke, color) = (visuals.bg_fill, visuals.bg_stroke, ui.visuals().weak_text_color());
+    let galley = egui::WidgetText::from(RichText::new(text).size(11.0).monospace()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Monospace);
+    let margin = egui::vec2(8.0, 4.0);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + margin * 2.0, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(rect, 4.0, fill, stroke, egui::StrokeKind::Inside);
+        ui.painter().galley(rect.min + margin, galley, color);
+    }
+}
+
 fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::CollapsingHeader::new(RichText::new(title).strong()).default_open(true).show(ui, add);
 }
@@ -481,6 +494,30 @@ mod tests {
         for wanted in ["Wolf", "2 of 2", "250%", "30% / 40%", "Boss", "Monsters/Undead/Lich.ao", "Frost Nova", "4.0 s cooldown", "Deals 10% less damage", "1 hidden stats", "Cannot be Stunned", "The Crypt (Act 1)", "level 12 · area boss", "▶"] {
             assert!(text.contains(wanted), "{} missing from\n{}", wanted, text);
         }
+    }
+
+    /// Tags wrap inside the details panel instead of pushing it wider each frame and squeezing the model out.
+    #[test]
+    fn many_tags_keep_the_details_panel_its_width() {
+        let mut c = catalog(&[("Metadata/Monsters/Beast/Rhoa", "Rhoa", "Beast", false)]);
+        c.varieties[0].tags = (0..40).map(|i| format!("monster_tag_{}", i)).collect();
+        c.details_read = true;
+        let mut p = page(c);
+        p.selected = Some(0);
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() };
+        let mut left = Vec::new();
+        for _ in 0..5 {
+            crate::ui::run_ui(&ctx, input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    p.list(ui);
+                    p.details(ui);
+                    left.push(ui.available_rect_before_wrap().width());
+                });
+            });
+        }
+        assert!(left.windows(2).all(|w| (w[0] - w[1]).abs() < 1.0), "the space for the model changed: {:?}", left);
+        assert!(left[0] > 900.0, "{:?}", left);
     }
 
     #[test]
