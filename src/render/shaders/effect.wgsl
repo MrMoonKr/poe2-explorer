@@ -55,6 +55,8 @@ struct Effect {
     // A ring model (`effects::look::Ring`): [0] x on, y the vertex alpha from the curve in [5] and [6] over life; [1] and [2]
     // the inner edge, [3] and [4] the outer, each its fixed scale, by alpha, power, then its four fitting numbers.
     ring: array<vec4<f32>, 7>,
+    // Per layer: x 1 when read around the middle (`UV Axis` Radial), y its `UV Collapse` (`effects::look::Layer::radial`).
+    form: array<vec4<f32>, 8>,
 }
 
 @group(1) @binding(0) var layer_sampler: sampler;
@@ -250,6 +252,28 @@ fn remap(i: i32, x: f32) -> f32 {
     return mix(remap_at(i * 8 + k), remap_at(i * 8 + k + 1), p - f32(k));
 }
 
+// Where layer `i` reads, from the coordinates less their middle `d`, turned by cos `c` and sin `s`, and moved by `fixed`.
+// A layer read around the middle or collapsing toward it follows the game's mask graphs: drawn in toward the middle by its
+// distance raised to the collapse, made distance and angle (`RadiusToPolarNorm`), tiled and scrolled, then turned. `seam`
+// moves the angle's wrap from the left to the right, for derivatives that do not jump where it wraps.
+fn place(i: i32, d: vec2<f32>, seam: bool, c: f32, s: f32, time: f32, fixed: vec2<f32>) -> vec2<f32> {
+    let form = effect.form[i];
+    if (form.x < 0.5 && form.y == 0.0) {
+        let r = vec2<f32>(c * d.x - s * d.y, s * d.x + c * d.y) + 0.5;
+        return r * effect.uv[i].xy + effect.uv[i].zw * time + fixed;
+    }
+    var p = d * pow(max(length(d), 1e-6), form.y);
+    if (form.x > 0.5) {
+        var a = atan2(p.y, p.x) / 3.1415 * 0.5 + 0.5;
+        if (seam && a > 0.5) {
+            a -= 1.0;
+        }
+        p = vec2<f32>(length(p), a);
+    }
+    p = p * effect.uv[i].xy + effect.uv[i].zw * time;
+    return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y) + 0.5 + fixed;
+}
+
 // GLSL's mod: the remainder that takes the divisor's sign.
 fn fmod(a: f32, b: f32) -> f32 {
     return a - b * floor(a / b);
@@ -363,12 +387,24 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
         let c = cos(angle);
         let s = sin(angle);
         let d = uv0 + shift - 0.5;
-        var uv = vec2<f32>(c * d.x - s * d.y, s * d.x + c * d.y) + 0.5;
-        uv = uv * effect.uv[i].xy + effect.uv[i].zw * time + placing.xy + turn.xy * (vec2<f32>(seed, seed2) * 2.0 - 1.0);
+        let fixed = placing.xy + turn.xy * (vec2<f32>(seed, seed2) * 2.0 - 1.0);
+        var uv = place(i, d, false, c, s, time, fixed);
+        var dx = dpdx(uv);
+        var dy = dpdy(uv);
+        if (effect.form[i].x > 0.5) {
+            // Around the middle the angle wraps from one to nought: the derivatives of the reading wrapped elsewhere there.
+            let other = place(i, d, true, c, s, time, fixed);
+            let ox = dpdx(other);
+            let oy = dpdy(other);
+            if (dot(ox, ox) + dot(oy, oy) < dot(dx, dx) + dot(dy, dy)) {
+                dx = ox;
+                dy = oy;
+            }
+        }
         if (distorts) {
             // UTILITY_MuddleTexture: its noise's red through its remap, read whole rather than as the sprite's cells.
             if (kind.x > 0.5) {
-                let t = sample_layer(i32(how.w + 0.5), uv, dpdx(uv), dpdy(uv));
+                let t = sample_layer(i32(how.w + 0.5), uv, dx, dy);
                 muddle = clamp(remap(i, t.r), 0.0, 1.0);
             }
             continue;
@@ -380,6 +416,8 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
         if (reads.x != 0.0) {
             moved = mix(mix((muddle - 0.5) * 2.0, muddle, reads.y), muddle - 1.0, reads.z) * reads.x;
             uv += vec2<f32>(moved);
+            dx += vec2<f32>(dpdx(moved));
+            dy += vec2<f32>(dpdy(moved));
         }
         let local = select(in.uv, uv0, reads.w > 0.5) + vec2<f32>(moved);
         var value: vec4<f32>;
@@ -390,8 +428,6 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
                 cells = placing.zw;
             }
             let count = cells.x * cells.y;
-            var dx = dpdx(uv);
-            var dy = dpdy(uv);
             if (count > 1.0) {
                 var cell = floor(seed * count);
                 if (in.extra.z >= 0.0) {

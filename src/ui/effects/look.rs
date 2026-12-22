@@ -60,12 +60,16 @@ pub struct Layer {
     pub muddle: [f32; 3],
     /// A coordinate mask made from the coordinates as UV_CTRLs leaves them (`UV Selection` 2) rather than the model's own.
     pub pixel_uvs: bool,
+    /// Read around the middle, by distance and angle (`UV Axis` Radial), as the game's texture masks may be.
+    pub radial: bool,
+    /// The coordinates drawn in toward the middle by their distance from it raised to this (`UV Collapse`); 0 leaves them.
+    pub collapse: f32,
 }
 
 impl Layer {
     /// A layer that overrides albedo with what it reads, untiled and unremapped, to fill in.
     fn plain() -> Self {
-        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None), muddle: [0.0; 3], pixel_uvs: false }
+        Self { texture: None, srgb: false, shape: 0, channel: 0, target: 0, op: 3, scalar: 0.0, tiling: [1.0; 2], scroll: [0.0; 2], offset: [0.0; 2], jitter: [0.0; 2], rotation: [0.0; 2], frames: [1.0; 2], remap: sampled(None), muddle: [0.0; 3], pixel_uvs: false, radial: false, collapse: 0.0 }
     }
 }
 
@@ -425,6 +429,10 @@ fn drawn(channel: u32) -> Option<u8> {
     (channel <= 2).then_some(channel as u8)
 }
 
+fn mid([low, high]: [f32; 2]) -> f32 {
+    (low + high) * 0.5
+}
+
 /// How far a mask moves its coordinates by the muddle a `UTILITY_MuddleTexture` before it made, when it reads it
 /// (`Muddle Data` 1): the middle of its `Muddle Intensity`, and its `Muddle Edges Preservation` where it has one.
 fn muddled(g: &Instance) -> [f32; 3] {
@@ -537,6 +545,8 @@ impl Look {
                         remap: sampled(g.curve("Texture Remap")),
                         muddle: muddled(g),
                         pixel_uvs: true,
+                        radial: g.float("UV Axis") != 0.0,
+                        collapse: mid(g.range("UV Collapse")),
                     });
                 }
                 "mask_uvs_static" | "mask_animated_particle" => {
@@ -571,6 +581,8 @@ impl Look {
                         jitter: [0.5; 2],
                         rotation: g.range("UV Rotation"),
                         remap: sampled(g.curve("Texture Remap")),
+                        radial: g.float("UV Axis") != 0.0,
+                        collapse: mid(g.range("UV Collapse")),
                         ..Layer::plain()
                     });
                 }
@@ -1260,6 +1272,17 @@ mod tests {
         assert!(look.skipped.is_empty(), "{:?}", look.skipped);
         // Written to red, the alpha stays the particle's own.
         assert_eq!(ring(r#"{"Channel": {"value": 0}}"#).ring.unwrap().life, None);
+    }
+
+    /// A texture mask or muddle set to read around the middle keeps that, and how far it collapses toward it.
+    #[test]
+    fn a_mask_read_around_the_middle() {
+        let look = Look::from_instances(&[
+            instance("utility_muddletexture", r#"{"Texture": {"path": "Art/noise.dds"}, "UV Axis": {"value": true}}"#),
+            instance("mask_texturestatic", r#"{"Texture": {"path": "Art/mask.dds"}, "Channel to Affect": {"value": 1}, "UV Axis": {"value": true}, "UV Collapse": {"value": [-0.5, -1.5]}}"#),
+            instance("mask_texturestatic", r#"{"Texture": {"path": "Art/flat.dds"}, "Channel to Affect": {"value": 1}}"#),
+        ]);
+        assert_eq!(look.layers.iter().map(|l| (l.radial, l.collapse)).collect::<Vec<_>>(), vec![(true, 0.0), (true, -1.0), (false, 0.0)]);
     }
 
     /// The old flipbook cuts every texture into a strip across, stepped by the clock at its speed in cells a second.

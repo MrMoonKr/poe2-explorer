@@ -36,7 +36,7 @@ const KEEP_MATERIALS: usize = 128;
 /// Bytes between one draw's settings and the next, which every device accepts as a dynamic offset.
 const DRAW_STRIDE: u64 = 256;
 /// The same for one effect draw's settings, which take more than 1024 bytes.
-const EFFECT_STRIDE: u64 = 1536;
+const EFFECT_STRIDE: u64 = 1792;
 /// Floats per corner of a particle model: position, texture coordinates, normal.
 const CORNER: usize = 8;
 /// Bytes per vertex of a skinned mesh's bones and weights: four `u16` bone numbers, then four weights out of 255.
@@ -390,6 +390,7 @@ struct EffectUniform {
     muddle: [[f32; 4]; MAX_LAYERS],
     uv_ctrl: [f32; 4],
     ring: [[f32; 4]; 7],
+    form: [[f32; 4]; MAX_LAYERS],
 }
 
 // Every effect draw's settings sit `EFFECT_STRIDE` apart, so they may not outgrow it.
@@ -422,6 +423,7 @@ impl EffectUniform {
             u.remap[i * 2] = [layer.remap[0], layer.remap[1], layer.remap[2], layer.remap[3]];
             u.remap[i * 2 + 1] = [layer.remap[4], layer.remap[5], layer.remap[6], layer.remap[7]];
             u.muddle[i] = [layer.muddle[0], layer.muddle[1], layer.muddle[2], layer.pixel_uvs as u8 as f32];
+            u.form[i] = [layer.radial as u8 as f32, layer.collapse, 0.0, 0.0];
             if has {
                 unit += 1;
             }
