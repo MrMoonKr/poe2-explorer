@@ -263,7 +263,7 @@ struct FrameUniform {
 }
 
 /// The preview's own lights, for a picture with no area around it: a warm key that casts the shadow and a cool fill.
-const KEY_LIGHT: [f32; 3] = [1.7, 1.65, 1.56];
+pub(super) const KEY_LIGHT: [f32; 3] = [1.7, 1.65, 1.56];
 const FILL_LIGHT: [f32; 3] = [0.37, 0.4, 0.45];
 
 /// What `present.wgsl` reads: what the picture is multiplied by before its tone curve.

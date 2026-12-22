@@ -1551,9 +1551,14 @@ impl MeshPreview {
                 lighting: lighting.cloned(),
             };
             let timings = gpu::timings(ui.ctx(), state.timings);
+            let light_colour = lighting.map_or(wgpu_view::KEY_LIGHT, |l| l.env.light);
             if gpu::draw(&painter, view) {
                 if state.bones {
                     draw_bones(&painter, 1.5);
+                }
+                if lit {
+                    let moved = light_ball(ui, &painter, &cam, centre, radius, key, light_colour, resp.id, lighting.is_none());
+                    state.light = turn_light(state.light, moved);
                 }
                 gizmo.draw(&painter, dark);
                 if let Some(timings) = timings.filter(|_| state.timings) {
@@ -1695,13 +1700,84 @@ impl MeshPreview {
         if stride > 1 {
             painter.text(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, format!("showing every {}th triangle", stride), egui::FontId::proportional(11.0), Color32::from_rgb(245, 158, 11));
         }
+        if let Some(lights) = &lights {
+            let moved = light_ball(ui, &painter, &cam, centre, radius, lights.key, wgpu_view::KEY_LIGHT, resp.id, true);
+            state.light = turn_light(state.light, moved);
+        }
         gizmo.draw(&painter, dark);
     }
+}
+
+/// The light's yaw and pitch after a drag of `d` points, as shift-dragging the picture turns it.
+fn turn_light(light: [f32; 2], d: Vec2) -> [f32; 2] {
+    if d == Vec2::ZERO {
+        return light;
+    }
+    [light[0] + d.x * 0.01, (light[1] + d.y * 0.01).clamp(0.1, 1.5)]
+}
+
+/// How bright a ball is drawn for the light's colour: its hue at full strength, through the display's curve.
+fn light_display(colour: [f32; 3]) -> [f32; 3] {
+    let peak = colour.into_iter().fold(1e-6_f32, f32::max);
+    colour.map(|c| (c.max(0.0) / peak).powf(1.0 / 2.2))
+}
+
+/// The key light as a shaded ball in its own colour, out past the model on the side it shines from, with a dashed line to the
+/// model's centre; faint while the model stands between it and the camera. Returns how far it was dragged, when it can be moved.
+#[allow(clippy::too_many_arguments)]
+fn light_ball(ui: &egui::Ui, painter: &egui::Painter, cam: &Camera, centre: [f32; 3], radius: f32, toward: [f32; 3], colour: [f32; 3], id: egui::Id, movable: bool) -> Vec2 {
+    let at = [0, 1, 2].map(|i| centre[i] + toward[i] * radius * 1.6);
+    let (Some((ball, depth)), Some((middle, middle_depth))) = (cam.project(at), cam.project(centre)) else { return Vec2::ZERO };
+    let size = 9.0;
+    let sense = if movable { egui::Sense::click_and_drag() } else { egui::Sense::hover() };
+    let response = ui.interact(Rect::from_center_size(ball, Vec2::splat(size * 2.0 + 6.0)), id.with("light ball"), sense);
+    let rgb = light_display(colour);
+    let hint = format!("Key light · {:.2} {:.2} {:.2}", colour[0], colour[1], colour[2]);
+    let response = response.on_hover_text(if movable { format!("{}\nDrag to move it (or shift-drag the picture)", hint) } else { format!("{}\nFrom the area's environment", hint) });
+    if response.hovered() && movable {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    let alpha = if depth > middle_depth { 0.45 } else { 1.0 };
+    let paint = |shade: f32, white: f32, a: f32| {
+        let c = rgb.map(|c| ((c * shade) * (1.0 - white) + white).clamp(0.0, 1.0) * 255.0);
+        Color32::from_rgba_unmultiplied(c[0] as u8, c[1] as u8, c[2] as u8, (a * alpha * 255.0) as u8)
+    };
+    painter.add(egui::Shape::dashed_line(&[ball, middle], Stroke::new(1.0, paint(1.0, 0.0, 0.6)), 4.0, 4.0));
+    if response.hovered() || response.dragged() {
+        painter.circle_filled(ball, size + 6.0, paint(1.0, 0.0, 0.25));
+    }
+    painter.circle_filled(ball, size + 1.5, Color32::from_rgba_unmultiplied(0, 0, 0, (150.0 * alpha) as u8));
+    // Rings from the dark rim in toward a highlight up and to the left, so the ball reads as round.
+    for step in 0..6 {
+        let t = step as f32 / 5.0;
+        let off = Vec2::new(-1.0, -1.0) * size * 0.32 * t;
+        painter.circle_filled(ball + off, size * (1.0 - 0.72 * t), paint(0.5 + 0.5 * t, (t - 0.6).max(0.0) * 1.5, 1.0));
+    }
+    if movable && response.dragged() { response.drag_delta() } else { Vec2::ZERO }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ball shows the light's hue at full strength: a warm key stays warm, a blue light blue, however bright either is.
+    #[test]
+    fn the_light_ball_keeps_the_lights_hue() {
+        let warm = light_display(wgpu_view::KEY_LIGHT);
+        assert_eq!(warm[0], 1.0);
+        assert!(warm[0] > warm[1] && warm[1] > warm[2], "{:?}", warm);
+        let blue = light_display([0.2, 0.4, 3.0]);
+        assert_eq!(blue[2], 1.0);
+        assert!(blue[0] < blue[1] && blue[1] < 1.0, "{:?}", blue);
+        assert_eq!(light_display([0.0; 3]), [0.0; 3]);
+    }
+
+    #[test]
+    fn dragging_the_light_ball_turns_the_light_as_shift_drag_does() {
+        assert_eq!(turn_light([-0.35, 0.95], Vec2::ZERO), [-0.35, 0.95]);
+        let turned = turn_light([-0.35, 0.95], Vec2::new(10.0, 100.0));
+        assert!((turned[0] - -0.25).abs() < 1e-6 && turned[1] == 1.5, "{:?}", turned);
+    }
 
     #[test]
     fn projects_points_in_front_of_the_camera() {
