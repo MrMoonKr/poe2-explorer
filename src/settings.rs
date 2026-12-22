@@ -128,6 +128,88 @@ impl Default for AppSettings {
 
 use std::path::PathBuf;
 
+/// The file the settings are kept in: `config.ini` beside the program, so each copy of it keeps its own.
+pub fn config_path() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join(CONFIG_FILENAME))
+}
+
+pub const CONFIG_FILENAME: &str = "config.ini";
+/// An INI section's `key = value` lines, in order.
+pub type IniLines = Vec<(String, String)>;
+/// The sections of `config.ini` the app's settings are kept in: the values, and the recent files one to a line.
+const SETTINGS_SECTION: &str = "settings";
+const RECENT_SECTION: &str = "recent_files";
+
+/// The `[name]` section of the INI file at `path`, if the file has one.
+pub fn read_config_section(path: &std::path::Path, name: &str) -> Option<Vec<(String, String)>> {
+    ini_section(&std::fs::read_to_string(path).ok()?, name)
+}
+
+/// Writes each of `sections` into the INI file at `path`, leaving its other sections and lines as they were.
+pub fn write_config_sections(path: &std::path::Path, sections: &[(&str, Vec<(String, String)>)]) {
+    let mut text = std::fs::read_to_string(path).unwrap_or_default();
+    for (name, lines) in sections {
+        text = with_ini_section(&text, name, lines);
+    }
+    let _ = std::fs::write(path, text);
+}
+
+/// The `key = value` lines of an INI file's `[name]` section, if it has one. Comments (`;` or `#`) and blank lines are
+/// passed over, and keys are taken in lower case.
+pub(crate) fn ini_section(text: &str, name: &str) -> Option<Vec<(String, String)>> {
+    let mut lines = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if lines.is_some() {
+                break;
+            }
+            if section.trim().eq_ignore_ascii_case(name) {
+                lines = Some(Vec::new());
+            }
+            continue;
+        }
+        if let (Some(lines), Some((key, value))) = (lines.as_mut(), line.split_once('=')) {
+            if !line.starts_with(';') && !line.starts_with('#') {
+                lines.push((key.trim().to_ascii_lowercase(), value.trim().to_string()));
+            }
+        }
+    }
+    lines
+}
+
+/// `text` with its `[name]` section holding `lines`, in its place when it has one and at the end otherwise; every other
+/// section, and every line outside them, as it was.
+pub(crate) fn with_ini_section(text: &str, name: &str, lines: &[(String, String)]) -> String {
+    let section: String = std::iter::once(format!("[{}]\n", name)).chain(lines.iter().map(|(k, v)| format!("{} = {}\n", k, v))).collect();
+    let mut out = String::new();
+    let (mut inside, mut written) = (false, false);
+    for line in text.lines() {
+        let header = line.trim().strip_prefix('[').and_then(|l| l.strip_suffix(']'));
+        if let Some(header) = header {
+            inside = header.trim().eq_ignore_ascii_case(name);
+            if inside && !written {
+                out.push_str(&section);
+                written = true;
+            }
+            if inside {
+                continue;
+            }
+        }
+        if !inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !written {
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&section);
+    }
+    out
+}
+
+
 impl AppSettings {
     pub fn patch_version(&self, game: Game) -> &str {
         match game {
@@ -200,24 +282,94 @@ impl AppSettings {
         PathBuf::from(".")
     }
 
+    /// The settings in `config.ini` beside the program. Where it has none yet, those an earlier version kept in the app
+    /// data folder's `settings.json` are taken, and written to `config.ini` from then on.
     pub fn load() -> Self {
-        let dir = Self::get_app_data_dir();
-        let path = dir.join("settings.json");
-        
-        if let Ok(content) = std::fs::read_to_string(path) {
-             if let Ok(settings) = serde_json::from_str(&content) {
-                 return settings;
-             }
+        if let Some(settings) = config_path().and_then(|path| Self::load_from(&path)) {
+            return settings;
         }
-        Self::default()
+        let earlier = std::fs::read_to_string(Self::get_app_data_dir().join("settings.json")).ok().and_then(|text| serde_json::from_str::<Self>(&text).ok());
+        match earlier {
+            Some(settings) => {
+                settings.save();
+                settings
+            }
+            None => Self::default(),
+        }
     }
 
     pub fn save(&self) {
-        let dir = Self::get_app_data_dir();
-        let path = dir.join("settings.json");
-        if let Ok(content) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, content);
+        if let Some(path) = config_path() {
+            self.save_to(&path);
         }
+    }
+
+    /// The settings in the INI file at `path`, if it has a settings section.
+    pub fn load_from(path: &std::path::Path) -> Option<Self> {
+        let values = read_config_section(path, SETTINGS_SECTION)?;
+        let recent = read_config_section(path, RECENT_SECTION).unwrap_or_default();
+        Some(Self::from_ini(&values, &recent))
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) {
+        let (values, recent) = self.to_ini();
+        write_config_sections(path, &[(SETTINGS_SECTION, values), (RECENT_SECTION, recent)]);
+    }
+
+    /// The settings as INI lines: each value by its name (one not set left out), and the recent files numbered from 1.
+    fn to_ini(&self) -> (IniLines, IniLines) {
+        let mut values = Vec::new();
+        let mut recent = Vec::new();
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::to_value(self) {
+            for (key, value) in fields {
+                match value {
+                    serde_json::Value::Null => {}
+                    serde_json::Value::String(text) => values.push((key, text)),
+                    serde_json::Value::Array(items) if key == RECENT_SECTION => {
+                        recent = items.iter().filter_map(|v| v.as_str()).enumerate().map(|(i, file)| ((i + 1).to_string(), file.to_string())).collect();
+                    }
+                    other => values.push((key, other.to_string())),
+                }
+            }
+        }
+        (values, recent)
+    }
+
+    /// The settings the INI lines give, read the way each value's default is typed; a value missing or unreadable keeps
+    /// its default.
+    fn from_ini(values: &[(String, String)], recent: &[(String, String)]) -> Self {
+        let Ok(serde_json::Value::Object(mut fields)) = serde_json::to_value(Self::default()) else { return Self::default() };
+        for (key, text) in values {
+            let value = match fields.get(key) {
+                Some(serde_json::Value::Bool(_)) => match text.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => Some(serde_json::Value::Bool(true)),
+                    "false" | "0" | "no" | "off" => Some(serde_json::Value::Bool(false)),
+                    _ => None,
+                },
+                Some(serde_json::Value::Number(_)) => serde_json::from_str::<serde_json::Number>(text).ok().map(serde_json::Value::Number),
+                Some(serde_json::Value::String(_) | serde_json::Value::Null) => Some(serde_json::Value::String(text.clone())),
+                _ => None,
+            };
+            if let Some(value) = value {
+                fields.insert(key.clone(), value);
+            }
+        }
+        let mut files: Vec<(u32, &str)> = recent.iter().filter_map(|(n, file)| Some((n.parse().ok()?, file.as_str()))).collect();
+        files.sort_by_key(|(n, _)| *n);
+        fields.insert(RECENT_SECTION.to_string(), files.into_iter().map(|(_, f)| serde_json::Value::String(f.to_string())).collect());
+        let fallback = fields.clone();
+        serde_json::from_value(serde_json::Value::Object(fields)).unwrap_or_else(|_| {
+            // A value the settings cannot take (a game by an unknown name, say) is dropped for its default, not the file.
+            let defaults = serde_json::to_value(Self::default()).unwrap_or_default();
+            let mut kept = serde_json::Map::new();
+            for (key, value) in fallback {
+                let mut one = defaults.clone();
+                one[&key] = value.clone();
+                let usable = serde_json::from_value::<Self>(one).is_ok();
+                kept.insert(key.clone(), if usable { value } else { defaults[&key].clone() });
+            }
+            serde_json::from_value(serde_json::Value::Object(kept)).unwrap_or_default()
+        })
     }
 
     /// One game's cache folder. PoE 2 keeps the app data folder its caches have
@@ -404,5 +556,46 @@ mod saved_settings_tests {
         assert_eq!(settings.ggpk_path_for(Game::Poe1).map(String::as_str), Some("D:/PoE1/Content.ggpk"));
         assert_eq!((settings.patch_version(Game::Poe2), settings.patch_version(Game::Poe1)), ("0.5.5.4", "3.29.3.3"));
         assert!(!settings.auto_update_schema && settings.theme == "dark");
+    }
+
+    /// The settings go to `config.ini` and come back as they were, in a file the view's settings share.
+    #[test]
+    fn settings_outlast_the_app_in_config_ini() {
+        let file = std::env::temp_dir().join(format!("ggpk_settings_{}.ini", std::process::id()));
+        std::fs::write(&file, "[view]\nbloom = false\n").unwrap();
+        let mut settings = AppSettings { ggpk_path: Some("D:/PoE2/Content.ggpk".into()), game: Game::Poe1, auto_update_schema: false, theme: "dark".into(), ..AppSettings::default() };
+        settings.recent_files = vec!["data/balance/mods.datc64".into(), "art/a b.dds".into()];
+        settings.save_to(&file);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("[view]\nbloom = false\n"), "the view's section stays: {}", text);
+        assert!(text.contains("ggpk_path = D:/PoE2/Content.ggpk\n") && text.contains("game = Poe1\n") && text.contains("[recent_files]\n1 = data/balance/mods.datc64\n2 = art/a b.dds\n"), "{}", text);
+        assert!(!text.contains("steam_path"), "a value not set is left out: {}", text);
+        let back = AppSettings::load_from(&file).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), serde_json::to_value(&settings).unwrap());
+        // Edited by hand: a value it cannot read keeps its default, the rest still load.
+        std::fs::write(&file, "[settings]\ngame = Poe3\nauto_update_schema = maybe\ntheme = light\n").unwrap();
+        let edited = AppSettings::load_from(&file).unwrap();
+        assert_eq!((edited.game, edited.auto_update_schema, edited.theme.as_str()), (Game::Poe2, true, "light"));
+        assert!(edited.recent_files.is_empty());
+        std::fs::write(&file, "[view]\n").unwrap();
+        assert!(AppSettings::load_from(&file).is_none(), "a file with no settings section has none");
+        let _ = std::fs::remove_file(&file);
+    }
+}
+
+#[cfg(test)]
+mod config_ini_tests {
+    use super::*;
+
+    /// An INI file's section is read and written without disturbing the rest of the file.
+    #[test]
+    fn one_section_of_an_ini_file_leaves_the_rest_alone() {
+        let text = "; a comment\n[other]\nkeep = 1\n\n[View]\n# note\nBloom = off\nlight = 1.5, 0.2\n[last]\nx = y\n";
+        assert_eq!(ini_section(text, "view").unwrap(), vec![("bloom".to_string(), "off".to_string()), ("light".to_string(), "1.5, 0.2".to_string())]);
+        assert_eq!(ini_section(text, "missing"), None);
+        let written = with_ini_section(text, "view", &[("a".into(), "b".into())]);
+        assert_eq!(written, "; a comment\n[other]\nkeep = 1\n\n[view]\na = b\n[last]\nx = y\n");
+        assert_eq!(with_ini_section("", "view", &[("a".into(), "b".into())]), "[view]\na = b\n");
+        assert_eq!(with_ini_section("[x]\ny = 1\n", "view", &[("a".into(), "b".into())]), "[x]\ny = 1\n\n[view]\na = b\n");
     }
 }

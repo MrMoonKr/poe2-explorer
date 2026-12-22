@@ -1151,7 +1151,8 @@ pub struct MeshPreviewState {
 }
 
 /// The toggles of a view, and the way its light turns, which a view takes from the one before it: they stay as they were
-/// left when another model is shown.
+/// left when another model is shown, and are kept in the `[view]` section of `config.ini` beside the program for the next
+/// time it runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewSettings {
     wireframe: bool,
@@ -1170,10 +1171,66 @@ pub struct ViewSettings {
     timings: bool,
 }
 
+impl Default for ViewSettings {
+    fn default() -> Self {
+        Self::of(&MeshPreviewState::default())
+    }
+}
+
 impl ViewSettings {
     fn of(s: &MeshPreviewState) -> Self {
         let MeshPreviewState { wireframe, cull, z_up, textured, lit, env, sky, probes, player, bloom, light, bones, gpu, timings, .. } = *s;
         Self { wireframe, cull, z_up, textured, lit, env, sky, probes, player, bloom, light, bones, gpu, timings }
+    }
+
+    /// Each toggle by the name `config.ini` gives it.
+    fn toggles(&mut self) -> [(&'static str, &mut bool); 13] {
+        [
+            ("wireframe", &mut self.wireframe),
+            ("cull", &mut self.cull),
+            ("z_up", &mut self.z_up),
+            ("textures", &mut self.textured),
+            ("lit", &mut self.lit),
+            ("env", &mut self.env),
+            ("sky", &mut self.sky),
+            ("balls", &mut self.probes),
+            ("player", &mut self.player),
+            ("bloom", &mut self.bloom),
+            ("bones", &mut self.bones),
+            ("gpu", &mut self.gpu),
+            ("timings", &mut self.timings),
+        ]
+    }
+
+    /// The `[view]` section's lines.
+    fn to_ini(mut self) -> Vec<(String, String)> {
+        let light = format!("{}, {}", self.light[0], self.light[1]);
+        let mut lines: Vec<(String, String)> = self.toggles().into_iter().map(|(name, on)| (name.to_string(), on.to_string())).collect();
+        lines.push(("light".to_string(), light));
+        lines
+    }
+
+    /// The settings the `[view]` section's lines give, the defaults standing in for any missing or unreadable.
+    fn from_ini(lines: &[(String, String)]) -> Self {
+        let mut settings = Self::default();
+        for (key, value) in lines {
+            if key == "light" {
+                let parts: Vec<f32> = value.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                if let [yaw, pitch] = parts[..] {
+                    settings.light = [yaw, pitch];
+                }
+                continue;
+            }
+            let on = match value.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Some(true),
+                "false" | "0" | "no" | "off" => Some(false),
+                _ => None,
+            };
+            if let (Some(on), Some((_, slot))) = (on, settings.toggles().into_iter().find(|(name, _)| name == key)) {
+                *slot = on;
+            }
+        }
+        settings
     }
 
     fn apply(self, s: &mut MeshPreviewState) {
@@ -1183,9 +1240,50 @@ impl ViewSettings {
     }
 }
 
-/// Where the views keep the settings the last of them was left with.
+/// Where the views keep the settings the last of them was left with, and whether those are yet to be written to disk.
 fn settings_key() -> egui::Id {
     egui::Id::unique("mesh preview settings")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The file a test keeps the settings in; none unless it names one, so tests never touch the app's own.
+    static SETTINGS_FILE: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The file the settings are kept in between runs: `config.ini` beside the program.
+fn settings_file() -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    return SETTINGS_FILE.with(|f| f.borrow().clone());
+    #[cfg(not(test))]
+    crate::settings::config_path()
+}
+
+/// The section of `config.ini` the views keep their settings in.
+const VIEW_SECTION: &str = "view";
+
+/// The settings the app was last left with, if they were kept.
+fn load_settings() -> Option<ViewSettings> {
+    crate::settings::read_config_section(&settings_file()?, VIEW_SECTION).map(|lines| ViewSettings::from_ini(&lines))
+}
+
+/// Writes the settings into their section of `config.ini`, leaving the rest of the file as it was.
+fn save_settings(settings: ViewSettings) {
+    if let Some(path) = settings_file() {
+        crate::settings::write_config_sections(&path, &[(VIEW_SECTION, settings.to_ini())]);
+    }
+}
+
+/// Keeps `now` for the next view, and writes it to disk once it has changed and no button is held, so dragging the light
+/// writes once when it is let go rather than every frame.
+fn keep_settings(ctx: &egui::Context, now: ViewSettings) {
+    let (kept, unsaved) = ctx.data(|d| d.get_temp::<(ViewSettings, bool)>(settings_key())).map_or((None, false), |(s, u)| (Some(s), u));
+    let unsaved = unsaved || kept.is_some_and(|k| k != now);
+    let save = unsaved && !ctx.input(|i| i.pointer.any_down());
+    if save {
+        save_settings(now);
+    }
+    ctx.data_mut(|d| d.insert_temp(settings_key(), (now, unsaved && !save)));
 }
 
 impl Default for MeshPreviewState {
@@ -1401,7 +1499,9 @@ impl MeshPreview {
         let pose_version = motion.map_or(0, |m| m.version);
         // A view shown for the first time takes the settings the last one was left with.
         if !state.shared {
-            if let Some(settings) = ui.ctx().data(|d| d.get_temp::<ViewSettings>(settings_key())) {
+            let kept = ui.ctx().data(|d| d.get_temp::<(ViewSettings, bool)>(settings_key())).map(|(s, _)| s);
+            // The first view since the app started takes what it was last left with.
+            if let Some(settings) = kept.or_else(load_settings) {
                 settings.apply(state);
             }
             state.shared = true;
@@ -1486,7 +1586,7 @@ impl MeshPreview {
                     });
             }
         });
-        ui.ctx().data_mut(|d| d.insert_temp(settings_key(), ViewSettings::of(state)));
+        keep_settings(ui.ctx(), ViewSettings::of(state));
 
         let avail = ui.available_size();
         let size = Vec2::new(avail.x.max(200.0), avail.y.max(280.0));
@@ -1990,6 +2090,58 @@ mod tests {
         assert!(down.at.iter().all(|v| v.is_finite()) && (down.at[0] - centre[0]).abs() > radius, "{:?}", down.at);
         let lines = summary_lines(Some(&lighting::Lighting { path: "a/b.env".into(), env: crate::parsers::env::Environment { player_light: [1.0; 3], ..Default::default() }, diffuse: None, specular: None }), [0.0, 0.0, -1.0], up, true);
         assert!(lines.iter().any(|(_, l)| l.starts_with("Player light") && l.contains("in front of the model")), "{:?}", lines);
+    }
+
+    /// The settings a run leaves the views with are written to disk and taken by the first view of the next run.
+    #[test]
+    fn the_views_settings_outlast_the_app() {
+        let file = std::env::temp_dir().join(format!("ggpk_view_settings_{}.ini", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        SETTINGS_FILE.with(|f| *f.borrow_mut() = Some(file.clone()));
+        let mut mesh = empty();
+        mesh.positions = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]];
+        mesh.normals = vec![[0.0, 0.0, -1.0]; 3];
+        mesh.indices = vec![0, 1, 2];
+        let mesh = mesh.finish();
+        let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+        let show = |ctx: &egui::Context, state: &mut MeshPreviewState| {
+            crate::ui::run_ui(ctx, input(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| MeshPreview::show(ui, 1, &mesh, state, &Materials::new(), &mut Vec::new()));
+            });
+        };
+        // The first run: nothing kept yet, so the defaults, and nothing written until a setting changes.
+        let run = egui::Context::default();
+        let mut state = MeshPreviewState { gpu: false, ..Default::default() };
+        show(&run, &mut state);
+        assert!(!file.exists(), "nothing changed, so nothing is written");
+        (state.bloom, state.wireframe, state.light) = (false, true, [0.3, 0.7]);
+        show(&run, &mut state);
+        assert!(file.exists(), "the changed settings are written");
+        // The next run, with a fresh context, as after a restart.
+        let next = egui::Context::default();
+        let mut fresh = MeshPreviewState::default();
+        show(&next, &mut fresh);
+        let wanted = ViewSettings { gpu: false, bloom: false, wireframe: true, light: [0.3, 0.7], ..ViewSettings::default() };
+        assert_eq!(ViewSettings::of(&fresh), wanted);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("[view]") && text.contains("bloom = false") && text.contains("light = 0.3, 0.7"), "{}", text);
+        // A file with no view section leaves the defaults.
+        std::fs::write(&file, "not a section").unwrap();
+        let mut unread = MeshPreviewState::default();
+        show(&egui::Context::default(), &mut unread);
+        assert_eq!(ViewSettings::of(&unread), ViewSettings::default());
+        let _ = std::fs::remove_file(&file);
+        SETTINGS_FILE.with(|f| *f.borrow_mut() = None);
+    }
+
+    /// The view's settings read from their lines of `config.ini`, and written back as they were.
+    #[test]
+    fn the_views_settings_read_from_their_ini_lines() {
+        let lines = [("bloom", "off"), ("light", "1.5, 0.2"), ("wireframe", "maybe"), ("unknown", "true")].map(|(k, v)| (k.to_string(), v.to_string()));
+        let settings = ViewSettings::from_ini(&lines);
+        assert!(!settings.bloom && settings.light == [1.5, 0.2]);
+        assert_eq!(settings.wireframe, ViewSettings::default().wireframe, "an unreadable value keeps its default");
+        assert_eq!(ViewSettings::from_ini(&settings.to_ini()), settings);
     }
 
     /// A model shown after another keeps the toggles and the light the last view was left with, but not its camera or shape.
