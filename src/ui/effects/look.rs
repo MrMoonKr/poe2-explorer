@@ -19,6 +19,9 @@ pub enum Blend {
 
 /// A layer target past the graphs' own (albedo 0, alpha 1, glow 2): a colour texture, its colour into albedo and its alpha into alpha.
 pub const BOTH: u8 = 3;
+/// A layer target that moves where every later layer reads its texture: by its red and green less a half, times its scalar,
+/// read across `frames[0]` strips of the coordinates, tiled and scrolled (MuddleTexFlipbook).
+pub const DISTORT: u8 = 6;
 /// The shape of a layer that is how squarely the surface faces the camera: 1 face on, 0 edge on.
 pub const FACING: u8 = 4;
 /// The shape of a layer that reads albedo, alpha or glow as built so far, plus that channel.
@@ -397,6 +400,8 @@ impl Look {
         let mut uv_scroll = [0.0f32; 2];
         // The grid a UV_Flipbook cuts the coordinates into, a cell to each particle.
         let mut uv_cells: Option<[f32; 2]> = None;
+        // A layer that moves where the others read, put first: the game moves the coordinates before any texture is read.
+        let mut distort: Option<Layer> = None;
         for (at, g) in instances.iter().enumerate() {
             if g.unlit {
                 look.lit = false;
@@ -626,6 +631,20 @@ impl Look {
                     look.flipbook = Some(frames);
                     layers.push(Layer { texture: Some(map), srgb: g.srgb("Flipbook_tex"), target: BOTH, frames, ..Layer::plain() });
                 }
+                // MuddleTexFlipbook: every texture's coordinates moved by a distortion texture's red and green, read across
+                // as many strips as the flipbook has cells and scrolled by the clock, the move held to one cell's width.
+                // Its uniforms in order: the texture, its sampler, the frequency, the scroll, the intensity, the cells.
+                "muddletexflipbook" => {
+                    let Some(map) = g.texture("params") else { continue };
+                    let given = |name: &str| g.params.get(name).and_then(|p| p.get("value")).is_some();
+                    let freq = if given("params#2") { g.float("params#2") } else { 1.0 };
+                    let scroll = if given("params#3") { g.floats::<2>("params#3") } else { [0.0; 2] };
+                    let intensity = if given("params#4") { g.float("params#4") } else { 0.0 };
+                    let frames = if given("params#5") { g.float("params#5").round().max(1.0) } else { 4.0 };
+                    if intensity != 0.0 {
+                        distort = Some(Layer { texture: Some(map), target: DISTORT, scalar: intensity / frames, tiling: [freq; 2], scroll, frames: [frames, 1.0], ..Layer::plain() });
+                    }
+                }
                 // Each particle reads one cell of a grid of the texture coordinates, for every texture the material reads.
                 "uv_flipbook" => uv_cells = Some(if g.has("Flipbook Size") { g.floats::<2>("Flipbook Size").map(|f| f.round().max(1.0)) } else { [2.0; 2] }),
                 // A smoke simulation baked into a square flipbook (SIM_Smoke, SIM_Smoke2): each cell holds the normal in red
@@ -786,7 +805,10 @@ impl Look {
             None
         };
         // The coordinates every texture is read at moved, so each layer's own tiling scales the move.
-        for layer in layers.iter_mut().filter(|l| l.texture.is_some()) {
+        if let Some(distort) = distort {
+            layers.insert(0, distort);
+        }
+        for layer in layers.iter_mut().filter(|l| l.texture.is_some() && l.target != DISTORT) {
             layer.scroll = std::array::from_fn(|i| layer.scroll[i] + uv_scroll[i] * layer.tiling[i]);
             // Set up before any texture is read, the grid holds for each one that is not a flipbook of its own.
             if let Some(cells) = uv_cells.filter(|_| layer.frames == [1.0; 2]) {
@@ -815,7 +837,8 @@ impl Look {
     pub fn read(path: &str, graphs: &mut Graphs, loader: &mut Loader<'_>) -> Option<Self> {
         let doc = read_json(path, loader)?;
         let mut look = Self::from_instances(&graphs.instances(&doc, loader));
-        if look.layers.is_empty() {
+        // A material whose modules give nothing to draw (a distortion only moves where others read) shows its colour texture.
+        if look.layers.iter().all(|l| l.target == DISTORT) {
             if let Some(texture) = crate::ui::material_viewer::colour_texture(&doc) {
                 if bending_texture(&texture) {
                     look.bend = Some(Bend::Shimmer(1.0));
@@ -1048,6 +1071,32 @@ mod tests {
         let from_graph = graphs.instances(&unset, &mut loader);
         assert_eq!(from_graph[0].floats::<2>("Flipbook_tex#2"), [4.0, 0.99]);
         assert_eq!(Look::from_instances(&from_graph).flipbook, Some([4.0, 1.0]));
+    }
+
+    /// MuddleTexFlipbook moves where every texture is read, so it comes first, read across one strip a cell, its move held
+    /// to a cell's width; one the graph leaves at no intensity moves nothing and is left out.
+    #[test]
+    fn a_muddle_flipbook_moves_where_the_textures_are_read() {
+        let graph = br#"{"nodes": [{"type": "MuddleTexFlipbook", "index": 0, "custom_parameter": "params", "parameters": [{"srgb": true}, {}, {}, {}, {"value": 0.31}, {}]}], "links": []}"#.to_vec();
+        let mut loader = |p: &str| (p == "Metadata/G/MuddleTexFlipbook.fxgraph").then(|| graph.clone());
+        let read = |params: &str, loader: &mut dyn FnMut(&str) -> Option<Vec<u8>>| {
+            let material: Value = serde_json::from_str(&format!(r#"{{"graphinstances": [
+                {{"parent": "Metadata/G/BasicColour.fxgraph", "custom_parameters": [{{"name": "base_color_texture", "parameters": [{{"path": "Art/smoke_02_grain.dds"}}]}}]}},
+                {{"parent": "Metadata/G/MuddleTexFlipbook.fxgraph", "custom_parameters": [{{"name": "params", "parameters": {params}}}]}}]}}"#)).unwrap();
+            Look::from_instances(&Graphs::default().instances(&material, loader))
+        };
+        let look = read(r#"[{"path": "Art/muddle_double.dds"}, {}, {"value": 0.582}, {"value": [0.19, 0.33]}, {"value": 0.5}, {"value": 2}]"#, &mut loader);
+        let first = &look.layers[0];
+        assert_eq!((first.texture.as_deref(), first.target, first.frames, first.tiling, first.scroll), (Some("Art/muddle_double.dds"), DISTORT, [2.0, 1.0], [0.582; 2], [0.19, 0.33]));
+        assert!((first.scalar - 0.25).abs() < 1e-6, "half the intensity for two cells: {}", first.scalar);
+        assert_eq!(look.layers[1].texture.as_deref(), Some("Art/smoke_02_grain.dds"));
+        assert!(!look.skipped.contains(&"muddletexflipbook".to_string()));
+        // Left at the graph's own: four cells, a frequency of one, no scroll, its intensity.
+        let plain = read(r#"[{"path": "Art/muddle.dds"}]"#, &mut loader);
+        assert_eq!((plain.layers[0].frames, plain.layers[0].tiling, plain.layers[0].scroll), ([4.0, 1.0], [1.0; 2], [0.0; 2]));
+        assert!((plain.layers[0].scalar - 0.31 / 4.0).abs() < 1e-6);
+        let still = read(r#"[{"path": "Art/muddle.dds"}, {}, {}, {}, {"value": 0.0}]"#, &mut loader);
+        assert!(still.layers.iter().all(|l| l.target != DISTORT), "no intensity, no move");
     }
 
     /// The old flipbook cuts every texture into a strip across, stepped by the clock at its speed in cells a second.

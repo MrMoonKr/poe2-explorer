@@ -291,6 +291,8 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
     if (dot(normal, normal) > 1e-12) {
         facing = abs(dot(normalize(normal), normalize(frame.eye.xyz - in.world)));
     }
+    // Where the layers read their textures, moved by a distorting layer (`effects::look::DISTORT`) for those after it.
+    var shift = vec2<f32>(0.0);
     for (var i = 0; i < LAYERS; i++) {
         if (i >= layers) {
             break;
@@ -298,11 +300,21 @@ fn fs_main(in: EffectOut) -> @location(0) vec4<f32> {
         let kind = effect.kind[i];
         let how = effect.how[i];
         let turn = effect.turn[i];
+        if (i32(kind.w + 0.5) == 6) {
+            // MuddleTexFlipbook: read across as many strips as cells, tiled and scrolled, the red and green less a half.
+            if (kind.x > 0.5) {
+                let strips = max(effect.offset_cells[i].z, 1.0);
+                let at = vec2<f32>(fract(in.uv.x * strips), in.uv.y) * effect.uv[i].xy + effect.uv[i].zw * time;
+                let m = sample_layer(i32(how.w + 0.5), at, across * effect.uv[i].xy * strips, down * effect.uv[i].xy * strips);
+                shift += (m.rg - 0.5) * how.y;
+            }
+            continue;
+        }
         let placing = effect.offset_cells[i];
         let angle = mix(turn.z, turn.w, seed2);
         let c = cos(angle);
         let s = sin(angle);
-        let d = in.uv - 0.5;
+        let d = in.uv + shift - 0.5;
         var uv = vec2<f32>(c * d.x - s * d.y, s * d.x + c * d.y) + 0.5;
         uv = uv * effect.uv[i].xy + effect.uv[i].zw * time + placing.xy + turn.xy * (vec2<f32>(seed, seed2) * 2.0 - 1.0);
         var value: vec4<f32>;
