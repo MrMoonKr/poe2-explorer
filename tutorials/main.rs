@@ -16,6 +16,8 @@ mod scene;
 mod viewport;
 
 // Tutorial modules in the order shown by --list.
+#[path = "00_winit.rs"]
+mod week0;
 #[path = "01_app.rs"]
 mod week1;
 #[path = "02_widgets.rs"]
@@ -131,7 +133,13 @@ const LESSONS: &[(&str, CreateApp)] = &[
 fn main() -> eframe::Result<()> {
     let argument = std::env::args().nth(1).unwrap_or_else(|| "01".into());
 
+    // 00 uses winit directly instead of an eframe app.
+    if argument == "00" {
+        return Ok(week0::run()?);
+    }
+
     if argument == "--list" {
+        println!("00 winit");
         for (title, _) in LESSONS {
             println!("{title}");
         }
