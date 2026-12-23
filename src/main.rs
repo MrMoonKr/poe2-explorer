@@ -26,6 +26,7 @@ pub mod skill_tree_export;
 pub mod parsers;
 pub mod adapters;
 pub mod monsters;
+pub mod characters;
 
 fn main() -> eframe::Result<()> {
     std::panic::set_hook(Box::new(|info| {

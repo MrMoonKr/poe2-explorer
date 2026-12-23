@@ -82,6 +82,8 @@ pub struct ContentView {
     carried: std::sync::Arc<std::sync::Mutex<Option<CarriedItems>>>,
     /// The Monsters page: its catalog, filters and pick.
     pub monsters: crate::ui::monster_viewer::MonsterPage,
+    /// The Characters page: the player classes and NPCs, its filters and picks.
+    pub characters: crate::ui::character_viewer::CharacterPage,
     /// Each area `.env` a monster is lit with, by its path: read once, in the background.
     monster_lighting: HashMap<String, LightingSlot>,
     animation_state: HashMap<u64, crate::ui::animated_object_viewer::AnimationState>,
@@ -214,6 +216,7 @@ impl Default for ContentView {
             hideout_json_view: std::collections::HashSet::new(),
             carried: Default::default(),
             monsters: Default::default(),
+            characters: Default::default(),
             monster_lighting: HashMap::new(),
             animation_state: HashMap::new(),
             object_inspector: std::collections::HashSet::new(),
@@ -275,6 +278,8 @@ impl Default for ContentView {
 }
 
 use crate::ui::app::FileSelection;
+
+mod characters;
 
 
 impl ContentView {

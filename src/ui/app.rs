@@ -68,6 +68,8 @@ pub struct ExplorerApp {
     search_page: crate::ui::search_page::SearchPage,
     /// Whether the Monsters page fills the centre.
     monsters_open: bool,
+    /// Whether the Characters page fills the centre.
+    characters_open: bool,
     pub last_theme_dark: Option<bool>,
     pub last_applied_theme: Option<String>,
 }
@@ -191,6 +193,7 @@ impl ExplorerApp {
             command_palette: crate::ui::command_palette::CommandPalette::default(),
             search_page: crate::ui::search_page::SearchPage::default(),
             monsters_open: false,
+            characters_open: false,
             last_theme_dark: Some(is_dark),
             last_applied_theme: Some(settings.theme.clone()),
         };
@@ -1365,11 +1368,12 @@ impl eframe::App for ExplorerApp {
             (false, true, _) => "Patch".to_string(),
             (false, false, true) => "Search".to_string(),
             (false, false, false) if self.monsters_open => "Monsters".to_string(),
+            (false, false, false) if self.characters_open => "Characters".to_string(),
             (false, false, false) if on_home => "Home".to_string(),
             (false, false, false) => self.current_location_label(),
         };
         // A page has no file for the inspector to describe.
-        let on_page = on_home || self.monsters_open || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open();
+        let on_page = on_home || self.monsters_open || self.characters_open || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open();
         // While a game is opening, the switch already shows the one that was asked for.
         let settled = is_loaded && !self.is_loading;
         let games = crate::ui::chrome::GameSwitch {
@@ -1434,12 +1438,14 @@ impl eframe::App for ExplorerApp {
         }
         if chrome_actions.open_settings || chrome_actions.open_patch || chrome_actions.open_home || chrome_actions.open_search {
             self.monsters_open = false;
+            self.characters_open = false;
         }
-        if chrome_actions.open_monsters && is_loaded {
+        if (chrome_actions.open_monsters || chrome_actions.open_characters) && is_loaded {
             self.settings_window.close();
             self.patch_page.close();
             self.search_page.close();
-            self.monsters_open = true;
+            self.monsters_open = chrome_actions.open_monsters;
+            self.characters_open = chrome_actions.open_characters;
         }
         if chrome_actions.open_settings {
             self.patch_page.close();
@@ -1657,6 +1663,8 @@ impl eframe::App for ExplorerApp {
                  search_actions = self.search_page.show(ui, sources);
              } else if let (true, Some(index)) = (self.monsters_open, self.bundle_index.clone()) {
                  self.content_view.show_monsters(ui, self.reader.clone(), self.is_poe2, &index);
+             } else if let (true, Some(index)) = (self.characters_open, self.bundle_index.clone()) {
+                 self.content_view.show_characters(ui, self.reader.clone(), self.is_poe2, &index);
              } else if is_loaded && self.selected_file.is_none() {
                  let headline = self.patch_report.as_ref().map(|r| r.headline());
                  let source = self.settings.steam_path_for(open_game).or(self.settings.ggpk_path_for(open_game)).cloned().unwrap_or_default();
@@ -1754,6 +1762,7 @@ impl eframe::App for ExplorerApp {
         if let Some(selection) = self.content_view.selection_requested.take() {
             self.selected_file = Some(selection);
             self.monsters_open = false;
+            self.characters_open = false;
         }
 
         if let Some(hash) = self.command_palette.show(ctx, self.bundle_index.as_ref()) {
@@ -1910,6 +1919,7 @@ impl eframe::App for ExplorerApp {
             self.patch_page.close();
             self.search_page.close();
             self.monsters_open = false;
+            self.characters_open = false;
         }
 
         handle_resize_zones(ctx);

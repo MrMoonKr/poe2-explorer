@@ -1118,10 +1118,11 @@ impl HideoutViewer {
         }
         if !hideout.left_out.is_empty() {
             ui.add_space(6.0);
-            ui.strong("Left out");
-            for line in &hideout.left_out {
-                ui.label(RichText::new(line).small().color(Color32::from_rgb(245, 158, 11)));
-            }
+            egui::CollapsingHeader::new(RichText::new(format!("Left out ({})", hideout.left_out.len())).strong()).id_salt(("hideout_left_out", id)).default_open(hideout.left_out.len() <= 8).show(ui, |ui| {
+                for line in &hideout.left_out {
+                    ui.label(RichText::new(line).small().color(Color32::from_rgb(245, 158, 11)));
+                }
+            });
         }
     }
 }

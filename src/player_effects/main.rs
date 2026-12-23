@@ -28,6 +28,8 @@ mod ggpk;
 mod locale_export;
 #[path = "../monsters/mod.rs"]
 pub mod monsters;
+#[path = "../characters/mod.rs"]
+pub mod characters;
 #[path = "../ooz/mod.rs"]
 mod ooz;
 #[path = "../parsers/mod.rs"]

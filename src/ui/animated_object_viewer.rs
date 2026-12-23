@@ -595,6 +595,18 @@ fn first_clip(skeleton: &Skeleton) -> Option<usize> {
 
 pub struct AnimatedObjectViewer;
 
+/// The groups the files a model is built from are listed under, and whether each starts open.
+const SOURCE_GROUPS: [(&str, bool); 3] = [("Model", true), ("Attached & held", true), ("Timelines", false)];
+
+/// The group a source's role is listed under: the timelines its clips come from, what hangs on it, and the rest.
+fn source_group(role: &str) -> &'static str {
+    match role {
+        "timeline" | "timeline clips" => "Timelines",
+        "attached" | "main hand" | "off hand" | "bow hand" | "back" | "helmet" => "Attached & held",
+        _ => "Model",
+    }
+}
+
 impl AnimatedObjectViewer {
     /// Returns a path when a link is clicked.
     #[allow(clippy::too_many_arguments)]
@@ -804,29 +816,44 @@ impl AnimatedObjectViewer {
             }
         });
         ui.add_space(4.0);
-        for source in &object.sources {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(source.role).weak());
-                links::maybe_link(ui, &source.path, true, opened);
-            });
-            if let Some(problem) = &source.problem {
-                ui.colored_label(Color32::from_rgb(245, 158, 11), format!("Could not use it: it {}.", problem));
+        // The files it is built from and its effects scroll in the upper part, so the animations below keep their room.
+        let upper = if object.skeleton.is_some() && !object.stand_in { ui.available_height() * 0.45 } else { f32::INFINITY };
+        egui::ScrollArea::vertical().id_salt(("anim_sources", id)).max_height(upper).auto_shrink([false, true]).show(ui, |ui| {
+            for (group, open) in SOURCE_GROUPS {
+                let members: Vec<&Source> = object.sources.iter().filter(|s| source_group(s.role) == group).collect();
+                if members.is_empty() {
+                    continue;
+                }
+                let unread = members.iter().filter(|s| s.problem.is_some()).count();
+                let title = if unread == 0 { format!("{} ({})", group, members.len()) } else { format!("{} ({} · {} unread)", group, members.len(), unread) };
+                egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt(("anim_group", id, group)).default_open(open).show(ui, |ui| {
+                    for source in members {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(source.role).weak());
+                            links::maybe_link(ui, &source.path, true, opened);
+                        });
+                        if let Some(problem) = &source.problem {
+                            ui.colored_label(Color32::from_rgb(245, 158, 11), format!("Could not use it: it {}.", problem));
+                        }
+                    }
+                });
             }
-        }
-        if let Some(variety) = &object.variety {
-            ui.label(RichText::new(format!("Carrying the items of monster variety {}", variety)).weak().small());
-        }
-        let (names, hidden) = &object.hidden;
-        if !names.is_empty() {
-            ui.label(RichText::new(format!("{} of {} hidden shapes found in the skins", hidden, names.len())).weak().small()).on_hover_text(names.join("\n"));
-        }
+            if let Some(variety) = &object.variety {
+                ui.label(RichText::new(format!("Carrying the items of monster variety {}", variety)).weak().small());
+            }
+            let (names, hidden) = &object.hidden;
+            if !names.is_empty() {
+                ui.label(RichText::new(format!("{} of {} hidden shapes found in the skins", hidden, names.len())).weak().small()).on_hover_text(names.join("\n"));
+            }
+            if let (Some(effects), Some(_)) = (&object.effects, &object.skeleton) {
+                Self::effects(ui, id, effects, anim, on_card, opened);
+            }
+        });
         let Some(skeleton) = &object.skeleton else { return };
-        if let Some(effects) = &object.effects {
-            Self::effects(ui, id, effects, anim, on_card, opened);
-        }
         if object.stand_in {
             return;
         }
+        ui.separator();
         ui.add_space(8.0);
         ui.strong("Animations");
         if skeleton.clips.is_empty() {
@@ -860,6 +887,16 @@ mod tests {
 
     fn doc(text: &str) -> ObjectFile {
         object_dsl::parse(text)
+    }
+
+    /// Timelines fold away under their own heading, what hangs on the model under another, and the rest is the model.
+    #[test]
+    fn sources_are_grouped_by_what_they_are() {
+        assert_eq!(source_group("timeline clips"), "Timelines");
+        assert_eq!(source_group("bow hand"), "Attached & held");
+        assert_eq!(source_group("attached"), "Attached & held");
+        assert_eq!(source_group("skeleton"), "Model");
+        assert!(SOURCE_GROUPS.iter().any(|(g, open)| *g == "Timelines" && !open));
     }
 
     #[test]

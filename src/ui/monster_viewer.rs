@@ -388,7 +388,7 @@ fn text(ui: &mut egui::Ui, id: egui::Id, text: &crate::monsters::Text) {
 }
 
 /// A badge that wraps to the next line: sized before it is placed, as a framed label inside a wrapping row is not.
-fn tag(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn tag(ui: &mut egui::Ui, text: &str) {
     let visuals = &ui.visuals().widgets.noninteractive;
     let (fill, stroke, color) = (visuals.bg_fill, visuals.bg_stroke, ui.visuals().weak_text_color());
     let galley = egui::WidgetText::from(RichText::new(text).size(11.0).monospace()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Monospace);
@@ -400,15 +400,15 @@ fn tag(ui: &mut egui::Ui, text: &str) {
     }
 }
 
-fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::CollapsingHeader::new(RichText::new(title).strong()).default_open(true).show(ui, add);
 }
 
-fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
     egui::Grid::new(id).num_columns(2).spacing([12.0, 3.0]).striped(true).show(ui, add);
 }
 
-fn pair(ui: &mut egui::Ui, name: &str, value: String) {
+pub(crate) fn pair(ui: &mut egui::Ui, name: &str, value: String) {
     ui.label(RichText::new(name).weak());
     ui.label(value);
     ui.end_row();
@@ -418,7 +418,7 @@ fn percent(value: i64) -> String {
     format!("{}%", value)
 }
 
-fn short_path(path: &str) -> &str {
+pub(crate) fn short_path(path: &str) -> &str {
     path.strip_prefix("Metadata/").unwrap_or(path)
 }
 

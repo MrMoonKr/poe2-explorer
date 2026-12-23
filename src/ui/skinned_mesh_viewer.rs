@@ -35,8 +35,8 @@ impl SkinnedMeshViewer {
     pub fn show(ui: &mut egui::Ui, id: u64, sm: &SkinnedMesh, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) -> Option<String> {
         let mut opened = None;
         egui::Panel::left(egui::Id::unique(("sm_details", id))).resizable(true).default_size(360.0).show(ui, |ui| {
-            egui::ScrollArea::both().id_salt(("sm_details_scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
-                Self::details(ui, sm, state, &mut opened);
+            egui::ScrollArea::vertical().id_salt(("sm_details_scroll", id)).auto_shrink([false, false]).show(ui, |ui| {
+                Self::details(ui, id, sm, state, &mut opened);
             });
         });
         match &sm.mesh {
@@ -48,7 +48,7 @@ impl SkinnedMeshViewer {
         opened
     }
 
-    fn details(ui: &mut egui::Ui, sm: &SkinnedMesh, state: &mut MeshPreviewState, opened: &mut Option<String>) {
+    fn details(ui: &mut egui::Ui, id: u64, sm: &SkinnedMesh, state: &mut MeshPreviewState, opened: &mut Option<String>) {
         let file = &sm.file;
         let shape_names: &[(String, usize, usize)] = sm.mesh.as_ref().map(|m| m.shapes.as_slice()).unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
@@ -61,13 +61,46 @@ impl SkinnedMeshViewer {
         });
 
         ui.add_space(6.0);
-        ui.strong("Materials");
         let covered: usize = file.materials.iter().map(|m| m.shape_count as usize).sum();
         if !shape_names.is_empty() && covered != shape_names.len() {
             ui.colored_label(Color32::from_rgb(245, 158, 11), format!("The materials cover {} shapes; the mesh has {}.", covered, shape_names.len()));
         }
+        section(ui, id, &format!("Materials ({})", file.materials.len()), true, |ui| Self::materials(ui, sm, shape_names, state, opened));
+
+        if let Some(b) = file.bbox {
+            section(ui, id, "Bounding box", true, |ui| {
+                egui::Grid::new(("sm_bbox", id)).num_columns(4).show(ui, |ui| {
+                    for (label, v) in [("min", [b[0], b[1], b[2]]), ("max", [b[3], b[4], b[5]]), ("size", [b[3] - b[0], b[4] - b[1], b[5] - b[2]])] {
+                        ui.label(RichText::new(label).weak());
+                        for x in v {
+                            ui.label(RichText::new(format!("{:.2}", x)).monospace());
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+
+        if let Some(groups) = &file.bone_groups {
+            section(ui, id, &format!("Bone groups ({})", groups.len()), false, |ui| {
+                if groups.is_empty() {
+                    ui.label(RichText::new("none").weak());
+                }
+                for (i, group) in groups.iter().enumerate() {
+                    egui::CollapsingHeader::new(format!("{} · {} bones", group.name, group.bones.len())).id_salt(("sm_bone_group", id, i)).show(ui, |ui| {
+                        for bone in &group.bones {
+                            ui.label(RichText::new(bone).monospace());
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    /// Each material with the shapes it covers, which pick the one shape shown.
+    fn materials(ui: &mut egui::Ui, sm: &SkinnedMesh, shape_names: &[(String, usize, usize)], state: &mut MeshPreviewState, opened: &mut Option<String>) {
         let mut first = 0;
-        for material in &file.materials {
+        for material in &sm.file.materials {
             match &material.mat_file {
                 Some(mat) => links::maybe_link(ui, mat, true, opened),
                 None => ui.label(RichText::new("(no material)").weak()),
@@ -86,34 +119,11 @@ impl SkinnedMeshViewer {
             });
             first += material.shape_count as usize;
         }
-
-        if let Some(b) = file.bbox {
-            ui.add_space(6.0);
-            ui.strong("Bounding box");
-            egui::Grid::new("sm_bbox").num_columns(4).show(ui, |ui| {
-                for (label, v) in [("min", [b[0], b[1], b[2]]), ("max", [b[3], b[4], b[5]]), ("size", [b[3] - b[0], b[4] - b[1], b[5] - b[2]])] {
-                    ui.label(RichText::new(label).weak());
-                    for x in v {
-                        ui.label(RichText::new(format!("{:.2}", x)).monospace());
-                    }
-                    ui.end_row();
-                }
-            });
-        }
-
-        if let Some(groups) = &file.bone_groups {
-            ui.add_space(6.0);
-            ui.strong(format!("Bone groups ({})", groups.len()));
-            if groups.is_empty() {
-                ui.label(RichText::new("none").weak());
-            }
-            for (i, group) in groups.iter().enumerate() {
-                egui::CollapsingHeader::new(format!("{} · {} bones", group.name, group.bones.len())).id_salt(("sm_bone_group", i)).show(ui, |ui| {
-                    for bone in &group.bones {
-                        ui.label(RichText::new(bone).monospace());
-                    }
-                });
-            }
-        }
     }
+}
+
+/// A heading that folds what is under it away, keeping its state per file.
+fn section(ui: &mut egui::Ui, id: u64, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
+    let key = title.split(" (").next().unwrap_or(title).to_string();
+    egui::CollapsingHeader::new(RichText::new(title).strong()).id_salt(("sm_section", id, key)).default_open(open).show(ui, add);
 }
