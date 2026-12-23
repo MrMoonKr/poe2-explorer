@@ -1,4 +1,5 @@
 {
+    "cmake.sourceDirectory": "${workspaceFolder}/ooz",
     "rust-analyzer.linkedProjects": [
         "Cargo.toml",
         "tutorials/Cargo.toml"

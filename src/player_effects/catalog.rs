@@ -258,4 +258,69 @@ mod tests {
             assert!(id.contains("Spear") || across(low) < across(high), "{id} comes to a point along +Y");
         }
     }
+
+    #[test]
+    #[ignore]
+    fn dump_effect_files_probe() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let fetch = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let out = &std::env::temp_dir().join("fx");
+        std::fs::create_dir_all(out).unwrap();
+        let mut queue: Vec<String> = std::env::var("FX").unwrap().split(';').map(str::to_string).collect();
+        let mut seen = Vec::new();
+        while let Some(path) = queue.pop() {
+            let path = crate::ui::links::normalize(&path);
+            if seen.contains(&path) || seen.len() > 60 { continue }
+            seen.push(path.clone());
+            let Some(bytes) = fetch(&path) else { println!("missing {path}"); continue };
+            let text = crate::parsers::utils::decode_text_lossy(&bytes);
+            std::fs::write(out.join(path.replace('/', "__")), &text).unwrap();
+            println!("{} ({} bytes)", path, bytes.len());
+            let lower = path.to_ascii_lowercase();
+            if lower.ends_with(".ao") || lower.ends_with(".aoc") || lower.ends_with(".pet") || lower.ends_with(".epk") || lower.ends_with(".mat") {
+                for piece in text.split('"') {
+                    let l = piece.to_ascii_lowercase();
+                    if [".pet", ".epk", ".aoc", ".mat", ".fxgraph", ".trl", ".ao"].iter().any(|e| l.ends_with(e)) && l.contains('/') && !l.contains(' ') {
+                        queue.push(piece.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn mesh_bounds_probe() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let path = std::env::var("MESH").unwrap();
+        let bytes = crate::bundles::extract::find_file_info_by_path(&index, &path).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref())).unwrap();
+        let model = crate::parsers::model::parse_model(&path, &bytes).unwrap();
+        let mesh = crate::ui::mesh_preview::extract(&model).unwrap();
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for p in &mesh.positions {
+            for k in 0..3 { lo[k] = lo[k].min(p[k]); hi[k] = hi[k].max(p[k]); }
+        }
+        println!("{} corners, from {lo:?} to {hi:?}", mesh.positions.len());
+        for (p, uv) in mesh.positions.iter().zip(&mesh.uvs).step_by(mesh.positions.len() / 12 + 1) { println!("{p:?} {uv:?}"); }
+    }
+
+    #[test]
+    #[ignore]
+    fn shader_paths_probe() {
+        let (_reader, _steam, index) = crate::parsers::real_install();
+        let mut exts: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut hits = Vec::new();
+        for f in index.files.values() {
+            let l = f.path.to_ascii_lowercase();
+            let want = std::env::var("FXQ").unwrap_or_else(|_| "shaders/".into());
+            if want.split(';').all(|w| l.contains(w)) {
+                *exts.entry(l.rsplit('.').next().unwrap_or("").to_string()).or_default() += 1;
+                hits.push(f.path.clone());
+            }
+        }
+        println!("{:?}", exts);
+        hits.sort();
+        for h in hits.iter().take(3000) { println!("{h}"); }
+        println!("{} hits", hits.len());
+    }
 }
