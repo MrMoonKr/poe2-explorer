@@ -40,6 +40,16 @@ pub enum SurfaceMap {
     NormalSpec,
 }
 
+/// How a surface map packs its channels, which the name of the graph parameter that samples it tells.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PackedSurface {
+    /// `NormalGlossAO_TEX`: the normal in red and green, occlusion in blue, gloss in alpha.
+    NormalGlossAo,
+    NormalRoughAo,
+    /// `base_normalspec_texture`: the normal in alpha and green, specular in red.
+    NormalSpec,
+}
+
 /// Each graph parameter's name with the texture it samples and whether it samples it as sRGB.
 fn sampled(doc: &Value) -> impl Iterator<Item = (&str, String, bool)> + '_ {
     let parameters = doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten().filter_map(|inst| inst.get("custom_parameters")?.as_array()).flatten();
@@ -49,20 +59,121 @@ fn sampled(doc: &Value) -> impl Iterator<Item = (&str, String, bool)> + '_ {
     })
 }
 
-/// The texture a material is coloured by: the one its colour parameter samples, else the first sampled as sRGB, else its first texture.
-pub fn colour_texture(doc: &Value) -> Option<String> {
-    let named = sampled(doc).find(|(name, _, _)| ["base_color_texture", "AlbedoTransparency_TEX", "AlbedoTransparency", "AlbedoMetallic"].contains(name));
-    let colour = named.or_else(|| sampled(doc).find(|(_, _, srgb)| *srgb)).map(|(_, path, _)| path);
-    colour.or_else(|| texture_paths(doc).into_iter().next())
+fn is_colour_param(name: &str) -> bool {
+    matches!(name, "base_color_texture" | "AlbedoTransparency_TEX" | "AlbedoTransparency" | "AlbedoMetallic" | "Base_Albedo" | "Albedo_TEX" | "Colour_TEX" | "Diffuse_TEX")
 }
 
-/// The map a material's surface detail is packed in, for the two packings the preview reads.
+fn is_non_colour_texture_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("_normal")
+        || lower.contains("_mask")
+        || lower.contains("_lut")
+        || lower.contains("_roughness")
+        || lower.contains("_ao_")
+        || lower.contains("_depth")
+        || lower.contains("flowmap")
+        || lower.contains("noise_")
+}
+
+/// The texture a material is coloured by: the one its colour parameter samples, else the first sampled as sRGB, else its first non-normal texture.
+pub fn colour_texture(doc: &Value) -> Option<String> {
+    let named = sampled(doc).find(|(name, _, _)| is_colour_param(name));
+    let colour = named
+        .or_else(|| sampled(doc).find(|(_, path, srgb)| *srgb && !is_non_colour_texture_path(path)))
+        .map(|(_, path, _)| path);
+    colour.or_else(|| texture_paths(doc).into_iter().find(|p| !is_non_colour_texture_path(p)))
+}
+
+/// Default albedo texture defined inside a parent `.fxgraph` (used when a `.mat` overrides only its normal map).
+pub fn graph_colour_texture(graph: &Value) -> Option<String> {
+    let nodes = graph.get("nodes").and_then(Value::as_array)?;
+    let tex_nodes = || {
+        nodes.iter().filter_map(|n| {
+            let kind = n.get("type").and_then(Value::as_str)?;
+            if !matches!(kind, "InputTexture" | "SampleTexture") {
+                return None;
+            }
+            let name = n.get("custom_parameter").and_then(Value::as_str).unwrap_or("");
+            let param = n.get("parameters")?.as_array()?.iter().find(|v| v.get("path").is_some())?;
+            let path = links::normalize(param.get("path")?.as_str()?);
+            let srgb = param.get("srgb").and_then(Value::as_bool) == Some(true);
+            Some((name, path, srgb))
+        })
+    };
+    tex_nodes()
+        .find(|(name, _, _)| is_colour_param(name))
+        .or_else(|| tex_nodes().find(|(_, path, srgb)| *srgb && !is_non_colour_texture_path(path)))
+        .map(|(_, path, _)| path)
+}
+
+fn instance_bool(params: &[Value], name: &str) -> Option<bool> {
+    let entry = params.iter().find(|p| p.get("name").and_then(Value::as_str) == Some(name))?;
+    let first = entry.get("parameters")?.as_array()?.first()?;
+    // PoE `.mat` files encode a false/zero parameter as an empty object `{}`.
+    Some(first.get("value").and_then(|v| v.as_bool().or_else(|| v.as_f64().map(|n| n != 0.0))).unwrap_or(false))
+}
+
+/// The map a material's surface detail is packed in, distinguishing gloss vs roughness alpha channels.
+pub fn packed_surface(doc: &Value) -> Option<(String, PackedSurface)> {
+    let instances = doc.get("graphinstances").and_then(Value::as_array)?;
+    for inst in instances {
+        let Some(params) = inst.get("custom_parameters").and_then(Value::as_array) else { continue };
+        let parent = inst
+            .get("parent")
+            .and_then(Value::as_str)
+            .map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase())
+            .unwrap_or_default();
+        for p in params {
+            let Some(name) = p.get("name").and_then(Value::as_str) else { continue };
+            let Some(path) = p
+                .get("parameters")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().find_map(|v| v.get("path").and_then(Value::as_str)))
+                .map(links::normalize)
+            else {
+                continue;
+            };
+            match name {
+                "NormalGlossAO_TEX"
+                | "03.NormalGlossAO_TEX"
+                | "NormalOcclusionGloss"
+                | "NormalAOGloss_TEX"
+                | "01.NormalAoGloss"
+                | "NormalRoughnessAO_TEX"
+                | "NormalAOCurvature_TEX"
+                | "NormalHeightGloss" => {
+                    let is_roughness = if name == "NormalRoughnessAO_TEX" {
+                        true
+                    } else if let Some(rough_toggle) = instance_bool(params, "UseRoughness")
+                        .or_else(|| instance_bool(params, "UsesRoughness"))
+                        .or_else(|| instance_bool(params, "Gloss | Roughness Toggle"))
+                        .or_else(|| instance_bool(params, "Gloss|Roughness_Toggle"))
+                        .or_else(|| instance_bool(params, "Use_Roughness"))
+                        .or_else(|| instance_bool(params, "04.Use_Roughness"))
+                    {
+                        rough_toggle
+                    } else if let Some(uses_gloss) = instance_bool(params, "UsesGloss").or_else(|| instance_bool(params, "use gloss")) {
+                        !uses_gloss
+                    } else {
+                        parent.contains("metalrough") || parent.contains("anisotropicspecgloss") || parent == "hair.fxgraph"
+                    };
+                    let packing = if is_roughness { PackedSurface::NormalRoughAo } else { PackedSurface::NormalGlossAo };
+                    return Some((path, packing));
+                }
+                "base_normalspec_texture" => return Some((path, PackedSurface::NormalSpec)),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// WGPU passes the roughness flag separately in Shading.
 pub fn surface_texture(doc: &Value) -> Option<(String, SurfaceMap)> {
-    sampled(doc).find_map(|(name, path, _)| match name {
-        "NormalGlossAO_TEX" | "NormalOcclusionGloss" => Some((path, SurfaceMap::NormalGlossAo)),
-        "base_normalspec_texture" => Some((path, SurfaceMap::NormalSpec)),
-        _ => None,
-    })
+    packed_surface(doc).map(|(path, packing)| (path, match packing {
+        PackedSurface::NormalRoughAo | PackedSurface::NormalGlossAo => SurfaceMap::NormalGlossAo,
+        PackedSurface::NormalSpec => SurfaceMap::NormalSpec,
+    }))
 }
 
 /// How the game's base material graphs read a material's textures for lighting
@@ -120,6 +231,9 @@ pub fn shading(doc: &Value) -> Shading {
             }
             _ => {}
         }
+    }
+    if let Some((_, packing)) = packed_surface(doc) {
+        shading.roughness = packing == PackedSurface::NormalRoughAo;
     }
     shading
 }

@@ -14,6 +14,7 @@ pub fn find_file_info_by_path<'a>(index: &'a Index, path: &str) -> Option<&'a Fi
         .filter_map(|hash| index.files.get(hash))
         .find(|f| f.path.eq_ignore_ascii_case(path))
         .or_else(|| index.files.values().find(|f| f.path.eq_ignore_ascii_case(path)))
+        .or_else(|| index.unlisted(hashes[0]))
 }
 
 /// Synchronously extracts one file from the bundle system without going through the cache.
@@ -34,20 +35,191 @@ pub fn extract_bundle_file_sync(
     slice_file(&data, file_info).map(<[u8]>::to_vec)
 }
 
+/// A file's entry found by its path's hash alone, without the name scan `find_file_info_by_path` falls back to, which costs a pass over the whole index for each missing file.
+pub fn find_by_hash<'a>(index: &'a Index, path: &str) -> Option<&'a FileInfo> {
+    let forward;
+    let path = if path.contains('\\') || path.contains("//") {
+        let mut clean = String::with_capacity(path.len());
+        for c in path.chars().map(|c| if c == '\\' { '/' } else { c }) {
+            if !(c == '/' && clean.ends_with('/')) {
+                clean.push(c);
+            }
+        }
+        forward = clean;
+        forward.as_str()
+    } else {
+        path
+    };
+    let lower = path.to_ascii_lowercase();
+    let hashes = [super::index::murmur_hash64a(lower.as_bytes()), super::index::fnv1a64(lower.as_bytes()), super::index::murmur_hash64a(path.as_bytes()), super::index::fnv1a64(path.as_bytes())];
+    hashes.iter().filter_map(|hash| index.files.get(hash)).find(|f| f.path.eq_ignore_ascii_case(path)).or_else(|| index.unlisted(hashes[0]))
+}
+
+const MAX_CACHED_CHUNKS: usize = 128;
+
+#[derive(Default)]
+struct FileByFileCache {
+    headers: std::collections::HashMap<u32, Bundle>,
+    chunks: std::collections::HashMap<(u32, usize), Vec<u8>>,
+    order: std::collections::VecDeque<(u32, usize)>,
+    lists: std::collections::HashMap<String, Vec<(String, bool)>>,
+}
+
+impl FileByFileCache {
+    fn insert_chunk(&mut self, key: (u32, usize), data: Vec<u8>) {
+        if self.chunks.contains_key(&key) {
+            return;
+        }
+        if self.order.len() >= MAX_CACHED_CHUNKS {
+            if let Some(old) = self.order.pop_front() {
+                self.chunks.remove(&old);
+            }
+        }
+        self.chunks.insert(key, data);
+        self.order.push_back(key);
+    }
+
+    fn copy_range(&self, bundle_index: u32, chunk_size: usize, start: usize, len: usize) -> Option<Vec<u8>> {
+        let end = start.checked_add(len)?;
+        let (first, last) = (start / chunk_size, (end - 1) / chunk_size);
+        let mut out = Vec::with_capacity(len);
+        for c in first..=last {
+            let chunk = self.chunks.get(&(bundle_index, c))?;
+            let chunk_start = c * chunk_size;
+            let lo = start.saturating_sub(chunk_start);
+            let hi = (end - chunk_start).min(chunk.len());
+            if hi < lo || hi > chunk.len() {
+                return None;
+            }
+            out.extend_from_slice(&chunk[lo..hi]);
+        }
+        (out.len() == len).then_some(out)
+    }
+}
+
+/// Files read one at a time, each decompressing only the chunks of its bundle that hold it, for a reader that asks for many small files.
+pub struct FileByFile<'i> {
+    index: &'i Index,
+    reader: Option<&'i GgpkReader>,
+    steam_loader: Option<&'i SteamBundleLoader>,
+    cache: std::sync::Mutex<FileByFileCache>,
+}
+
+impl<'i> FileByFile<'i> {
+    pub fn new(index: &'i Index, reader: Option<&'i GgpkReader>, steam_loader: Option<&'i SteamBundleLoader>) -> Self {
+        Self { index, reader, steam_loader, cache: std::sync::Mutex::new(FileByFileCache::default()) }
+    }
+
+    pub fn holds(&self, path: &str) -> bool {
+        find_by_hash(self.index, path).is_some()
+    }
+
+    /// What a folder holds directly, by name in the order Windows lists an NTFS folder (case ignored), each with whether it is a folder.
+    pub fn list(&self, folder: &str) -> Vec<(String, bool)> {
+        let folder = folder.replace('\\', "/");
+        let folder = folder.trim_matches('/');
+        let key = folder.to_ascii_lowercase();
+        if let Ok(cache) = self.cache.lock() {
+            if let Some(cached) = cache.lists.get(&key) {
+                return cached.clone();
+            }
+        }
+        let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+        let mut entries: std::collections::BTreeMap<String, (String, bool)> = std::collections::BTreeMap::new();
+        for file in self.index.files.values() {
+            let Some(rest) = file.path.get(..prefix.len()).filter(|head| head.eq_ignore_ascii_case(&prefix)).map(|_| &file.path[prefix.len()..]) else { continue };
+            let (name, folder) = match rest.split_once('/') {
+                Some((name, _)) => (name, true),
+                None => (rest, false),
+            };
+            if !name.is_empty() {
+                entries.entry(name.to_uppercase()).or_insert_with(|| (name.to_string(), folder));
+            }
+        }
+        let result: Vec<(String, bool)> = entries.into_values().collect();
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.lists.insert(key, result.clone());
+        }
+        result
+    }
+
+    pub fn read(&self, path: &str) -> Option<Vec<u8>> {
+        let info = find_by_hash(self.index, path)?;
+        if matches!(info.bundle_index, GGPK_LOOSE_FILE_SENTINEL | LOOSE_FILE_SENTINEL) {
+            return extract_bundle_file_sync(info, self.index, self.reader, self.steam_loader);
+        }
+        let (start, len) = (info.file_offset as usize, info.file_size as usize);
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if let Ok(cache) = self.cache.lock() {
+            if let Some(header) = cache.headers.get(&info.bundle_index) {
+                let chunk_size = header.chunk_size as usize;
+                if chunk_size > 0 {
+                    if let Some(out) = cache.copy_range(info.bundle_index, chunk_size, start, len) {
+                        return Some(out);
+                    }
+                }
+            }
+        }
+        let bundle = self.index.bundles.get(info.bundle_index as usize)?;
+        let in_ggpk = self.reader.and_then(|r| bundle_candidates(&bundle.name).iter().find_map(|c| read_ggpk_slice(r, c)));
+        let fetched;
+        let raw = match in_ggpk {
+            Some(slice) => slice,
+            None => {
+                fetched = self.steam_loader?.fetch_bundle(&bundle.name).ok()?;
+                &fetched[..]
+            }
+        };
+        let header = Bundle::read_header(std::io::Cursor::new(raw)).ok()?;
+        let chunk_size = header.chunk_size as usize;
+        let end = start.checked_add(len)?;
+        if chunk_size == 0 || end > header.uncompressed_size as usize {
+            return header.decompress_range_from_slice(raw, start, len).ok();
+        }
+        let (first, last) = (start / chunk_size, (end - 1) / chunk_size);
+        let needed = last - first + 1;
+        // Bypass the chunk cache for huge files so they neither evict their own early chunks nor thrash the cache.
+        if needed > MAX_CACHED_CHUNKS / 2 {
+            return header.decompress_range_from_slice(raw, start, len).ok();
+        }
+        let mut missing = Vec::new();
+        if let Ok(cache) = self.cache.lock() {
+            for c in first..=last {
+                if !cache.chunks.contains_key(&(info.bundle_index, c)) {
+                    missing.push(c);
+                }
+            }
+        } else {
+            missing.extend(first..=last);
+        }
+        let mut decoded = Vec::with_capacity(missing.len());
+        for c in missing {
+            let bytes = header.decompress_chunk_from_slice(raw, c).ok()?;
+            decoded.push((c, bytes));
+        }
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.headers.entry(info.bundle_index).or_insert_with(|| header.clone());
+            for (c, bytes) in decoded {
+                cache.insert_chunk((info.bundle_index, c), bytes);
+            }
+            if let Some(out) = cache.copy_range(info.bundle_index, chunk_size, start, len) {
+                return Some(out);
+            }
+        }
+        header.decompress_range_from_slice(raw, start, len).ok()
+    }
+}
+
+fn bundle_candidates(name: &str) -> [String; 4] {
+    [format!("Bundles2/{name}.bundle.bin"), format!("Bundles2/{name}"), format!("{name}.bundle.bin"), name.to_string()]
+}
+
 /// Many files at once, each bundle decompressed once and the bundles read in parallel; in the order asked, `None` where a file is missing.
 pub fn extract_many(paths: &[String], index: &Index, reader: Option<&GgpkReader>, steam_loader: Option<&SteamBundleLoader>) -> Vec<Option<Vec<u8>>> {
     use rayon::prelude::*;
-    // Only by path hash: the name scan `find_file_info_by_path` falls back to costs a pass over the whole index for each missing file.
-    let infos: Vec<Option<&FileInfo>> = paths
-        .iter()
-        .map(|path| {
-            let lower = path.to_ascii_lowercase();
-            [super::index::murmur_hash64a(lower.as_bytes()), super::index::fnv1a64(lower.as_bytes()), super::index::murmur_hash64a(path.as_bytes()), super::index::fnv1a64(path.as_bytes())]
-                .iter()
-                .filter_map(|hash| index.files.get(hash))
-                .find(|f| f.path.eq_ignore_ascii_case(path))
-        })
-        .collect();
+    let infos: Vec<Option<&FileInfo>> = paths.iter().map(|path| find_by_hash(index, path)).collect();
     let mut by_bundle: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
     for (i, info) in infos.iter().enumerate() {
         if let Some(info) = info {
@@ -233,4 +405,39 @@ fn decompress(raw: Vec<u8>) -> Option<Vec<u8>> {
 fn slice_file<'a>(bundle: &'a [u8], file_info: &FileInfo) -> Option<&'a [u8]> {
     let start = file_info.file_offset as usize;
     bundle.get(start..start + file_info.file_size as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index_of(paths: &[&str]) -> Index {
+        let files = paths
+            .iter()
+            .map(|p| {
+                let hash = super::super::index::murmur_hash64a(p.to_ascii_lowercase().as_bytes());
+                (hash, FileInfo { path_hash: hash, bundle_index: 0, file_offset: 0, file_size: 0, path: p.to_string() })
+            })
+            .collect();
+        Index { files, ..Index::default() }
+    }
+
+    #[test]
+    fn a_path_is_found_by_its_hash_with_either_slash_and_any_case() {
+        let index = index_of(&["art/models/misc/shrines/ritualshrine/ritualshrine_01.sm"]);
+        assert!(find_by_hash(&index, "Art\\Models\\Misc\\Shrines\\RitualShrine\\RitualShrine_01.sm").is_some());
+        assert!(find_by_hash(&index, "Art/Models/Misc/Shrines/RitualShrine/RitualShrine_01.sm").is_some());
+        assert!(find_by_hash(&index, "Art/Models/Misc/Shrines//RitualShrine/RitualShrine_01.sm").is_some(), "a doubled slash is one");
+        assert!(find_by_hash(&index, "art/models/misc/shrines/ritualshrine/ritualshrine_02.sm").is_none());
+    }
+
+    #[test]
+    fn a_folder_lists_its_files_and_folders_once_each_in_name_order() {
+        let index = index_of(&["art/b.dds", "art/A.dds", "art/sub/c.dds", "art/sub/d.dds", "artwork/e.dds"]);
+        let files = FileByFile::new(&index, None, None);
+        let names = |folder: &str| files.list(folder);
+        assert_eq!(names("Art"), [("A.dds".to_string(), false), ("b.dds".to_string(), false), ("sub".to_string(), true)]);
+        assert_eq!(names("art\\sub\\"), [("c.dds".to_string(), false), ("d.dds".to_string(), false)]);
+        assert!(names("missing").is_empty());
+    }
 }

@@ -3161,7 +3161,7 @@ fn is_structured_text(path: &str) -> bool {
 }
 
 /// Splits a file into its plain-text header (`version 5`, …) and the JSON document that follows.
-fn json_body(text: &str) -> Option<(String, serde_json::Value)> {
+pub(super) fn json_body(text: &str) -> Option<(String, serde_json::Value)> {
     let (header, body) = crate::parsers::utils::split_json_body(text)?;
     let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
     Some((header.join(" · "), value))
@@ -3361,7 +3361,7 @@ fn is_json_path(path: &str) -> bool {
 
 /// PoE 2 `.dds.header` files carry a small streaming prefix before a regular
 /// DDS (header + lowest mips). Returns the slice starting at the `DDS ` magic.
-fn dds_payload(data: &[u8]) -> &[u8] {
+pub(super) fn dds_payload(data: &[u8]) -> &[u8] {
     let scan = data.len().min(64);
     data[..scan]
         .windows(4)
@@ -3645,7 +3645,7 @@ fn decode_dds_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
 
 /// Decodes DDS (or PNG/JPG/WebP) bytes, picking a mip that fits `max_dim`,
 /// and returns both the image and its full-resolution pixel dimensions.
-fn decode_dds_rgba_sized(bytes: &[u8], max_dim: u32) -> Option<(image::RgbaImage, [u32; 2])> {
+pub(super) fn decode_dds_rgba_sized(bytes: &[u8], max_dim: u32) -> Option<(image::RgbaImage, [u32; 2])> {
     let mut cursor = std::io::Cursor::new(bytes);
     if let Ok(dds) = ddsfile::Dds::read(&mut cursor) {
         let orig = [dds.get_width(), dds.get_height()];

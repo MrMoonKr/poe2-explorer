@@ -71,6 +71,8 @@ pub struct ExplorerApp {
     /// Whether the Characters page fills the centre.
     characters_open: bool,
     pub last_theme_dark: Option<bool>,
+    world_links: crate::ui::world::Links,
+    window_state: crate::ui::window_state::WindowState,
     pub last_applied_theme: Option<String>,
 }
 
@@ -195,6 +197,8 @@ impl ExplorerApp {
             monsters_open: false,
             characters_open: false,
             last_theme_dark: Some(is_dark),
+            world_links: Default::default(),
+            window_state: crate::ui::window_state::WindowState::load(),
             last_applied_theme: Some(settings.theme.clone()),
         };
 
@@ -1273,6 +1277,7 @@ fn download_latest_schema(target_path: &str) -> Result<String, String> {
 impl eframe::App for ExplorerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
+        self.window_state.track(ctx);
         // Enforce the preferred theme (Dark, Light, or System) dynamically
         let current_pref = self.settings.theme.as_str();
         if self.last_applied_theme.as_deref() != Some(current_pref) {
@@ -1384,6 +1389,7 @@ impl eframe::App for ExplorerApp {
         let selected_before = self.selected_file.clone();
         let on_home = is_loaded && self.selected_file.is_none();
         let location = match (self.settings_window.is_open(), self.patch_page.is_open(), self.search_page.is_open()) {
+            _ if self.diff_window.is_open() => "Patch diff".to_string(),
             (true, _, _) => "Settings".to_string(),
             (false, true, _) => "Patch".to_string(),
             (false, false, true) => "Search".to_string(),
@@ -1393,7 +1399,7 @@ impl eframe::App for ExplorerApp {
             (false, false, false) => self.current_location_label(),
         };
         // A page has no file for the inspector to describe.
-        let on_page = on_home || self.monsters_open || self.characters_open || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open();
+        let on_page = self.diff_window.is_open() || on_home || self.monsters_open || self.characters_open || self.settings_window.is_open() || self.patch_page.is_open() || self.search_page.is_open();
         // While a game is opening, the switch already shows the one that was asked for.
         let settled = is_loaded && !self.is_loading;
         let games = crate::ui::chrome::GameSwitch {
@@ -1459,8 +1465,10 @@ impl eframe::App for ExplorerApp {
         if chrome_actions.open_settings || chrome_actions.open_patch || chrome_actions.open_home || chrome_actions.open_search {
             self.monsters_open = false;
             self.characters_open = false;
+            self.diff_window.close();
         }
         if (chrome_actions.open_monsters || chrome_actions.open_characters) && is_loaded {
+            self.diff_window.close();
             self.settings_window.close();
             self.patch_page.close();
             self.search_page.close();
@@ -1484,7 +1492,23 @@ impl eframe::App for ExplorerApp {
         if chrome_actions.open_search || ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::F)) {
             self.settings_window.close();
             self.patch_page.close();
+            self.diff_window.close();
             self.search_page.open();
+        }
+        if let Some(mode) = chrome_actions.world {
+            if let Err(err) = self.world_links.launch(mode, games.game, ctx.clone()) {
+                self.status_msg = format!("Could not open {mode}: {err}");
+            }
+        }
+        if let Ok((game, path)) = self.world_links.incoming.try_recv() {
+            if let Some(index) = self.bundle_index.as_ref().filter(|_| games.game == game && settled) {
+                self.content_view.open_path(index, &path);
+                self.diff_window.close();
+                self.settings_window.close();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            } else {
+                self.status_msg = format!("Open {game:?} to view {path}");
+            }
         }
         if chrome_actions.open_diff {
             self.diff_window.open_window();
@@ -1643,11 +1667,25 @@ impl eframe::App for ExplorerApp {
         // Central Panel
         let schema_date_for_settings = self.content_view.dat_viewer.schema_date.clone();
         let (open_game, open_version) = self.current_patch();
+        let diff_game = if is_loaded { open_game } else { self.settings.game };
+        self.diff_window.sync(diff_game);
         let mut patch_actions = crate::ui::patch_page::PatchActions::default();
         let mut home_actions = crate::ui::home::HomeActions::default();
         let mut search_actions = crate::ui::search_page::SearchActions::default();
         egui::CentralPanel::default().show(ui, |ui| {
-             if self.settings_window.is_open() {
+             if self.diff_window.is_open() {
+                 let source = self.settings.steam_path_for(diff_game).or(self.settings.ggpk_path_for(diff_game)).cloned().unwrap_or_default();
+                 let diff_ctx = crate::ui::diff_window::DiffContext {
+                     index: self.bundle_index.as_ref(),
+                     reader: self.reader.as_ref(),
+                     steam: self.content_view.steam_loader.as_ref(),
+                     cdn: self.content_view.cdn_loader.as_ref(),
+                     schema: self.content_view.dat_viewer.schema.as_ref(),
+                     patch_version: self.settings.patch_version(diff_game),
+                     source: &source,
+                 };
+                 self.diff_window.show(ui, &diff_ctx);
+             } else if self.settings_window.is_open() {
                  let loaded = (self.reader.is_some() || self.bundle_index.is_some())
                      .then(|| crate::settings::Game::from_is_poe2(self.is_poe2));
                  self.settings_window.show(ui, &mut self.settings, Some(&schema_date_for_settings), loaded);
@@ -1814,11 +1852,8 @@ impl eframe::App for ExplorerApp {
             }
         }
 
-
-        let diff_game = if is_loaded { open_game } else { self.settings.game };
-        let diff_source = self.settings.steam_path_for(diff_game).or(self.settings.ggpk_path_for(diff_game)).cloned().unwrap_or_default();
-        self.diff_window.show(ctx, &self.bundle_index, diff_game, self.settings.patch_version(diff_game), &diff_source);
         if let Some(hash) = self.diff_window.navigate_to.take() {
+            self.diff_window.close();
             self.selected_file = Some(FileSelection::BundleFile(hash));
         }
 
@@ -1918,6 +1953,7 @@ impl eframe::App for ExplorerApp {
         }
 
         if self.selected_file.is_some() && self.selected_file != selected_before {
+            self.diff_window.close();
             self.patch_page.close();
             self.search_page.close();
             self.monsters_open = false;

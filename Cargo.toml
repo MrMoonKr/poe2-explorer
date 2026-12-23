@@ -22,7 +22,8 @@ name = "player-effects"
 path = "src/player_effects/main.rs"
 
 [dependencies]
-eframe = "0.38"
+eframe = { version = "0.38", features = ["glow"] }
+spirv-cross2 = { version = "0.7.2", default-features = false, features = ["glsl"] }
 egui = "0.38"
 egui_extras = { version = "0.38", features = ["all_loaders"] }
 image = { version = "0.25", features = ["dds", "webp", "png", "jpeg", "bmp"] }

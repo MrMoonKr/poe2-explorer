@@ -10,6 +10,10 @@ pub mod adapters;
 pub mod bundles;
 #[path = "../calc/mod.rs"]
 mod calc;
+#[path = "../level_gen/mod.rs"]
+pub mod level_gen;
+#[path = "../shader/mod.rs"]
+pub mod shader;
 #[path = "../cli.rs"]
 pub mod cli;
 #[path = "../content_search.rs"]

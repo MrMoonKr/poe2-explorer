@@ -1,3 +1,5 @@
+mod window_state;
+pub mod world;
 mod app;
 pub mod tree_view; // pub needed for actions
 pub mod content_view;
@@ -120,8 +122,7 @@ fn configure_cjk_fonts(ctx: &eframe::egui::Context) {
 pub fn run() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 720.0])
+        viewport: window_state::WindowState::load().viewport()
             .with_min_inner_size([640.0, 480.0])
             .with_title("GGPK Explorer")
             .with_decorations(false)

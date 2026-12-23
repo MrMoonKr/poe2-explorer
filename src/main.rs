@@ -3,6 +3,8 @@
 mod ggpk;
 mod dat;
 mod calc;
+pub mod level_gen;
+pub mod shader;
 mod ooz;
 pub mod bundles;
 mod ui;
@@ -73,6 +75,14 @@ fn main() -> eframe::Result<()> {
         velopack::VelopackApp::build().set_auto_apply_on_startup(args.len() == 1).run();
     }
     match args.get(1).map(String::as_str) {
+        Some(mode @ ("levels" | "hideouts")) => {
+            let game = match args.get(2).map(String::as_str) {
+                Some("poe1") => settings::Game::Poe1,
+                Some("poe2") => settings::Game::Poe2,
+                _ => settings::AppSettings::load().game,
+            };
+            return ui::world::run(game, mode == "hideouts");
+        }
         Some("inspect") => {
             if let Err(e) = cli::run_inspect() {
                 eprintln!("Inspection failed: {}", e);

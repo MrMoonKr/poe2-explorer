@@ -71,7 +71,7 @@ impl Sidebar {
             .frame(panel_frame);
 
         let panel = if *expanded {
-            panel.min_size(240.0).default_size(260.0)
+            panel.min_size(240.0).default_size(260.0).max_size((ui.ctx().viewport_rect().width() * 0.6).max(320.0))
         } else {
             panel.exact_size(32.0)
         };
@@ -118,6 +118,18 @@ impl Sidebar {
                         if Self::hover_icon_button(ui, "«").on_hover_text("Collapse Sidebar").clicked() {
                             *expanded = false;
                         }
+                        if reader_available {
+                            ui.add_enabled_ui(tree_view.has_expanded_folders(), |ui| {
+                                if Self::hover_icon_button(ui, "\u{229f}").on_hover_text("Collapse all folders").clicked() {
+                                    tree_view.collapse_all();
+                                }
+                            });
+                            ui.add_enabled_ui(tree_view.can_locate_open(), |ui| {
+                                if Self::hover_icon_button(ui, "\u{25ce}").on_hover_text("Reveal open file in tree").clicked() {
+                                    tree_view.locate_open();
+                                }
+                            });
+                        }
                     });
                 },
             );
@@ -131,16 +143,8 @@ impl Sidebar {
                 }
                 .show(ui, |ui| {
                     ui.push_id("tree_scroll", |ui| {
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() })
-                            .show(ui, |ui| {
-                                #[allow(deprecated)]
-                                { ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend); }
-
-                                let action = tree_view.show(ui, selected_file, schema);
-                                Self::handle_tree_action(action, export_window);
-                            });
+                        let action = tree_view.show(ui, selected_file, schema);
+                        Self::handle_tree_action(action, export_window);
                     });
                 });
             } else {

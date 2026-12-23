@@ -23,6 +23,8 @@ A Path of Exile asset explorer for the standalone (GGPK) and Steam (Bundles2) in
 - **Both games**: PoE 1 and PoE 2 each keep their own install paths and caches. The **PoE 1 / PoE 2** switch in the title bar opens the other game's saved install.
 
 ### Finding Files
+
+The file tree paints only visible rows. Its header can collapse all folders or reveal the selected file. The filter stays visible while scrolling.
 - **Tree**: The full bundle or GGPK structure. Its filter box takes words, `*.ext`, `folder/`, and `!word` to leave matches out.
 - **File kinds**: Every file belongs to one of nine kinds (data tables, game objects, materials and effects, textures, models, rooms and terrain, audio, video, text), each with its own colour. Click a kind on the Home page to show only those files in the tree.
 - **Command palette** (Ctrl+K): Jump to any file in the index. File names rank above folders, and files you opened this session come first. When nothing matches as typed, one wrong letter per word is forgiven.
@@ -56,6 +58,14 @@ Every file reference inside any viewer is a link that opens that file: a `.dds` 
 - **DDS headers**: PoE 2 `.dds.header` streaming stubs render as thumbnails.
 - **Files with no viewer**: A short note says why the file cannot be shown. **Show bytes** opens it in the hex viewer.
 
+### World
+
+Open **World → Levels** or **World → Hideouts** after choosing your install. Each opens a separate OpenGL window. File links return to the main Explorer window. The same tools are available as `ggpk-explorer levels poe2` and `ggpk-explorer hideouts poe2`.
+
+- **Levels** lists areas, reads seeds from game logs and lets you enter a seed or reuse a cached layout. The first generated layout on a patch may take several minutes. Client support depends on the patch.
+- **Hideouts** loads preset or imported decorations. Edit the placement, rotation and variation of objects, undo changes and export a `.hideout` file. A single room can be previewed directly from the game data.
+- Seeded areas and multi-room hideouts use the game client's generator in an emulator. For a PoE 2 install containing only `Bundles2`, choose **Cache client** to download the matching patch from the official CDN. It is stored as `level_gen/<patch>/client.bin` in the app cache. The game installation is unchanged.
+
 ### 3D Controls
 The model preview moves like Blender's viewport. Keys work while the pointer is over the model.
 
@@ -77,7 +87,7 @@ The gizmo in the top-right corner does the same by mouse. Click an axis ball for
 When you open an install on a patch the app has not checked yet, it checks every DAT table against the schema. It keeps a copy of the patch's tables, re-fits the tables the patch moved using the last patch it kept, and reads the game client's own table layouts to find where the client disagrees with the schema. The Home page and the status bar show the result. The **Patch** page lists what moved, what was re-fitted, what is still broken and where the client disagrees, each table with a link into the table viewer. At start the app also asks the game's own patch server which patch is live, and checks a new patch before your install is on it.
 
 ### Comparing Patches
-The **Diff** button records a snapshot of the current bundle index and compares any saved snapshot against the live one. It lists the files a patch added, removed, resized, and repacked. The app snapshots on its own when it notices a new patch, so you can still diff across an update you did not plan for.
+Open **Diff** to take a compressed snapshot, compare two snapshots or compare a saved patch against the current index. Filter by path or file type and inspect size changes. With retained DAT tables, the viewer can compare rows, resolve foreign keys and export changes to CSV. A byte comparison detects edits that preserve file size and skips identical repacks.
 
 ### Export
 - Right-click any file or folder in the tree to export it.
@@ -109,6 +119,8 @@ The same binary runs without the GUI:
 `lint --schema <file>` checks a candidate schema, which is the way to test a dat-schema change before proposing it. `refit` runs without an install too: `--cdn <patch>` reads the new patch from the CDN, and since the CDN only serves recent patches, `--save <dir>` keeps a patch's tables for `--old-dir <dir>` to refit the next one against. `--strict` fails unless every table re-fits with every column placed, and `GGPK_EXPLORER_OVERRIDES=<file>` keeps the result out of the app's own overrides. `export-data --ls <prefix>` lists indexed paths and `--cat <path>` prints one file (text decoded, binary byte for byte), which is the quickest way to check a format by hand. `export <path> --parsed json` writes every file that has a parser as JSON. In `export-tables`, a foreign key is `{"TableName", "Id"}` when the target table has a unique key and `{"TableName", "RowIndex"}` when it does not; the shape matches poe_data_tools' `dump-tables`. Pass `--help` to any subcommand for its full options.
 
 ### UI
+
+Explorer restores its last normal window bounds and maximized state from the `[Window]` section in `config.ini` beside the executable.
 - **Home** page with the open patch's health, file search, the exports and the patch diff.
 - Collapsible sidebar, resizable panels.
 - Dark and light themes, or follow the system setting.
@@ -118,7 +130,7 @@ The same binary runs without the GUI:
 ## Requirements
 
 ### Graphics
-The window, the 3D preview and the effects draw with wgpu: Direct3D 12 or Vulkan on Windows, with OpenGL as wgpu's fallback. If the graphics card cannot draw the preview, models draw in software and effects do not show.
+The main Explorer window, its 3D preview and effects use wgpu with Direct3D 12 or Vulkan on Windows, with OpenGL as wgpu's fallback. If the graphics card cannot draw the preview, models draw in software and effects do not show.
 
 ### Playback (optional)
 `.bk2` video playback requires an external player. The app checks in this order:

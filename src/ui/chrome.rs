@@ -22,6 +22,7 @@ pub struct ChromeActions {
     pub open_characters: bool,
     pub open_patch: bool,
     pub open_diff: bool,
+    pub world: Option<&'static str>,
     pub export_data: bool,
     pub export_pob: bool,
     pub export_tree: bool,
@@ -45,6 +46,7 @@ impl ChromeActions {
             open_characters: false,
             open_patch: false,
             open_diff: false,
+            world: None,
             export_data: false,
             export_pob: false,
             export_tree: false,
@@ -487,6 +489,14 @@ impl AppChrome {
                             actions.open_characters = true;
                         }
 
+                        Self::nav_button_menu(ui, "World", |ui| {
+                            for (label, mode) in [("Levels", "levels"), ("Hideouts", "hideouts")] {
+                                if ui.button(label).clicked() {
+                                    actions.world = Some(mode);
+                                    ui.close();
+                                }
+                            }
+                        });
                         if Self::nav_button(ui, "Patch").clicked() {
                             actions.open_patch = true;
                         }

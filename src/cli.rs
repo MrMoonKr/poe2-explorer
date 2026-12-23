@@ -77,6 +77,8 @@ ggpk-explorer — Path of Exile asset explorer
 
 USAGE:
     ggpk-explorer                          Launch the GUI
+    ggpk-explorer levels [poe2|poe1]       Open the level viewer
+    ggpk-explorer hideouts [poe2|poe1]     Open the 3D hideout editor
     ggpk-explorer inspect                  Print GGPK/bundle index diagnostics
     ggpk-explorer export <PATH> [OPTIONS]  Extract game files, e.g. Art/2DArt
     ggpk-explorer export-data [OPTIONS]    Write RePoE-style semantic JSON dumps
@@ -787,7 +789,7 @@ fn check_game(ggpk: Option<&str>, steam: Option<&str>, game: Game) -> Result<(),
     }
 }
 
-fn load_schema(path: Option<String>) -> Result<crate::dat::schema::Schema, String> {
+pub(crate) fn load_schema(path: Option<String>) -> Result<crate::dat::schema::Schema, String> {
     let mut schema = load_community_schema(path)?;
 
     // Hand-edited and re-fitted layouts win over the community schema, the same
@@ -826,7 +828,7 @@ type OpenedSource = (
 
 /// Opens whichever source was named and reads its bundle index, reusing the
 /// GUI's cached index when it matches the GGPK being opened.
-fn open_source(
+pub(crate) fn open_source(
     ggpk: Option<String>,
     steam: Option<String>,
     cdn: Option<&crate::bundles::cdn::CdnBundleLoader>,
