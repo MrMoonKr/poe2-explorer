@@ -151,6 +151,7 @@ pub(super) struct Batch {
 
 /// The same, owned, for the paint callback to carry.
 pub(super) struct Scene {
+    pub diagnostic: u32,
     /// The model itself first, once where it stands, then the extras.
     pub batches: Vec<Batch>,
     pub clip: [f32; 16],
@@ -354,6 +355,7 @@ pub(super) fn scene(view: View, known: impl Fn(u64) -> Option<Option<u64>>) -> S
         key: view.key,
         fill: view.fill,
         up: view.up,
+        diagnostic: 0,
         flat_light: view.flat_light,
         reach: view.reach,
         lit: view.lit,

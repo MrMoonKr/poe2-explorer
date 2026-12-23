@@ -77,7 +77,7 @@ impl ParticleMesh {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Effects {
     pub looks: Vec<Look>,
     /// Shared with the graphics card's copy, which is sent again only when this changes.
@@ -672,8 +672,24 @@ impl Effects {
         self.notes.is_empty()
     }
 
+    /// Append standalone emitters, rebasing indices into the combined resources.
+    pub(crate) fn with_weather(&self, weather: &Self) -> Self {
+        let mut out = self.clone();
+        for mut emitter in weather.emitters.iter().cloned() {
+            emitter.note += self.notes.len();
+            emitter.looks.iter_mut().for_each(|l| *l += self.looks.len());
+            emitter.mesh = emitter.mesh.map(|m| m + self.meshes.len());
+            out.emitters.push(emitter);
+        }
+        out.notes.extend_from_slice(&weather.notes);
+        out.looks.extend_from_slice(&weather.looks);
+        if !weather.meshes.is_empty() {
+            out.meshes = self.meshes.iter().chain(weather.meshes.iter()).cloned().collect();
+        }
+        out
+    }
+
     /// The emitters of one effect file, each played always on `anchor`, to look at it alone.
-    #[cfg(test)]
     pub(crate) fn of_file(path: &str, anchor: Anchor, loader: &mut Loader<'_>) -> Self {
         let mut library = Library { loader, graphs: Graphs::default(), looks: Vec::new(), known_looks: HashMap::new(), model_looks: HashMap::new(), meshes: Vec::new(), known_meshes: HashMap::new(), parts: HashMap::new(), packs: HashMap::new() };
         let mut out = Effects::default();

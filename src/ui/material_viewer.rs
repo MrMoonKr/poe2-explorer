@@ -180,6 +180,8 @@ pub fn surface_texture(doc: &Value) -> Option<(String, SurfaceMap)> {
 /// (`DielectricSpecGloss`, `PBRDielectric`, `PBRMetallicOpaque` and their `BN` forms).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Shading {
+    pub water: bool,
+    pub wind: bool,
     /// The colour texture's alpha is metalness: the albedo darkens toward black and the specular colour turns toward the albedo.
     pub metal_in_alpha: bool,
     /// The surface map's alpha holds roughness rather than gloss.
@@ -197,16 +199,17 @@ pub struct Shading {
 
 impl Default for Shading {
     fn default() -> Self {
-        Self { metal_in_alpha: false, roughness: false, flip_green: false, normal_scale: 1.0, specular: 0.04, ground_repeat: 0.0 }
+        Self { water:false, wind:false, metal_in_alpha: false, roughness: false, flip_green: false, normal_scale: 1.0, specular: 0.04, ground_repeat: 0.0 }
     }
 }
 
 /// The shading a material's base graph sets up, from its parameters.
 pub fn shading(doc: &Value) -> Shading {
-    let mut shading = Shading::default();
+    let mut shading = Shading { water: crate::ui::world::material_viewer::is_water(doc, |_| None), ..Default::default() };
     for instance in doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten() {
         let parent = instance.get("parent").and_then(|p| p.as_str()).unwrap_or_default().to_ascii_lowercase();
         let graph = parent.rsplit('/').next().unwrap_or(&parent).to_string();
+        shading.wind |= graph.contains("wind") || graph.contains("foliage");
         // The ground graphs sample by where the ground lies, not by the mesh's coordinates; a repeat a tile across is a guess.
         if parent.contains("/groundgraphs/") {
             shading.ground_repeat = crate::parsers::arm::WORLD_UNITS_PER_TILE;

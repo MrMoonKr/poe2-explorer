@@ -108,8 +108,7 @@ impl ContentView {
         }
     }
 
-    /// The object, assembled off the UI thread once, holding and playing what `carried` gives, lit as the area most
-    /// monsters are found in once the Monsters page has read where that is.
+    /// The object, assembled off the UI thread once, holding and playing what `carried` gives, using the environment shared by both character tabs.
     fn show_character_model(&mut self, ui: &mut egui::Ui, object: &str, hash: u64, carried: crate::ui::animated_object_viewer::Carried, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<String> {
         if !self.animated_objects.iter().any(|(h, _)| *h == hash) {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -136,13 +135,30 @@ impl ContentView {
                 None
             }
             (false, Some(model)) => {
-                let env = match self.monsters.catalog() {
+                let automatic = match self.monsters.catalog() {
                     Some(Ok(c)) => c.common_light.as_ref().map(|s| s.environment.clone()),
                     _ => None,
                 };
-                let lighting = env.and_then(|env| self.area_lighting(ui.ctx(), &env, reader.clone(), index));
+                let mut apply = false;
+                egui::Panel::top("character_environment").show(ui, |ui| {
+                    apply = self.character_env.show(ui, index, automatic.as_deref());
+                });
+                let env = self.character_env.path(automatic.as_deref()).map(str::to_owned);
+                let lighting = env.as_deref()
+                    .and_then(|path| self.area_lighting(ui.ctx(), path, reader.clone(), index))
+                    .filter(|light| super::environments::usable(light))
+                    .map(|light| self.character_env.inspector.inspect(ui, light));
                 let anim = self.animation_state.entry(hash).or_default();
                 let state = self.mesh_view_state.entry(hash).or_default();
+                if let Some(path) = env.as_deref() {
+                    if apply {
+                        state.lit = true;
+                        state.env = true;
+                    }
+                    if let Some(slot) = self.area_lights.peek(path) {
+                        super::environments::status(ui, slot, state);
+                    }
+                }
                 let mut wanted = Vec::new();
                 let opened = crate::ui::animated_object_viewer::AnimatedObjectViewer::show_lit(ui, hash, &model, anim, state, &self.mesh_textures.cache, &mut wanted, lighting.as_ref());
                 self.ensure_mesh_textures(reader, index, wanted);

@@ -91,7 +91,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let dx = dpdx(in.world);
     let dy = dpdy(in.world);
     // A ground graph lays its textures from above by where the ground lies, north up the texture.
-    let uv = select(in.uv, vec2<f32>(in.world.x, -in.world.y) / max(draw.metal.y, 1.0), draw.metal.y > 0.0);
+    var uv = select(in.uv, vec2<f32>(in.world.x, -in.world.y) / max(draw.metal.y, 1.0), draw.metal.y > 0.0);
+    let flow = frame.wind.xy * frame.drift.z;
+    if (draw.metal.w > 0.5) {
+        uv += frame.wind.xy * 0.012 * sin(dot(in.world.xy,vec2<f32>(0.06,0.04)) + frame.drift.z * 2.0) * saturate(1.0 - uv.y);
+    }
     let uvx = dpdx(uv);
     let uvy = dpdy(uv);
     let sampled = textureSample(colour_map, material_sampler, uv);
@@ -188,6 +192,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
 
+    if (draw.metal.z > 0.5 && frame.wind.w > 0.5) {
+        let wave = in.world.xy * 0.12 - flow * 2.0;
+        normal = normalize(normal + vec3<f32>(sin(wave.x + cos(wave.y)),cos(wave.y * 1.3),0.0) * 0.09);
+        albedo = mix(albedo, frame.water.rgb, saturate(0.45 + frame.water.a));
+        specular = vec3<f32>(saturate(frame.wind.z));
+        gloss = 0.88;
+    }
     let view_dir = -normalize(to_eye);
     let key = frame.key.xyz;
     var reach = 0.0;
@@ -204,6 +215,36 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let mirrored = reflected_light(reflected, normal, gloss_to_roughness(gloss), direct);
     let environment_specular = mirrored * environment_brdf(abs(dot(normal, -view_dir)), gloss, specular) * occlusion;
     let environment_diffuse = ambient_light(normal, direct) * occlusion;
+
+    // The graphics lab uses the otherwise unused fourth component. Normal views leave it zero.
+    if (frame.flat_light.w > 0.0) {
+        var debug_rgb = vec3f(0.0);
+        switch u32(frame.flat_light.w) {
+            case 1u: { debug_rgb = vec3f(fract(uv), 0.0); }
+            case 2u: { debug_rgb = face * 0.5 + 0.5; }
+            case 3u: { debug_rgb = n * 0.5 + 0.5; }
+            case 4u: { debug_rgb = normal * 0.5 + 0.5; }
+            case 5u: { debug_rgb = albedo; }
+            case 6u: { debug_rgb = vec3f(gloss); }
+            case 7u: { debug_rgb = vec3f(occlusion); }
+            case 8u: { debug_rgb = vec3f(max(dot(normal, key), 0.0)); }
+            case 9u: { debug_rgb = vec3f(light_reaching(in.world + face * frame.eye.w * 0.008)); }
+            case 10u: { debug_rgb = direct * albedo; }
+            case 11u: { debug_rgb = key_lit.specular + fill_lit.specular; }
+            case 12u: { debug_rgb = environment_diffuse * albedo + environment_specular; }
+            case 13u: { debug_rgb = vec3f(in.clip.z); }
+            case 14u: { debug_rgb = vec3f(clamp(length(to_eye) / (4.0 * frame.eye.w), 0.0, 1.0)); }
+            case 15u: { debug_rgb = in.tangent.xyz * 0.5 + 0.5; }
+            case 16u: {
+                let size = vec2f(textureDimensions(colour_map, 0));
+                let footprint = max(length(uvx * size), length(uvy * size));
+                debug_rgb = vec3f(clamp(log2(max(1.0, footprint)) / 8.0, 0.0, 1.0));
+            }
+            case 17u: { debug_rgb = texel.rgb; }
+            default: { debug_rgb = glow; }
+        }
+        return vec4f(debug_rgb, 1.0);
+    }
 
     var c = (key_lit.diffuse + fill_lit.diffuse + environment_diffuse) * albedo + key_lit.specular + fill_lit.specular + environment_specular;
     if (glowing) {

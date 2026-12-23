@@ -67,6 +67,12 @@ Open **World → Levels** or **World → Hideouts** after choosing your install.
 - Seeded areas and multi-room hideouts use the game client's generator in an emulator. For a PoE 2 install containing only `Bundles2`, choose **Cache client** to download the matching patch from the official CDN. It is stored as `level_gen/<patch>/client.bin` in the app cache. The game installation is unchanged.
 
 ### 3D Controls
+
+In **Characters**, choose a class or NPC and use **Environment** above the model to search all indexed `.env` files by name or folder. Both tabs share the selection until you switch game sources or close the app. **Studio** uses the preview lights. **Auto** uses the common area from the Monsters page when available and falls back to Studio. Environment lighting requires **GPU**, **-Z up**, **Lit** and **Env**. Toggle **Sky** separately to compare reflections against a plain background.
+
+Expand **Environment Inspector** to adjust lighting, LUT strength, fog, rain and focus. **Reset to file** restores the selected environment. Equipment scenes load their static backdrop from the DAT reference when available. See [Environment settings](AGENTS_ENVIRONMENTS.md) for shader coverage and limitations.
+
+For a static WGPU preview of World geometry, run `ggpk-explorer levels poe2 --wgpu` or `ggpk-explorer hideouts poe2 --wgpu`. The default OpenGL window retains the editor, moving objects and game shaders.
 The model preview moves like Blender's viewport. Keys work while the pointer is over the model.
 
 | Action | Mouse | Keys |

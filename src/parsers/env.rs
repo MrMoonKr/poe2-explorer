@@ -8,6 +8,15 @@ use serde_json::Value;
 /// What an area's `.env` says about how it is lit and shown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Environment {
+    pub world: super::world_env::Environment,
+    pub table: Option<std::sync::Arc<ColourTable>>,
+    pub grade: f32,
+    pub show_backdrop: bool,
+    pub local_gain: f32,
+    pub fog_enabled: bool,
+    pub rain: [f32; 3],
+    pub particle: Option<String>,
+    pub dof: DepthOfField,
     /// The directional light's colour times its multiplier, in linear light.
     pub light: [f32; 3],
     /// The directional light's angles: `theta` around the up axis, `phi` from straight down (+z), so a light above the
@@ -46,6 +55,19 @@ pub struct Environment {
 impl Default for Environment {
     fn default() -> Self {
         Self {
+            world: {
+                let mut world = super::world_env::Environment::default();
+                world.clouds.intensity = 0.;
+                world
+            },
+            table: None,
+            grade: 1.0,
+            show_backdrop: true,
+            local_gain: 1.0,
+            fog_enabled: false,
+            rain: [0., 1., 0.],
+            particle: None,
+            dof: DepthOfField::default(),
             light: [0.0; 3],
             phi: 0.0,
             theta: 0.0,
@@ -80,31 +102,63 @@ fn path(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(|s| s.trim().to_string())
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DepthOfField {
+    pub enabled: bool,
+    pub focus: f32,
+    pub range: f32,
+    pub blur: [f32; 2],
+    pub transition: [f32; 2],
+}
+
+impl Default for DepthOfField {
+    fn default() -> Self {
+        Self { enabled: false, focus: 300., range: 50., blur: [4.; 2], transition: [300.; 2] }
+    }
+}
+
+pub(super) fn document(text: &str) -> Result<Value, String> {
+    let body = super::utils::split_json_body(text).map_or(text, |(_, body)| body);
+    let doc: Value = serde_json::from_str(body).or_else(|_| serde_json::from_str(&super::utils::remove_trailing_commas(body))).map_err(|e| e.to_string())?;
+    doc.is_object().then_some(doc).ok_or_else(|| "expected an ENV object".into())
+}
+
 impl Environment {
     pub fn parse(text: &str) -> Option<Self> {
-        let body = crate::parsers::utils::split_json_body(text).map_or(text, |(_, body)| body);
-        let doc: Value = serde_json::from_str(body).ok()?;
-        let mut env = Environment::default();
+        let doc = document(text).ok()?;
+        let mut env = Self { world: super::world_env::from_document(&doc), ..Self::default() };
+        env.fog_enabled = doc.get("screenspace_fog").is_some();
+        if doc.get("clouds").is_none() {
+            env.world.clouds.intensity = 0.0;
+        }
+        let rain = &doc["rain"];
+        env.rain = [float(rain.get("rain_intensity"), 0.), float(rain.get("rain_amount"), 1.), float(rain.get("rain_hor_angle"), 0.)];
+        env.particle = path(doc.pointer("/area/global_particle_effect"));
+        let post = &doc["post_processing"];
+        env.dof = DepthOfField {
+            enabled: post["dof_enabled"].as_bool().unwrap_or(false),
+            focus: float(post.get("dof_focus_distance"), 300.),
+            range: float(post.get("dof_focus_range"), 50.),
+            blur: ["dof_blur_foreground_scale", "dof_blur_scale"].map(|k| float(post.get(k), 4.)),
+            transition: ["dof_transition_foreground", "dof_transition_background"].map(|k| float(post.get(k), 300.)),
+        };
         if let Some(light) = doc.get("directional_light") {
-            let multiplier = float(light.get("multiplier"), 1.0);
-            env.light = colour(light.get("colour")).unwrap_or([1.0; 3]).map(|c| c * multiplier);
+            env.light = env.world.sun;
             env.phi = float(light.get("phi"), 0.0);
             env.theta = float(light.get("theta"), 0.0);
             env.shadows = light.get("shadows_enabled").and_then(Value::as_bool).unwrap_or(false);
         }
-        if let Some(mapping) = doc.get("environment_mapping") {
-            env.diffuse_cube = path(mapping.get("diffuse_cube"));
-            env.specular_cube = path(mapping.get("specular_cube"));
-            env.env_brightness = float(mapping.get("env_brightness"), 1.0);
-            env.direct_light_env_ratio = float(mapping.get("direct_light_env_ratio"), 0.0);
-            env.cube_turn = float(mapping.get("hor_angle"), 0.0);
-        }
+        env.diffuse_cube = env.world.diffuse_cube.clone();
+        env.specular_cube = env.world.specular_cube.clone();
+        env.env_brightness = env.world.sky;
+        env.direct_light_env_ratio = env.world.sky_per_light;
+        env.cube_turn = env.world.cube_angles[0];
         if let Some(player) = doc.get("player_light") {
             let intensity = float(player.get("intensity"), 1.0);
             env.player_light = colour(player.get("colour")).unwrap_or([1.0; 3]).map(|c| c * intensity);
         }
         env.exposure = float(doc.pointer("/camera/exposure"), 1.0);
-        env.grading = path(doc.pointer("/post_transform/texture"));
+        env.grading = env.world.colour_table.clone();
         env.occlusion_power = float(doc.pointer("/global_illumination/ambient_occlusion_power"), env.occlusion_power);
         if let Some(post) = doc.get("post_processing") {
             env.bloom_cutoff = float(post.get("hdr_bloom_cutoff"), env.bloom_cutoff);
@@ -157,7 +211,8 @@ pub fn level_environment_path(graph: &str, schema: &crate::dat::schema::Schema, 
     let source = |p: &str| one(p);
     let reader = crate::dat::relational::RelationalReader::new(&source, schema, true);
     let topologies = reader.table("Topologies")?;
-    let drawn: Vec<usize> = topologies.rows().enumerate().filter(|(_, row)| row.str("DGRFile").trim().eq_ignore_ascii_case(graph.trim())).map(|(i, _)| i).collect();
+    let drawn: Vec<usize> =
+        topologies.rows().enumerate().filter(|(_, row)| row.str("DGRFile").trim().eq_ignore_ascii_case(graph.trim())).map(|(i, _)| i).collect();
     if drawn.is_empty() {
         return None;
     }
@@ -173,6 +228,29 @@ pub fn level_environment_path(graph: &str, schema: &crate::dat::schema::Schema, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_document_preserves_renderer_defaults_and_optional_effects() {
+        let text = r#"version 3
+        {"environment_mapping":{"vert_angle":1.25,},"rain":{"rain_intensity":1.5},
+         "post_processing":{"dof_enabled":true,"dof_focus_distance":175.5},}"#;
+        let e = Environment::parse(text).unwrap();
+        let world = super::super::world_env::parse(text).unwrap();
+        assert_eq!(e.world.cube_angles, world.cube_angles);
+        assert_eq!(e.world.cube_angles[1], 1.25);
+        assert!(e.dof.enabled && e.dof.focus == 175.5);
+        assert_eq!(e.rain[0], 1.5);
+        assert!(!e.shadows && world.shadows);
+        assert!(!e.fog_enabled);
+        assert!(Environment::parse("[]").is_none());
+    }
+
+    #[test]
+    fn environment_accepts_trailing_commas_in_nested_objects() {
+        let env = Environment::parse(r#"{"directional_light":{"multiplier":2.0,},"camera":{"exposure":1.4,}}"#).unwrap();
+        assert_eq!(env.light, [2.0; 3]);
+        assert_eq!(env.exposure, 1.4);
+    }
 
     #[test]
     fn an_environment_reads_its_light_cubes_and_exposure() {
@@ -204,7 +282,8 @@ mod tests {
     #[ignore = "needs the game files"]
     fn environments_real_data() {
         let (reader, steam, index) = crate::parsers::real_install();
-        let mut paths: Vec<String> = index.files.values().map(|f| f.path.clone()).filter(|p| p.starts_with("metadata/environmentsettings/") && p.ends_with(".env")).collect();
+        let mut paths: Vec<String> =
+            index.files.values().map(|f| f.path.clone()).filter(|p| p.starts_with("metadata/environmentsettings/") && p.ends_with(".env")).collect();
         paths.sort();
         let files = crate::bundles::extract::extract_many(&paths, &index, reader.as_ref(), steam.as_ref());
         let mut envs = Vec::new();
@@ -226,10 +305,53 @@ mod tests {
         println!("light brightness: {}", spread(envs.iter().map(|(_, e)| e.light.iter().sum::<f32>() / 3.0).collect()));
         println!("env brightness: {}", spread(envs.iter().map(|(_, e)| e.env_brightness).collect()));
         println!("exposure: {}", spread(envs.iter().map(|(_, e)| e.exposure).collect()));
-        println!("with a diffuse cube {}, a specular cube {}, grading {}", envs.iter().filter(|(_, e)| e.diffuse_cube.is_some()).count(), envs.iter().filter(|(_, e)| e.specular_cube.is_some()).count(), envs.iter().filter(|(_, e)| e.grading.is_some()).count());
+        println!(
+            "with a diffuse cube {}, a specular cube {}, grading {}",
+            envs.iter().filter(|(_, e)| e.diffuse_cube.is_some()).count(),
+            envs.iter().filter(|(_, e)| e.specular_cube.is_some()).count(),
+            envs.iter().filter(|(_, e)| e.grading.is_some()).count()
+        );
         for (path, env) in envs.iter().filter(|(p, _)| p.contains("hideout")).take(12) {
-            println!("{path}: theta {:.2} phi {:.2} light {:?} env {:.2} exposure {:.2} {:?}", env.theta, env.phi, env.light, env.env_brightness, env.exposure, env.diffuse_cube);
+            println!(
+                "{path}: theta {:.2} phi {:.2} light {:?} env {:.2} exposure {:.2} {:?}",
+                env.theta, env.phi, env.light, env.env_brightness, env.exposure, env.diffuse_cube
+            );
         }
         assert!(envs.len() * 10 >= paths.len() * 9);
+    }
+}
+
+/// An area's colour table: a cube of colours the finished picture is looked up in, red across, green down and blue deep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColourTable {
+    pub side: usize,
+    /// Red, green, blue and alpha bytes, sRGB-encoded, red changing fastest.
+    pub texels: Vec<u8>,
+}
+
+impl ColourTable {
+    /// The table in a `.post.dds`: a volume of four-byte texels, red or blue in the low byte.
+    pub fn from_dds(bytes: &[u8]) -> Result<Self, String> {
+        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").ok_or("not a DDS file")?;
+        let dds = &bytes[at..];
+        let word = |offset: usize| dds.get(offset..offset + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("the DDS header is cut short");
+        let (height, width, depth) = (word(12)? as usize, word(16)? as usize, word(24)? as usize);
+        let masks = [word(92)?, word(96)?, word(100)?];
+        let blue_first = match masks {
+            [0xff, 0xff00, 0xff_0000] => false,
+            [0xff_0000, 0xff00, 0xff] => true,
+            _ => return Err(format!("not a table of four-byte colours: masks {masks:x?}")),
+        };
+        if word(88)? != 32 {
+            return Err(format!("not a table of four-byte colours: {} bits", word(88)?));
+        }
+        if width == 0 || width > 256 || width != height || width != depth {
+            return Err(format!("not a cube of colours: {width}×{height}×{depth}"));
+        }
+        let mut texels = dds.get(128..128 + width * width * width * 4).ok_or("the table holds fewer colours than its size says")?.to_vec();
+        if blue_first {
+            texels.as_chunks_mut::<4>().0.iter_mut().for_each(|texel| texel.swap(0, 2));
+        }
+        Ok(ColourTable { side: width, texels })
     }
 }

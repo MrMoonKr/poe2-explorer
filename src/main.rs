@@ -83,6 +83,13 @@ fn main() -> eframe::Result<()> {
             };
             return ui::world::run(game, mode == "hideouts");
         }
+        Some("graphics-lab") => {
+            if let Err(error) = ui::mesh_preview::lab::run(&args[2..]) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Some("inspect") => {
             if let Err(e) = cli::run_inspect() {
                 eprintln!("Inspection failed: {}", e);

@@ -128,18 +128,7 @@ pub fn run() -> eframe::Result<()> {
             .with_decorations(false)
             .with_resizable(true)
             .with_icon(load_icon()),
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(eframe::egui_wgpu::WgpuSetupCreateNew {
-                device_descriptor: std::sync::Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
-                    label: Some("egui wgpu device"),
-                    required_features: crate::render::device_features(adapter),
-                    required_limits: crate::render::device_limits(adapter),
-                    ..Default::default()
-                }),
-                ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
-            }),
-            ..Default::default()
-        },
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     
@@ -174,4 +163,19 @@ pub(crate) fn run_ui(ctx: &eframe::egui::Context, input: eframe::egui::RawInput,
     let mut output = ctx.run_ui(input, ui);
     output.textures_delta.clear();
     output
+}
+
+pub(crate) fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
+    eframe::egui_wgpu::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(eframe::egui_wgpu::WgpuSetupCreateNew {
+            device_descriptor: std::sync::Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
+                label: Some("egui wgpu device"),
+                required_features: crate::render::device_features(adapter),
+                required_limits: crate::render::device_limits(adapter),
+                ..Default::default()
+            }),
+            ..eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle()
+        }),
+        ..Default::default()
+    }
 }

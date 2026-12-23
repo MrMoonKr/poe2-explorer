@@ -1,4 +1,4 @@
-//! OpenGL renderer and editor for generated areas, isolated from the WGPU preview.
+//! World editor with OpenGL and an optional static WGPU preview.
 use crate::ui::content_view::{json_body, dds_payload, decode_dds_rgba_sized};
 use crate::bundles::extract::{extract_bundle_file_sync, find_file_info_by_path, resolve_texture_path};
 use crate::ggpk::reader::GgpkReader;
@@ -14,8 +14,37 @@ pub mod mesh_preview;
 mod window;
 pub use window::{Links, run};
 
+fn use_wgpu() -> bool {
+    std::env::args_os().any(|arg| arg == "--wgpu")
+}
+
+pub struct WgpuWorld {
+    pub(crate) mesh: crate::ui::mesh_preview::MeshData,
+    pub(crate) lighting: Option<std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>>,
+}
+
+impl WgpuWorld {
+    pub(crate) fn take(built: &mut hideout_viewer::Hideout, one: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Self> {
+        let mesh = built.scene.take()?.into();
+        let lighting = built.env.as_deref().and_then(|path| crate::ui::mesh_preview::lighting::Lighting::load(path,one)).map(|mut light| {
+            if let Some(source) = &built.lighting {
+                let mut lamps = source.lights.clone();
+                let impact = |l: &mesh_preview::PointLight| l.radius * l.radius * l.colour.iter().sum::<f32>();
+                lamps.sort_by(|a,b| impact(b).total_cmp(&impact(a)));
+                lamps.truncate(32);
+                light.lamps = lamps.into();
+            }
+            std::sync::Arc::new(light)
+        });
+        Some(Self {mesh,lighting})
+    }
+}
+
 #[derive(Default)]
 pub struct Scene {
+    inspector: crate::ui::mesh_preview::lighting::Inspector,
+    preview_textures: Background<crate::ui::mesh_preview::Material, std::sync::Arc<crate::ui::mesh_preview::Material>>,
+    preview_states: HashMap<u64,crate::ui::mesh_preview::MeshPreviewState>,
     pub opened: Option<String>,
     mesh_textures: Background<crate::ui::world::mesh_preview::Material, std::sync::Arc<crate::ui::world::mesh_preview::Material>>,
     mesh_view_state: HashMap<u64, crate::ui::world::mesh_preview::MeshPreviewState>,
@@ -229,6 +258,10 @@ impl Scene {
                     let music = load_music();
                     built.audio = crate::ui::world::hideout_viewer::resolve_level_audio(&lighting.env, music.as_deref(), &index, &one);
                 }
+            }
+            if use_wgpu() {
+                built.preview = WgpuWorld::take(&mut built,&one);
+                built.lighting = None;
             }
             let built = std::sync::Arc::new(built);
             let _ = tx.send(built.clone());
@@ -459,6 +492,23 @@ impl Scene {
                 return None;
             }
         };
+        if let Some(scene) = &hideout.preview {
+            use crate::ui::mesh_preview::{MeshPreview,MeshPreviewState,Room};
+            self.preview_textures.poll(ui.ctx(),|_,material| std::sync::Arc::new(material));
+            let state = self.preview_states.entry(view_id).or_insert_with(MeshPreviewState::looking_down);
+            let mut wanted = Vec::new();
+            ui.label("WGPU world preview (static geometry)");
+            let lighting = scene.lighting.clone().map(|l| self.inspector.inspect(ui,l));
+            let room = Room { lighting:lighting.as_ref(),..Default::default() };
+            MeshPreview::show_posed_in(ui, view_id, &scene.mesh,None,&room,state,&self.preview_textures.cache,&mut wanted);
+            if let Some((missing,tx)) = self.preview_textures.start(wanted) {
+                let (index,steam) = (index.clone(),self.steam_loader.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::ui::content_view::fetch_mesh_textures(reader.as_deref(),&index,steam.as_ref(),missing));
+                });
+            }
+            return None;
+        }
         let catalog = editor.is_some().then(|| self.cached_doodad_catalog(index, is_poe2)).flatten();
         let state = self.mesh_view_state.entry(view_id).or_insert_with(crate::ui::world::mesh_preview::MeshPreviewState::looking_down);
         let mut wanted = Vec::new();

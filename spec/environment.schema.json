@@ -1,0 +1,637 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Path of Exile 2 environment document (observed in 1.0.0.5.3)",
+  "description": "Decoded JSON body of a .env asset. Normalize trailing commas before validation. All fields are optional. Observed bounds and parser defaults are not validation constraints.",
+  "type": "object",
+  "$defs": {
+    "rgb": {
+      "type": "array",
+      "items": {
+        "type": "number"
+      },
+      "minItems": 3,
+      "maxItems": 3
+    }
+  },
+  "properties": {
+    "directional_light": {
+      "type": "object",
+      "properties": {
+        "box_light": {
+          "type": "boolean"
+        },
+        "cam_extra_z": {
+          "type": "number"
+        },
+        "cam_far_percent": {
+          "type": "number"
+        },
+        "cam_max_offset": {
+          "type": "number"
+        },
+        "cam_min_offset": {
+          "type": "number"
+        },
+        "cam_near_percent": {
+          "type": "number"
+        },
+        "cinematic_mode": {
+          "type": "boolean"
+        },
+        "colour": {
+          "$ref": "#/$defs/rgb"
+        },
+        "desaturation": {
+          "type": "number"
+        },
+        "follow_camera_position": {
+          "type": "boolean"
+        },
+        "inherit_player_height": {
+          "type": "boolean"
+        },
+        "multiplier": {
+          "type": "number"
+        },
+        "penumbra_dist": {
+          "type": "number"
+        },
+        "penumbra_radius": {
+          "type": "number"
+        },
+        "phi": {
+          "type": "number"
+        },
+        "range_max": {
+          "type": "number"
+        },
+        "range_min": {
+          "type": "number"
+        },
+        "shadows_enabled": {
+          "type": "boolean"
+        },
+        "size_x": {
+          "type": "number"
+        },
+        "size_y": {
+          "type": "number"
+        },
+        "theta": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "player_light": {
+      "type": "object",
+      "properties": {
+        "colour": {
+          "$ref": "#/$defs/rgb"
+        },
+        "intensity": {
+          "type": "number"
+        },
+        "penumbra": {
+          "type": "number"
+        },
+        "shadows_enabled": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true
+    },
+    "environment_mapping": {
+      "type": "object",
+      "properties": {
+        "diffuse_cube": {
+          "type": "string"
+        },
+        "direct_light_env_ratio": {
+          "type": "number"
+        },
+        "env_brightness": {
+          "type": "number"
+        },
+        "gi_additional_env_light": {
+          "type": "number"
+        },
+        "hor_angle": {
+          "type": "number"
+        },
+        "solid_specular_attenuation": {
+          "type": "number"
+        },
+        "specular_cube": {
+          "type": "string"
+        },
+        "vert_angle": {
+          "type": "number"
+        },
+        "water_specular_attenuation": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "camera": {
+      "type": "object",
+      "properties": {
+        "exposure": {
+          "type": "number"
+        },
+        "far_plane": {
+          "type": "number"
+        },
+        "far_plane_zoomed": {
+          "type": "number"
+        },
+        "near_plane": {
+          "type": "number"
+        },
+        "orthographic_scale": {
+          "type": "number"
+        },
+        "z_rotation": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "global_illumination": {
+      "type": "object",
+      "properties": {
+        "ambient_occlusion_power": {
+          "type": "number"
+        },
+        "gi_env_occlusion": {
+          "type": "number"
+        },
+        "gi_multiplier": {
+          "type": "number"
+        },
+        "gi_self_lighting": {
+          "type": "boolean"
+        },
+        "indirect_light_area": {
+          "type": "number"
+        },
+        "indirect_light_rampup": {
+          "type": "number"
+        },
+        "thickness_angle": {
+          "type": "number"
+        },
+        "use_forced_screenspace_shadows": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": true
+    },
+    "post_transform": {
+      "type": "object",
+      "properties": {
+        "texture": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "post_processing": {
+      "type": "object",
+      "properties": {
+        "bloom_cutoff": {
+          "type": "number"
+        },
+        "bloom_intensity": {
+          "type": "number"
+        },
+        "dof_blur_foreground_scale": {
+          "type": "number"
+        },
+        "dof_blur_scale": {
+          "type": "number"
+        },
+        "dof_enabled": {
+          "type": "boolean"
+        },
+        "dof_focus_distance": {
+          "type": "number"
+        },
+        "dof_focus_range": {
+          "type": "number"
+        },
+        "dof_transition_background": {
+          "type": "number"
+        },
+        "dof_transition_foreground": {
+          "type": "number"
+        },
+        "hdr_bloom_cutoff": {
+          "type": "number"
+        },
+        "hdr_bloom_intensity": {
+          "type": "number"
+        },
+        "hdr_bloom_radius": {
+          "type": "number"
+        },
+        "original_intensity": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "clouds": {
+      "type": "object",
+      "properties": {
+        "clouds_angle": {
+          "type": "number"
+        },
+        "clouds_fade_radius": {
+          "type": "number"
+        },
+        "clouds_intensity": {
+          "type": "number"
+        },
+        "clouds_midpoint": {
+          "type": "number"
+        },
+        "clouds_post_fade": {
+          "type": "number"
+        },
+        "clouds_pre_fade": {
+          "type": "number"
+        },
+        "clouds_scale": {
+          "type": "number"
+        },
+        "clouds_sharpness": {
+          "type": "number"
+        },
+        "clouds_speed": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "screenspace_fog": {
+      "type": "object",
+      "properties": {
+        "ssf_color": {
+          "$ref": "#/$defs/rgb"
+        },
+        "ssf_color_alpha": {
+          "type": "number"
+        },
+        "ssf_disperse_radius": {
+          "type": "number"
+        },
+        "ssf_feathering": {
+          "type": "number"
+        },
+        "ssf_layer_count": {
+          "type": "number"
+        },
+        "ssf_thickness": {
+          "type": "number"
+        },
+        "ssf_turbulence": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "fog": {
+      "type": "object",
+      "properties": {
+        "exp_fog_colour": {
+          "$ref": "#/$defs/rgb"
+        },
+        "exp_fog_exponent": {
+          "type": "number"
+        },
+        "exp_fog_height": {
+          "type": "number"
+        },
+        "exp_fog_is_enabled": {
+          "type": "boolean"
+        },
+        "exp_fog_length": {
+          "type": "number"
+        },
+        "exp_fog_post_cam": {
+          "type": "number"
+        },
+        "linear_fog_colour": {
+          "$ref": "#/$defs/rgb"
+        },
+        "linear_fog_height": {
+          "type": "number"
+        },
+        "linear_fog_is_enabled": {
+          "type": "boolean"
+        },
+        "linear_fog_length": {
+          "type": "number"
+        },
+        "linear_fog_post_cam": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "area": {
+      "type": "object",
+      "properties": {
+        "dust_color": {
+          "$ref": "#/$defs/rgb"
+        },
+        "global_effects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "params": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "global_particle_effect": {
+          "type": "string"
+        },
+        "ground_scale": {
+          "type": "number"
+        },
+        "ground_scroll_height": {
+          "type": "number"
+        },
+        "ground_scroll_speedX": {
+          "type": "number"
+        },
+        "ground_scroll_speedY": {
+          "type": "number"
+        },
+        "lightning": {
+          "type": "boolean"
+        },
+        "player_environment_ao": {
+          "type": "string"
+        },
+        "player_environment_ao2": {
+          "type": "string"
+        },
+        "roof_fade_circle_dn": {
+          "type": "number"
+        },
+        "roof_fade_circle_lr": {
+          "type": "number"
+        },
+        "roof_fade_circle_up": {
+          "type": "number"
+        },
+        "rotate_player_env_ao_with_wind_dir": {
+          "type": "boolean"
+        },
+        "wind_direction_angle": {
+          "type": "number"
+        },
+        "wind_intensity": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "water": {
+      "type": "object",
+      "properties": {
+        "caustics_mult": {
+          "type": "number"
+        },
+        "directionness": {
+          "type": "number"
+        },
+        "flow_foam": {
+          "type": "number"
+        },
+        "flow_intensity": {
+          "type": "number"
+        },
+        "flow_resolution": {
+          "type": "integer"
+        },
+        "flow_turbulence": {
+          "type": "number"
+        },
+        "flow_wait_init": {
+          "type": "boolean"
+        },
+        "height_offset": {
+          "type": "number"
+        },
+        "open_water_color": {
+          "$ref": "#/$defs/rgb"
+        },
+        "open_water_murkiness": {
+          "type": "number"
+        },
+        "reflectiveness": {
+          "type": "number"
+        },
+        "refraction_index": {
+          "type": "number"
+        },
+        "shoreline_offset": {
+          "type": "number"
+        },
+        "shoreline_resolution": {
+          "type": "integer"
+        },
+        "subsurface_scattering": {
+          "type": "number"
+        },
+        "swell_angle": {
+          "type": "number"
+        },
+        "swell_height": {
+          "type": "number"
+        },
+        "swell_intensity": {
+          "type": "number"
+        },
+        "swell_period": {
+          "type": "number"
+        },
+        "terrain_water_color": {
+          "$ref": "#/$defs/rgb"
+        },
+        "terrain_water_murkiness": {
+          "type": "number"
+        },
+        "water_splash_ao": {
+          "type": "string"
+        },
+        "water_wind_direction_angle": {
+          "type": "number"
+        },
+        "water_wind_intensity": {
+          "type": "number"
+        },
+        "water_wind_speed": {
+          "type": "number"
+        },
+        "wind_direction_angle": {
+          "type": "number"
+        },
+        "wind_intensity": {
+          "type": "number"
+        },
+        "wind_speed": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "rain": {
+      "type": "object",
+      "properties": {
+        "rain_amount": {
+          "type": "number"
+        },
+        "rain_dist": {
+          "type": "number"
+        },
+        "rain_hor_angle": {
+          "type": "number"
+        },
+        "rain_intensity": {
+          "type": "number"
+        },
+        "rain_turbulence": {
+          "type": "number"
+        },
+        "rain_vert_angle": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "ship_motion": {
+      "type": "object",
+      "properties": {
+        "camera_delay": {
+          "type": "number"
+        },
+        "camera_enabled": {
+          "type": "boolean"
+        },
+        "camera_heave_amplitude": {
+          "type": "number"
+        },
+        "camera_pitch_amplitude": {
+          "type": "number"
+        },
+        "camera_roll_amplitude": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "heave_amplitude": {
+          "type": "number"
+        },
+        "heave_period": {
+          "type": "number"
+        },
+        "inertia": {
+          "type": "number"
+        },
+        "ocean_enabled": {
+          "type": "boolean"
+        },
+        "pitch_period": {
+          "type": "number"
+        },
+        "roll_period": {
+          "type": "number"
+        },
+        "secondary_weight": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "effect_spawner": {
+      "type": "object",
+      "properties": {
+        "effect_objects": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "spawn_rate": {
+          "type": "number"
+        }
+      },
+      "additionalProperties": true
+    },
+    "audio": {
+      "type": "object",
+      "properties": {
+        "ambient_bank": {
+          "type": "string"
+        },
+        "ambient_sound": {
+          "type": "string"
+        },
+        "ambient_sound2": {
+          "type": "string"
+        },
+        "audio_environment_ao": {
+          "type": "string"
+        },
+        "env_bank_name": {
+          "type": "string"
+        },
+        "env_event_always_enabled": {
+          "type": "boolean"
+        },
+        "env_event_name": {
+          "type": "string"
+        },
+        "footstep_materials": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "audio_id": {
+                "type": "string"
+              },
+              "material": {
+                "type": "string"
+              }
+            },
+            "additionalProperties": true
+          }
+        },
+        "music": {
+          "type": "string"
+        },
+        "sound_parameters": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "number"
+          }
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

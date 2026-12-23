@@ -1,7 +1,7 @@
 // Colour helpers shared by every pass. The scene texture holds linear colour; `present` encodes it for the screen.
 
 // The picture's tone curve, applied once in `present`: light up to 0.9 shows as it is and brighter light rolls off toward 1.
-// The game multiplies by its exposure and grades through the area's 3D table; the preview has no table, so this curve stands in.
+// The game multiplies by its exposure and grades through the area's 3D table; the curve rolls off highlights after optional grading.
 fn tonemap(c: vec3<f32>) -> vec3<f32> {
     return min(c, vec3<f32>(0.9)) + 0.1 * (1.0 - exp(-max(c - 0.9, vec3<f32>(0.0)) / 0.1));
 }

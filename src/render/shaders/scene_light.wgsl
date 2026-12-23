@@ -27,7 +27,10 @@ fn has_environment() -> bool {
 fn cube_dir(d: vec3<f32>) -> vec3<f32> {
     let c = frame.cube_turn.x;
     let s = frame.cube_turn.y;
-    return vec3<f32>(d.x * c - d.y * s, -d.z, d.x * s + d.y * c);
+    let v = frame.cube_turn.zw;
+    let y = -d.z * v.x + d.y * v.y;
+    let z = d.z * v.y + d.y * v.x;
+    return vec3<f32>(d.x * c - z * s, y, d.x * s + z * c);
 }
 
 // How bright the cubes are, with `direct` (the direct light the surface takes) coming back through them by the ratio.
@@ -84,6 +87,21 @@ fn with_player(lit: Lit, world: vec3<f32>, normal: vec3<f32>, view_dir: vec3<f32
     var out: Lit;
     out.diffuse = lit.diffuse + player.diffuse;
     out.specular = lit.specular + player.specular;
+    // Match the World point light cutoff and falloff.
+    for (var i = 0u; i < u32(frame.centre.w); i++) {
+        let lamp = frame.lamps[i * 2u];
+        let colour = frame.lamps[i * 2u + 1u];
+        let delta = lamp.xyz - world;
+        let d = length(delta);
+        let cutoff = lamp.w * sqrt(2.0 * dot(abs(colour.rgb),vec3<f32>(1.0)));
+        if (d >= cutoff) { continue; }
+        let fade = 1.0 - pow(d / cutoff,4.0);
+        let spread = 1.0 + d * 7.0710678 / lamp.w;
+        let intensity = colour.rgb * colour.a * 10.0 * fade * fade / (spread * spread);
+        let light = light_surface(delta / max(d,0.001),intensity,normal,view_dir,gloss,specular);
+        out.diffuse += light.diffuse;
+        out.specular += light.specular;
+    }
     return out;
 }
 

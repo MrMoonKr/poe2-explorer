@@ -14,6 +14,8 @@ mod gpu;
 pub mod lighting;
 mod wgpu_view;
 mod navigate;
+#[path = "../../tutorials/graphics/poe.rs"]
+pub(crate) mod lab;
 
 const MAX_TRIS: usize = 300_000;
 const MAX_WIRE_TRIS: usize = 60_000;
@@ -725,6 +727,25 @@ fn indices_of(buf: &IndexBuffer) -> Vec<u32> {
     }
 }
 
+impl From<crate::ui::world::mesh_preview::MeshData> for MeshData {
+    fn from(m: crate::ui::world::mesh_preview::MeshData) -> Self {
+        Self {
+            positions: m.positions,
+            uvs: m.uvs,
+            normals: m.normals,
+            tangents: m.tangents,
+            indices: m.indices,
+            lines: m.lines,
+            shapes: m.shapes,
+            materials: m.materials,
+            skin: m.skin,
+            min: m.min,
+            max: m.max,
+            serial: next_serial(),
+        }
+    }
+}
+
 fn next_serial() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1345,6 +1366,7 @@ fn surface_tint(textured: bool, lit: bool, plain: Color32) -> ([f32; 3], f32) {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Camera {
     right: [f32; 3],
     up: [f32; 3],
@@ -1490,7 +1512,9 @@ impl MeshPreview {
     /// As [`Self::show_posed`], lit by the room's `.env` while its Env toggle is on.
     #[allow(clippy::too_many_arguments)]
     pub fn show_posed_in(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
-        Self::show_all(ui, id, mesh, motion, &[], motion.and_then(|m| m.effects.as_ref()), room, state, materials, wanted);
+        let backdrop = room.lighting.filter(|l| state.env && state.z_up && l.env.show_backdrop).and_then(|l| l.backdrop.as_deref())
+            .map(|mesh| Placed { mesh, at: &[crate::parsers::model::pose::IDENTITY] });
+        Self::show_all(ui, id, mesh, motion, backdrop.as_slice(), motion.and_then(|m| m.effects.as_ref()), room, state, materials, wanted);
     }
 
     /// The mesh with other still models standing around it, each at its places. Only the graphics card draws those;
@@ -1616,6 +1640,7 @@ impl MeshPreview {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, if dark { Color32::from_rgb(22, 22, 28) } else { Color32::from_rgb(240, 240, 246) });
         let cam = frame.camera(&state.pose, rect);
+        lab::record_camera(ui.ctx(), &cam, rect);
         let (fwd, right, up) = (cam.fwd, cam.right, cam.up);
 
         let grid_c = if dark { Color32::from_rgb(45, 45, 54) } else { Color32::from_rgb(210, 210, 220) };
@@ -1677,6 +1702,17 @@ impl MeshPreview {
         if state.gpu {
             // A room with an environment is lit from where its `.env` puts the light; the preview's own light turns otherwise.
             let lighting = room.lighting.filter(|_| state.z_up && state.env);
+            if lighting.is_some_and(|l| {
+                let env = &l.env;
+                (env.world.clouds.intensity > 0. && l.noise.is_some() && env.world.clouds.velocity != [0.; 2])
+                    || env.rain[0] > 0.
+                    || (env.fog_enabled && env.world.fog.turbulence > 0.)
+                    || (env.world.wind[3] > 0. && mesh.materials.iter().flatten().any(|name| {
+                        materials.get(name).and_then(Option::as_ref).is_some_and(|m| m.shading.water || m.shading.wind)
+                    }))
+            }) {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            }
             let key = match lighting {
                 Some(lighting) => lighting.env.toward_light(),
                 None => look(state.light[0], state.light[1], state.z_up).map(|axis| -axis),
@@ -2093,7 +2129,7 @@ mod tests {
         // Straight down, it still stands somewhere off the model.
         let down = player_spot(centre, radius, floor, [0.0, 0.0, 1.0], up);
         assert!(down.at.iter().all(|v| v.is_finite()) && (down.at[0] - centre[0]).abs() > radius, "{:?}", down.at);
-        let lines = summary_lines(Some(&lighting::Lighting { path: "a/b.env".into(), env: crate::parsers::env::Environment { player_light: [1.0; 3], ..Default::default() }, diffuse: None, specular: None }), [0.0, 0.0, -1.0], up, true);
+        let lines = summary_lines(Some(&lighting::Lighting { lamps: Default::default(), noise: None, weather: None, backdrop: None, path: "a/b.env".into(), env: crate::parsers::env::Environment { player_light: [1.0; 3], ..Default::default() }, diffuse: None, specular: None }), [0.0, 0.0, -1.0], up, true);
         assert!(lines.iter().any(|(_, l)| l.starts_with("Player light") && l.contains("in front of the model")), "{:?}", lines);
     }
 

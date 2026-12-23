@@ -152,8 +152,10 @@ fn path(v: &Value) -> Option<String> {
 }
 
 pub fn parse(text: &str) -> Result<Environment, String> {
-    let (_, body) = super::utils::split_json_body(text).ok_or("no JSON document after the header")?;
-    let json: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    super::env::document(text).map(|json| from_document(&json))
+}
+
+pub(super) fn from_document(json: &Value) -> Environment {
     let mut env = Environment::default();
     let light = &json["directional_light"];
     let phi = number(&light["phi"]).unwrap_or(DEFAULT_PHI);
@@ -198,7 +200,7 @@ pub fn parse(text: &str) -> Result<Environment, String> {
         env_bank: path(&audio["env_bank_name"]),
         env_event: path(&audio["env_event_name"]),
     };
-    Ok(env)
+    env
 }
 
 /// The turn a cubemap is looked up through, as the rows of the matrix a world direction is multiplied by from the left.

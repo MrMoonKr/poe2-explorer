@@ -84,8 +84,9 @@ pub struct ContentView {
     pub monsters: crate::ui::monster_viewer::MonsterPage,
     /// The Characters page: the player classes and NPCs, its filters and picks.
     pub characters: crate::ui::character_viewer::CharacterPage,
-    /// Each area `.env` a monster is lit with, by its path: read once, in the background.
-    monster_lighting: HashMap<String, LightingSlot>,
+    character_env: environments::Picker,
+    // Decoded cube maps can be large. Keep only the most recently previewed lights.
+    area_lights: lru::LruCache<String, LightingSlot>,
     animation_state: HashMap<u64, crate::ui::animated_object_viewer::AnimationState>,
     /// Objects with a model that the user switched to the inspector.
     object_inspector: std::collections::HashSet<u64>,
@@ -217,7 +218,8 @@ impl Default for ContentView {
             carried: Default::default(),
             monsters: Default::default(),
             characters: Default::default(),
-            monster_lighting: HashMap::new(),
+            character_env: Default::default(),
+            area_lights: lru::LruCache::new(std::num::NonZeroUsize::new(6).unwrap()),
             animation_state: HashMap::new(),
             object_inspector: std::collections::HashSet::new(),
             model_summary_view: std::collections::HashSet::new(),
@@ -280,6 +282,7 @@ impl Default for ContentView {
 use crate::ui::app::FileSelection;
 
 mod characters;
+mod environments;
 
 
 impl ContentView {
@@ -2547,15 +2550,17 @@ impl ContentView {
 
     /// The area light at `env`, once read; `None` while it is read and when it cannot be.
     fn area_lighting(&mut self, ctx: &egui::Context, env: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>> {
-        let slot = self.monster_lighting.entry(env.to_string()).or_insert_with(|| {
+        let slot = self.area_lights.get_or_insert_mut(env.to_string(), || {
             let (tx, rx) = std::sync::mpsc::channel();
             let (index, steam, path) = (index.clone(), self.steam_loader.clone(), crate::ui::links::normalize(env));
+            let schema = self.dat_viewer.schema.clone();
             std::thread::spawn(move || {
-                let one = |p: &str| -> Option<Vec<u8>> {
-                    let fi = find_file_info_by_path(&index, p)?;
-                    extract_bundle_file_sync(fi, &index, reader.as_deref(), steam.as_ref())
-                };
-                let _ = tx.send(crate::ui::mesh_preview::lighting::Lighting::load(&path, &one).map(std::sync::Arc::new));
+                let files = crate::bundles::extract::FileByFile::new(&index,reader.as_deref(),steam.as_ref());
+                let one = |p: &str| files.read(p);
+                let _ = tx.send(crate::ui::mesh_preview::lighting::Lighting::load(&path, &one).map(|mut light| {
+                    if let Some(schema) = schema.as_ref() { light.load_backdrop(schema,&one); }
+                    std::sync::Arc::new(light)
+                }));
             });
             LightingSlot::Loading(rx)
         });

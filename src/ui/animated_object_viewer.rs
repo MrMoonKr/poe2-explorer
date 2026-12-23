@@ -535,6 +535,7 @@ pub struct AnimationState {
     /// Times the clip has wrapped, so effects carry on across a loop.
     laps: i64,
     poses: Poses,
+    weather: Option<(std::sync::Arc<Effects>,std::sync::Arc<Effects>)>,
     effect_frame: Option<(Clock, sim::Frame, Option<crate::ui::effects::pool::Frame>)>,
     /// The particles the graphics card keeps from frame to frame, when it flies them.
     pool: Option<crate::ui::effects::pool::Pool>,
@@ -557,6 +558,7 @@ impl Default for AnimationState {
             frames_made: 0,
             laps: 0,
             poses: Poses::default(),
+            weather: None,
             effect_frame: None,
             pool: None,
             view: None,
@@ -645,16 +647,27 @@ impl AnimatedObjectViewer {
                 return opened;
             }
         };
+        let weather = lighting.filter(|_| preview.env && preview.z_up).and_then(|l| l.weather.as_ref());
+        if anim.weather.as_ref().map(|(key,_)| std::sync::Arc::as_ptr(key)) != weather.map(std::sync::Arc::as_ptr) {
+            anim.weather = weather.map(|fx| {
+                let combined = object.effects.as_ref().map_or_else(|| fx.clone(), |obj| std::sync::Arc::new(obj.with_weather(fx)));
+                (fx.clone(),combined)
+            });
+            anim.pool = None;
+            anim.effect_frame = None;
+        }
+        let combined = anim.weather.as_ref().map(|(_,fx)| fx.clone());
+        let active = combined.as_deref().or(object.effects.as_ref());
         if let Some(skeleton) = &object.skeleton {
             Self::refresh(skeleton, object.mesh.as_ref(), object.rest, anim);
-            Self::refresh_effects(ui, skeleton, object.effects.as_ref(), anim);
+            Self::refresh_effects(ui, skeleton, active, anim);
         }
         let motion = anim.frame.as_ref().map(|frame| Motion {
             pose: frame.pose.as_ref(),
             joints: &frame.joints,
             links: &object.links,
             version: frame.version,
-            effects: object.effects.as_ref().zip(anim.effect_frame.as_ref()).map(|(effects, (_, frame, pool))| Shown { frame, looks: &effects.looks, meshes: &effects.meshes, pool: pool.as_ref() }),
+            effects: active.zip(anim.effect_frame.as_ref()).map(|(effects, (_, frame, pool))| Shown { frame, looks: &effects.looks, meshes: &effects.meshes, pool: pool.as_ref() }),
             bounds: anim.view,
         });
         let room = crate::ui::mesh_preview::Room { lighting, ..Default::default() };

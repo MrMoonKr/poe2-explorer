@@ -10,6 +10,22 @@
             "problemMatcher": ["$rustc"]
         },
         {
+            "label": "cargo build PoE2 lab (debug)",
+            "type": "process",
+            "command": "cargo",
+            "args": ["build", "--locked", "--bin", "ggpk-explorer"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        },
+        {
+            "label": "cargo build graphics (debug)",
+            "type": "process",
+            "command": "cargo",
+            "args": ["build", "--locked", "--manifest-path", "tutorials/Cargo.toml", "--target-dir", "target", "--bin", "graphics"],
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": ["$rustc"]
+        },
+        {
             "label": "cargo build (debug)",
             "type": "shell",
             "command": "cargo",

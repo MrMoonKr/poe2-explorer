@@ -271,6 +271,7 @@ pub struct Hideout {
     pub room: Option<String>,
     /// The tiles and the objects standing on them, as one mesh.
     pub scene: Option<MeshData>,
+    pub preview: Option<super::WgpuWorld>,
     /// Each tile drawn, with how many slots it fills.
     pub tiles: Vec<(String, usize)>,
     /// Each object drawn, with how many times.
@@ -670,7 +671,7 @@ impl Hideout {
 
     /// Nothing placed yet, for a note to go in.
     pub fn empty() -> Self {
-        Hideout { name: String::new(), room: None, scene: None, tiles: Vec::new(), objects: Vec::new(), effects: None, movers: None, graphics: Vec::new(), left_out: Vec::new(), env: None, lighting: None, lights: 0, decorations: 0, held: Vec::new(), story_flags: Vec::new(), written: HashMap::new(), audio: Vec::new(), ground_z_tiles: HashMap::new(), ground_z_default: 0.0, heights: Heights::default(), doodad_bounds: Vec::new(), outer_buffer: 0 }
+        Hideout { name: String::new(), room: None, scene: None, preview:None, tiles: Vec::new(), objects: Vec::new(), effects: None, movers: None, graphics: Vec::new(), left_out: Vec::new(), env: None, lighting: None, lights: 0, decorations: 0, held: Vec::new(), story_flags: Vec::new(), written: HashMap::new(), audio: Vec::new(), ground_z_tiles: HashMap::new(), ground_z_default: 0.0, heights: Heights::default(), doodad_bounds: Vec::new(), outer_buffer: 0 }
     }
 
     /// The sun and sky the `.env` at `path` sets, with its cubemaps read, and a note when one of them cannot be.

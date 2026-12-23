@@ -186,40 +186,7 @@ impl CubeMap {
     }
 }
 
-/// An area's colour table: a cube of colours the finished picture is looked up in, red across, green down and blue deep.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ColourTable {
-    pub side: usize,
-    /// Red, green, blue and alpha bytes, sRGB-encoded, red changing fastest.
-    pub texels: Vec<u8>,
-}
-
-impl ColourTable {
-    /// The table in a `.post.dds`: a volume of four-byte texels, red or blue in the low byte.
-    pub fn from_dds(bytes: &[u8]) -> Result<Self, String> {
-        let at = bytes.windows(4).take(64).position(|w| w == b"DDS ").ok_or("not a DDS file")?;
-        let dds = &bytes[at..];
-        let word = |offset: usize| dds.get(offset..offset + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("the DDS header is cut short");
-        let (height, width, depth) = (word(12)? as usize, word(16)? as usize, word(24)? as usize);
-        let masks = [word(92)?, word(96)?, word(100)?];
-        let blue_first = match masks {
-            [0xff, 0xff00, 0xff_0000] => false,
-            [0xff_0000, 0xff00, 0xff] => true,
-            _ => return Err(format!("not a table of four-byte colours: masks {masks:x?}")),
-        };
-        if word(88)? != 32 {
-            return Err(format!("not a table of four-byte colours: {} bits", word(88)?));
-        }
-        if width == 0 || width != height || width != depth {
-            return Err(format!("not a cube of colours: {width}×{height}×{depth}"));
-        }
-        let mut texels = dds.get(128..128 + width * width * width * 4).ok_or("the table holds fewer colours than its size says")?.to_vec();
-        if blue_first {
-            texels.as_chunks_mut::<4>().0.iter_mut().for_each(|texel| texel.swap(0, 2));
-        }
-        Ok(ColourTable { side: width, texels })
-    }
-}
+pub use crate::parsers::env::ColourTable;
 
 /// The light an area is drawn in, from its `.env`: the sun and the sky's cubemaps, which only the graphics card draws.
 pub struct Lighting {
@@ -2570,8 +2537,8 @@ mod tests {
     #[test]
     #[ignore]
     fn the_cloud_noise_keeps_its_own_levels_real_data() {
-        let (reader, index) = crate::parsers::real_source();
-        let files = crate::bundles::extract::FileByFile::new(&index, Some(&reader), None);
+        let (reader, steam, index) = crate::parsers::real_install();
+        let files = crate::bundles::extract::FileByFile::new(&index, reader.as_ref(), steam.as_ref());
         let noise = MeshTexture::from_dds(&files.read(crate::parsers::world_env::NOISE_TEXTURE).expect("the noise texture is in the index")).unwrap();
         let sizes: Vec<(usize, usize)> = noise.levels.iter().map(|l| (l.width, l.height)).collect();
         assert_eq!(sizes, (0..10).map(|m| (512 >> m, 512 >> m)).collect::<Vec<_>>());
@@ -2620,17 +2587,16 @@ mod tests {
     #[test]
     #[ignore]
     fn area_colour_tables_real_data() {
-        let (reader, index) = crate::parsers::real_source();
-        let files = crate::bundles::extract::FileByFile::new(&index, Some(&reader), None);
-        let mut tables: Vec<String> = index
-            .files
-            .values()
-            .filter(|f| f.path.to_ascii_lowercase().ends_with(".env"))
-            .filter_map(|f| crate::parsers::world_env::parse(&crate::parsers::utils::decode_text_lossy(&files.read(&f.path)?)).ok()?.colour_table)
+        let (reader,steam,index) = crate::parsers::real_install();
+        let paths: Vec<String> = index.files.values().filter(|f| f.path.ends_with(".env")).map(|f| f.path.clone()).collect();
+        let extract = |paths: &[String]| crate::bundles::extract::extract_many(paths,&index,reader.as_ref(),steam.as_ref());
+        let mut tables: Vec<String> = extract(&paths).into_iter().flatten()
+            .filter_map(|b| crate::parsers::world_env::parse(&crate::parsers::utils::decode_text_lossy(&b)).ok()?.colour_table)
             .collect();
+        assert!(!tables.is_empty());
         tables.sort();
         tables.dedup();
-        let failed: Vec<String> = tables.iter().filter_map(|path| files.read(path).ok_or("not in the index".to_string()).and_then(|b| ColourTable::from_dds(&b)).err().map(|e| format!("{path}: {e}"))).collect();
+        let failed: Vec<String> = tables.iter().zip(extract(&tables)).filter_map(|(path,bytes)| bytes.ok_or("not in the index".to_string()).and_then(|b| ColourTable::from_dds(&b)).err().map(|e| format!("{path}: {e}"))).collect();
         println!("{} of {} colour tables read", tables.len() - failed.len(), tables.len());
         assert!(failed.is_empty(), "{failed:#?}");
     }

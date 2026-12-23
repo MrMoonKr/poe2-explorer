@@ -1,5 +1,7 @@
 # PoE2 Explorer의 egui · eframe · wgpu 실습
 
+[그래픽스 100강과 HLSL → WGSL 포팅 실습](AGENTS.md)은 Explorer의 로컬 PoE2 설치본을 사용합니다. VS Code에서 **Rust: PoE2 Graphics 001–100 (debug)** 를 선택하거나 `cargo run --locked --bin ggpk-explorer -- graphics-lab 001`로 시작합니다. 아래 01~35강은 게임 설치 없이 별도로 실행합니다.
+
 각 주차의 진입점이 `01_app.rs`부터 `35_gi_cascades.rs`까지 순서대로 놓여 있습니다. 01~32주는 에디터 제작, 33~35주는 [GI 심화 실습](33-35_gi.md)입니다. 교육용 패키지가 창과 GPU 장치를 초기화하므로 PoE2 설치와 게임 에셋 없이 실습할 수 있습니다. UI는 egui 기본 스타일과 기본 도킹 위젯으로 구성합니다.
 
 ```powershell

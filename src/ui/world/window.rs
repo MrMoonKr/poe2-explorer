@@ -5,7 +5,8 @@ use std::sync::{mpsc, Arc};
 
 pub fn run(game: Game, hideouts: bool) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Glow,
+        wgpu_options: crate::ui::wgpu_options(),
+        renderer: if super::use_wgpu() { eframe::Renderer::Wgpu } else { eframe::Renderer::Glow },
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360., 840.])
             .with_min_inner_size([800., 540.])
@@ -20,6 +21,7 @@ pub fn run(game: Game, hideouts: bool) -> eframe::Result<()> {
         },
         options,
         Box::new(move |cc| {
+            if let Some(state) = cc.wgpu_render_state.as_ref() { crate::ui::mesh_preview::install_wgpu(state,&cc.egui_ctx); }
             crate::ui::configure_cjk_fonts(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             let (tx, rx) = mpsc::channel();

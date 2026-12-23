@@ -23,12 +23,16 @@ pollster = "0.4"
 notify = "8"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-# winit 예제용. eframe과 같은 버전을 씁니다.
+# 00주차 예제와 테스트 실행(with_any_thread)용. eframe과 같은 버전을 씁니다.
 winit = "0.30"
-# GPU 없이 창에 픽셀을 칠하는 CPU 버퍼.
+# 00주차: GPU 없이 창에 픽셀을 칠하는 CPU 버퍼.
 softbuffer = "0.4"
 # winit/clipboard 예제: 0.30 winit에는 클립보드가 없어 egui와 같은 arboard를 씁니다.
 arboard = { version = "3", default-features = false }
+
+[[bin]]
+name = "graphics"
+path = "graphics/main.rs"
 
 # winit 공식 예제를 0.30으로 옮긴 모음: cargo run --bin winit -- <예제>
 [[bin]]

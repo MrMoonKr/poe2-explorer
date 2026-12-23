@@ -80,6 +80,7 @@ USAGE:
     ggpk-explorer levels [poe2|poe1]       Open the level viewer
     ggpk-explorer hideouts [poe2|poe1]     Open the 3D hideout editor
     ggpk-explorer inspect                  Print GGPK/bundle index diagnostics
+    ggpk-explorer graphics-lab N [MODEL]   Open PoE2 graphics lesson 001-100
     ggpk-explorer export <PATH> [OPTIONS]  Extract game files, e.g. Art/2DArt
     ggpk-explorer export-data [OPTIONS]    Write RePoE-style semantic JSON dumps
     ggpk-explorer export-pob [OPTIONS]     Write Path of Building's data files as pob-data JSON
@@ -818,6 +819,18 @@ fn load_community_schema(path: Option<String>) -> Result<crate::dat::schema::Sch
     }
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// Read the same local PoE2 install as the explorer. No CDN or export side effects.
+pub(crate) fn lab_files() -> Result<crate::data_export::source::GameFiles, String> {
+    let settings = AppSettings::load();
+    let game = Game::Poe2;
+    let ggpk = settings.ggpk_path_for(game).cloned();
+    let steam = settings.steam_path_for(game).cloned();
+    let (reader, loader, mut index) = open_source(ggpk, steam, None, game)?;
+    // Keep the HLSL and FFX sources. Compiled variants dominate the index and slow missing texture lookups.
+    index.drop_shader_cache();
+    Ok(crate::data_export::source::GameFiles::new(reader, std::sync::Arc::new(index), loader, None))
 }
 
 type OpenedSource = (

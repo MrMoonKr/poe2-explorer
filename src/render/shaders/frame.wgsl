@@ -33,6 +33,10 @@ struct Frame {
     // cube's last mip, and 1 when there are cubes to read (the preview's sky and ground stand in otherwise).
     environment: vec4<f32>,
     // The cosine and sine of the cubes' turn about the up axis.
+    water: vec4<f32>,
+    wind: vec4<f32>,
+    clouds: vec4<f32>,
+    drift: vec4<f32>,
     cube_turn: vec4<f32>,
     // x: the power the ambient occlusion is raised to.
     occlusion: vec4<f32>,
@@ -45,7 +49,8 @@ struct Frame {
     player: vec4<f32>,
     player_light: vec4<f32>,
     // The model's centre, where the reference balls take the player's light as the model does.
-    centre: vec4<f32>,
+    centre: vec4<f32>, // w is the number of local lights
+    lamps: array<vec4<f32>, 64>, // position/radius and colour/gain pairs
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
