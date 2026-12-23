@@ -9,6 +9,8 @@ cargo run --locked --manifest-path tutorials/Cargo.toml --target-dir target -- 3
 cargo run --locked --manifest-path tutorials/Cargo.toml --target-dir target -- 33
 ```
 
+egui 없이 winit만으로 창을 다루는 공식 예제 11개는 [winit/](winit/README.md)에 0.30 API로 옮겨 두었습니다. `cargo run --manifest-path tutorials/Cargo.toml --target-dir target --bin winit -- window`로 실행합니다.
+
 VS Code에서는 Microsoft C/C++ 확장의 **Rust: Tutorial 01–35 (debug)** 구성을 선택한 뒤, F5로 시작하고 주차를 고릅니다. GPU가 필요한 예제는 wgpu를 지원하는 데스크톱 세션에서 실행합니다.
 
 ## 순서대로 따라가기
