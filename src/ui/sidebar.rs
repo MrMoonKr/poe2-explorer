@@ -175,6 +175,7 @@ impl Sidebar {
                     export_window.settings = s;
                 }
             }
+            TreeViewAction::ExtractToCache { hashes } => export_window.cache_request = Some(hashes),
         }
     }
 }

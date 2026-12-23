@@ -11,6 +11,8 @@ pub struct ExportWindow {
     is_folder: bool,
     pub hashes: Vec<u64>,
     pub immediate_hashes: Option<Vec<u64>>,
+    /// Files a tree menu asked to extract to `.cache`, which needs no window.
+    pub cache_request: Option<Vec<u64>>,
 }
 
 impl Default for ExportWindow {
@@ -23,6 +25,7 @@ impl Default for ExportWindow {
             is_folder: false,
             hashes: Vec::new(),
             immediate_hashes: None,
+            cache_request: None,
         }
     }
 }

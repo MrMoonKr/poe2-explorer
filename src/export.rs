@@ -43,6 +43,8 @@ pub struct ExportSettings {
     pub parsed_format: DataFormat,
     pub recursive: bool,
     pub is_poe2: bool,
+    /// UTF-16 text files written as UTF-8 (see [`utf16_as_utf8`]); everything else as read.
+    pub text_as_utf8: bool,
 }
 
 impl Default for ExportSettings {
@@ -55,8 +57,57 @@ impl Default for ExportSettings {
             parsed_format: DataFormat::Original,
             recursive: true,
             is_poe2: false,
+            text_as_utf8: false,
         }
     }
+}
+
+/// Kinds whose files are UTF-16 text even without a byte-order mark.
+const UTF16_TEXT: &[&str] = &[
+    "ao", "aoc", "ot", "otc", "it", "itc", "atl", "act", "epk", "pet", "trl", "mat", "fxgraph", "hlsl", "ffx", "amd", "sm",
+    "txt",
+];
+
+/// Kinds that are never text, whatever their first bytes look like.
+const NEVER_TEXT: &[&str] = &[
+    "dds", "ogg", "bank", "png", "jpg", "jpeg", "webp", "dat", "dat64", "datc64", "datl", "datl64", "psg", "smd", "tgm",
+    "fmt", "ast", "gr2", "bin", "bundle",
+];
+
+/// A UTF-16 game file's text, for writing as UTF-8: one with a UTF-16 byte-order mark,
+/// or a BOM-less little-endian one of a kind in [`UTF16_TEXT`]. `None` keeps the bytes as
+/// they are: binary files, UTF-8 text, and anything that does not decode to clean text.
+pub fn utf16_as_utf8(path: &str, data: &[u8]) -> Option<String> {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+    if NEVER_TEXT.contains(&ext.as_str()) {
+        return None;
+    }
+    let units: Vec<u16> = match data {
+        [0xFF, 0xFE, rest @ ..] => rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect(),
+        [0xFE, 0xFF, rest @ ..] => rest.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect(),
+        _ if UTF16_TEXT.contains(&ext.as_str()) => {
+            let probe = &data[..data.len().min(256)];
+            let high_zero = probe.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+            let low_zero = probe.iter().step_by(2).filter(|b| **b == 0).count();
+            if data.len() < 4 || data.len() % 2 != 0 || high_zero * 10 < probe.len() * 4 || low_zero != 0 {
+                return None;
+            }
+            data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        }
+        _ => return None,
+    };
+    let text = String::from_utf16(&units).ok()?;
+    let clean = text.chars().all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r' | '\0'));
+    clean.then_some(text)
+}
+
+/// Where "Extract to .cache" writes: `.cache/extract/` in the source checkout the app was
+/// built in (the first folder above the executable with a `Cargo.toml`), else beside the
+/// executable.
+pub fn cache_extract_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)).unwrap_or_default();
+    let root = exe_dir.ancestors().find(|dir| dir.join("Cargo.toml").is_file()).unwrap_or(&exe_dir);
+    root.join(".cache").join("extract")
 }
 
 #[derive(Debug, Clone)]
@@ -538,6 +589,42 @@ fn run_grouped_export(
 mod tests {
     use super::*;
 
+    fn utf16(bom: bool, text: &str) -> Vec<u8> {
+        let mut bytes = if bom { vec![0xFF, 0xFE] } else { Vec::new() };
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes
+    }
+
+    #[test]
+    fn utf16_text_is_rewritten_and_the_rest_is_kept() {
+        let text = "version 2\r\nextends \"Metadata/Monsters/Monster\"\r\n\tname = 이름\r\n";
+        // A byte-order mark marks text whatever the kind; a text kind may go without one.
+        assert_eq!(utf16_as_utf8("metadata/a.ot", &utf16(true, text)).as_deref(), Some(text));
+        assert_eq!(utf16_as_utf8("art/a.newkind", &utf16(true, text)).as_deref(), Some(text));
+        assert_eq!(utf16_as_utf8("art/a.mat", &utf16(false, text)).as_deref(), Some(text));
+        // UTF-8 text and BOM-less files of other kinds are written as they are.
+        assert_eq!(utf16_as_utf8("art/a.mat", text.as_bytes()), None);
+        assert_eq!(utf16_as_utf8("art/a.newkind", &utf16(false, text)), None);
+        // Binary kinds stay binary even when they begin like a byte-order mark.
+        assert_eq!(utf16_as_utf8("data/a.datc64", &utf16(true, text)), None);
+        // So does anything that decodes to control characters.
+        assert_eq!(utf16_as_utf8("art/a.ao", &[0xFF, 0xFE, 0x01, 0x00, 0x02, 0x00]), None);
+    }
+
+    #[test]
+    fn extracting_to_the_cache_writes_utf8_text_and_raw_binaries() {
+        let dir = std::env::temp_dir().join(format!("ggpk-extract-{}", std::process::id()));
+        let settings = ExportSettings { text_as_utf8: true, ..Default::default() };
+        let text = "version 2\r\n";
+        let binary = [0xFF, 0xFE, 0x00, 0x01, 0x02, 0x03];
+        let mut dirs = DirectoryCache::new();
+        export_file_data("metadata/a.ot", &utf16(true, text), &settings, &dir, &None, &mut dirs).unwrap();
+        export_file_data("data/a.datc64", &binary, &settings, &dir, &None, &mut dirs).unwrap();
+        assert_eq!(std::fs::read(dir.join("metadata/a.ot")).unwrap(), text.as_bytes());
+        assert_eq!(std::fs::read(dir.join("data/a.datc64")).unwrap(), binary);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Reproduces the reported crash: bulk-export the whole
     // Art/Models/Items/Armours/ tree from the configured GGPK.
     // Run with: cargo test --release export_armours -- --ignored --nocapture
@@ -855,6 +942,10 @@ fn export_file_data(
 
     // File Extension Handling
     let path_lower = path_str.to_ascii_lowercase();
+
+    if let Some(text) = settings.text_as_utf8.then(|| utf16_as_utf8(&path_lower, file_data)).flatten() {
+        return std::fs::write(&full_path, text).map_err(|e| e.to_string());
+    }
 
     if path_lower.ends_with(".dds") {
         match settings.texture_format {

@@ -990,6 +990,26 @@ impl ExplorerApp {
 
     /// Runs the official-layout skill tree export when the export dialog
     /// targeted a single `.psg` with the "Skill tree" format selected.
+    /// Exports the files in the background, reporting in the status bar. False when no game is open.
+    fn start_export(&mut self, hashes: Vec<u64>, settings: crate::export::ExportSettings, target_dir: std::path::PathBuf) -> bool {
+        if self.reader.is_none() && self.bundle_index.is_none() {
+            return false;
+        }
+        let bundle_index = self.bundle_index.clone();
+        let reader = self.reader.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.export_status_rx = Some(rx);
+        self.status_msg = "Starting Export...".to_string();
+        self.is_loading = true;
+        let schema = self.content_view.dat_viewer.schema.clone();
+        let cdn_loader = self.content_view.cdn_loader.clone();
+        let steam_loader = self.content_view.steam_loader.clone();
+        std::thread::spawn(move || {
+            crate::export::run_export(hashes, reader, bundle_index, settings, target_dir, cdn_loader, steam_loader, schema, tx, None);
+        });
+        true
+    }
+
     fn try_start_tree_export(&mut self, hashes: &[u64], target_dir: &std::path::Path) -> bool {
         if self.export_window.settings.psg_format != crate::export::PsgFormat::Tree || hashes.len() != 1 {
             return false;
@@ -1520,6 +1540,13 @@ impl eframe::App for ExplorerApp {
 
         // Export Window logic
         let _ = self.export_window.show(ctx);
+        if let Some(hashes) = self.export_window.cache_request.take() {
+            let settings = crate::export::ExportSettings { is_poe2: self.is_poe2, text_as_utf8: true, ..Default::default() };
+            let target_dir = crate::export::cache_extract_dir();
+            if self.start_export(hashes, settings, target_dir.clone()) {
+                self.status_msg = format!("Extracting to {}", target_dir.display());
+            }
+        }
         if self.export_window.confirmed {
              self.export_window.confirmed = false;
              if let Some(target_dir) = rfd::FileDialog::new().set_directory("/").pick_folder() {
@@ -1536,33 +1563,8 @@ impl eframe::App for ExplorerApp {
                  
                  if self.try_start_tree_export(&hashes, &target_dir) {
                      // handled by the skill tree exporter
-                 } else if self.reader.is_some() || self.bundle_index.is_some() {
-                     let bundle_index = self.bundle_index.clone();
-                     let reader_clone = self.reader.clone();
-                     
-                     let (tx, rx) = std::sync::mpsc::channel();
-                     self.export_status_rx = Some(rx);
-                     self.status_msg = "Starting Export...".to_string();
-                     self.is_loading = true;
-                     
-                     let schema_clone = self.content_view.dat_viewer.schema.clone();
-                     let cdn_loader = self.content_view.cdn_loader.clone();
-                     let steam_loader = self.content_view.steam_loader.clone();
-                     
-                     std::thread::spawn(move || {
-                         crate::export::run_export(
-                            hashes,
-                            reader_clone,
-                            bundle_index,
-                            settings,
-                            target_dir,
-                            cdn_loader,
-                            steam_loader,
-                            schema_clone,
-                            tx,
-                            None
-                         );
-                     });
+                 } else {
+                     self.start_export(hashes, settings, target_dir);
                  }
             }
         }

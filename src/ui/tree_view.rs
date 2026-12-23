@@ -67,6 +67,8 @@ pub enum TreeViewAction {
         is_folder: bool,
         settings: Option<crate::export::ExportSettings>,
     },
+    /// Write the files as read (text as UTF-8) under `.cache/extract/`, keeping their paths.
+    ExtractToCache { hashes: Vec<u64> },
 }
 
 impl Default for TreeView {
@@ -521,6 +523,12 @@ impl TreeView {
                         };
                         ui.close();
                     }
+                    if ui.button("Extract to .cache").on_hover_text(crate::export::cache_extract_dir().display().to_string()).clicked() {
+                        let mut hashes = Vec::new();
+                        hashes.push(hash);
+                        *action = TreeViewAction::ExtractToCache { hashes };
+                        ui.close();
+                    }
                 });
             });
 
@@ -582,6 +590,12 @@ impl TreeView {
                         is_folder: true,
                         settings: None,
                     };
+                    ui.close();
+                }
+                if ui.button("Extract to .cache").on_hover_text(crate::export::cache_extract_dir().display().to_string()).clicked() {
+                    let mut hashes = Vec::new();
+                    self.collect_hashes(node_idx, &mut hashes);
+                    *action = TreeViewAction::ExtractToCache { hashes };
                     ui.close();
                 }
             });
@@ -679,6 +693,12 @@ impl TreeView {
                                                       };
                                                       ui.close();
                                                   }
+                                                  if ui.button("Extract to .cache").on_hover_text(crate::export::cache_extract_dir().display().to_string()).clicked() {
+                                                      let mut hashes = Vec::new();
+                                                      hashes.push(entry.offset);
+                                                      *action = TreeViewAction::ExtractToCache { hashes };
+                                                      ui.close();
+                                                  }
                                               });
                                           },
                                           Err(_) => { ui.label("<Read Error>"); }
@@ -707,6 +727,12 @@ impl TreeView {
                      is_folder: true,
                      settings: None,
                  };
+                 ui.close();
+             }
+             if ui.button("Extract to .cache").on_hover_text(crate::export::cache_extract_dir().display().to_string()).clicked() {
+                 let mut hashes = Vec::new();
+                 self.collect_ggpk_hashes(reader, offset, &mut hashes);
+                 *action = TreeViewAction::ExtractToCache { hashes };
                  ui.close();
              }
          });
