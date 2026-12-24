@@ -3283,12 +3283,16 @@ pub(crate) fn fetch_mesh_textures(
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,
     materials: Vec<String>,
 ) -> Batch<crate::ui::mesh_preview::Material> {
-    use crate::ui::material_viewer::{colour_texture, glow, is_opaque, is_unseen, shading, surface_texture};
+    use crate::ui::material_viewer::{colour_texture, eye, glow, is_opaque, is_unseen, paint_eye, shading, surface_texture, SurfaceMap, EYE_GLOSS, EYE_SPECULAR};
     use crate::ui::mesh_preview::{GlowMap, Material, MeshTexture};
     // PoE 2 keeps some textures only as a `.dds.header` stub of their smallest mips.
     let decode = |texture: &str| {
         let info = resolve_texture_path(index, texture).or_else(|| find_file_info_by_path(index, &format!("{}.header", texture)))?;
         decode_dds_rgba(dds_payload(&extract_bundle_file_sync(info, index, reader, steam_loader)?))
+    };
+    let document = |path: &str| {
+        let info = find_file_info_by_path(index, path)?;
+        json_body(&crate::parsers::utils::decode_text_lossy(&extract_bundle_file_sync(info, index, reader, steam_loader)?)).map(|(_, doc)| doc)
     };
     materials
         .into_iter()
@@ -3298,11 +3302,19 @@ pub(crate) fn fetch_mesh_textures(
                 let colour = decode(&material).map(|image| MeshTexture::new(&image));
                 return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, shading: Default::default(), hidden: false }));
             }
-            let doc = find_file_info_by_path(index, &material)
-                .and_then(|info| extract_bundle_file_sync(info, index, reader, steam_loader))
-                .and_then(|bytes| json_body(&crate::parsers::utils::decode_text_lossy(&bytes)));
-            let read = doc.map(|(_, doc)| {
-                let shading = shading(&doc);
+            let read = document(&material).map(|doc| {
+                let mut shading = shading(&doc);
+                if let Some(eye) = eye(&doc, document) {
+                    if let (Some(albedo), Some(mask)) = (decode(&eye.albedo), decode(&eye.mask)) {
+                        let caught = eye.caught.as_deref().and_then(decode);
+                        let colour = MeshTexture::new(&paint_eye(&albedo, &mask, caught.as_ref(), eye.colour));
+                        // The graph keeps the eyeball smooth, unshaded and evenly glossy.
+                        let smooth = image::Rgba([128, 128, 255, (EYE_GLOSS * 255.0).round() as u8]);
+                        let surface = MeshTexture::new(&image::RgbaImage::from_pixel(1, 1, smooth));
+                        shading.specular = EYE_SPECULAR;
+                        return Material { colour: Some(colour), surface: Some((surface, SurfaceMap::NormalGlossAo)), glow: None, shading, hidden: is_unseen(&doc) };
+                    }
+                }
                 let colour = colour_texture(&doc).and_then(|texture| decode(&texture)).map(|mut image| {
                     // Metalness rides in the alpha channel, so it is kept, but it cuts no holes.
                     if shading.metal_in_alpha {

@@ -34,3 +34,15 @@ pub fn modal_section(ui: &mut egui::Ui, label: &str) {
     );
     ui.add_space(1.0);
 }
+
+/// Width a details panel leaves for the model: its files and animations on the left, and the view itself.
+const MODEL_ROOM: f32 = 640.0;
+
+/// A resizable right panel of details beside a model. What cannot wrap in it scrolls sideways:
+/// egui keeps a panel as wide as its content, so one long line would push the model out and undo every drag.
+pub fn details_panel(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let widest = (ui.available_width() - MODEL_ROOM).max(240.0);
+    egui::Panel::right(egui::Id::unique(id)).resizable(true).default_size(320.0).max_size(widest).show(ui, |ui| {
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, add);
+    });
+}

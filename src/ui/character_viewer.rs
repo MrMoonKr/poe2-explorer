@@ -241,18 +241,16 @@ impl CharacterPage {
     pub fn details(&self, ui: &mut egui::Ui) -> CharacterActions {
         let mut actions = CharacterActions::default();
         let Some(picked) = self.picked() else { return actions };
-        egui::Panel::right("character_details").resizable(true).default_size(320.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_space(4.0);
-                match picked {
-                    Picked::Player(p) => player_details(ui, p, &mut actions),
-                    Picked::Npc(n) => {
-                        let catalog = self.ready();
-                        let (busy, problem) = catalog.map_or((false, None), |c| (!c.details_read && c.details_problem.is_none(), c.details_problem.as_deref()));
-                        npc_details(ui, n, busy, problem, &mut actions)
-                    }
+        crate::ui::components::details_panel(ui, "character_details", |ui| {
+            ui.add_space(4.0);
+            match picked {
+                Picked::Player(p) => player_details(ui, p, &mut actions),
+                Picked::Npc(n) => {
+                    let catalog = self.ready();
+                    let (busy, problem) = catalog.map_or((false, None), |c| (!c.details_read && c.details_problem.is_none(), c.details_problem.as_deref()));
+                    npc_details(ui, n, busy, problem, &mut actions)
                 }
-            });
+            }
         });
         actions
     }

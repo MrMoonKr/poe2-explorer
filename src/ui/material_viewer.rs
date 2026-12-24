@@ -298,6 +298,88 @@ pub fn glow(doc: &Value) -> Option<Glow> {
     glow.filter(|g| g.colour.iter().any(|&c| c > 0.0))
 }
 
+/// What the characters' eye graph (`Character/Eye.fxgraph`) paints an eyeball from. A material usually sets only the
+/// iris colour and leaves the textures to the graph's own defaults.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Eye {
+    pub albedo: String,
+    /// The iris in red, the pupil in green, the light caught under the surface in blue, how near the surface it is in alpha.
+    pub mask: String,
+    /// The light caught under the surface, which no material sets.
+    pub caught: Option<String>,
+    pub colour: [f32; 3],
+}
+
+/// The eye a material draws, if its graphs include the eye graph; `read_graph` gives a graph's document.
+pub fn eye(doc: &Value, read_graph: impl Fn(&str) -> Option<Value>) -> Option<Eye> {
+    let instances = doc.get("graphinstances")?.as_array()?;
+    let parent = |inst: &Value| inst.get("parent").and_then(Value::as_str).map(str::to_string);
+    let (instance, graph) = instances.iter().find_map(|inst| Some((inst, parent(inst).filter(|p| p.to_ascii_lowercase().ends_with("character/eye.fxgraph"))?)))?;
+    let graph = read_graph(&graph);
+    let nodes = graph.as_ref().and_then(|g| g.get("nodes")?.as_array()).map_or(&[][..], Vec::as_slice);
+    let first = |holder: &Value| holder.get("parameters")?.as_array()?.first().cloned();
+    let parameter = |name: &str, key: &str| -> Option<Value> {
+        let own = instance.get("custom_parameters").and_then(Value::as_array).into_iter().flatten().find(|p| p.get("name").and_then(Value::as_str) == Some(name));
+        let default = nodes.iter().find(|n| n.get("custom_parameter").and_then(Value::as_str) == Some(name));
+        [own, default].into_iter().flatten().find_map(|holder| first(holder)?.get(key).cloned())
+    };
+    let path = |value: Value| value.as_str().map(links::normalize);
+    let colour = parameter("Eye Colour", "value").and_then(|v| Some(v.as_array()?.iter().filter_map(Value::as_f64).map(|c| c as f32).collect::<Vec<_>>()));
+    Some(Eye {
+        albedo: parameter("Eye Albedo/AO Texture", "path").and_then(path)?,
+        mask: parameter("Eye Mask Texture", "path").and_then(path)?,
+        caught: nodes.iter().find(|n| n.get("type").and_then(Value::as_str) == Some("SubsurfaceGlow")).and_then(|n| path(first(n)?.get("path")?.clone())),
+        colour: colour.and_then(|c| c.first_chunk::<3>().copied()).unwrap_or([1.0; 3]),
+    })
+}
+
+/// The gloss and the specular colour the eye graph gives the whole eyeball.
+pub const EYE_GLOSS: f32 = 0.856;
+pub const EYE_SPECULAR: f32 = 0.032;
+
+/// The colour the eye graph gives each texel of an eyeball seen face on, whose constants these are. What it leaves out:
+/// the light under the surface shifting with the view, and the lids' shade, which lies in the albedo's alpha over a second
+/// set of texture coordinates the preview does not keep.
+pub fn paint_eye(albedo: &image::RgbaImage, mask: &image::RgbaImage, caught: Option<&image::RgbaImage>, tint: [f32; 3]) -> image::RgbaImage {
+    const SCLERA_EDGE: [f32; 3] = [0.196_390_21, 0.112_222_716, 0.099_334_45];
+    const PUPIL_ADD: [f32; 3] = [0.158_878_5, 0.026_892_368, 0.006_681_808];
+    const ABSORB: f32 = 2.0;
+    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let light = |c: u8| {
+        let c = c as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let store = |c: f32| {
+        let c = c.clamp(0.0, 1.0);
+        ((if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }) * 255.0).round() as u8
+    };
+    let (width, height) = albedo.dimensions();
+    let fit = |map: &image::RgbaImage| if map.dimensions() == (width, height) { map.clone() } else { image::imageops::resize(map, width, height, image::imageops::FilterType::Triangle) };
+    let (mask, caught) = (fit(mask), caught.map(fit));
+    // The fresnel factor face on, which the graph holds above 1e-5, to the power 0.134 and doubled.
+    let facing = 2.0 * 1e-5_f32.powf(0.134);
+    image::RgbaImage::from_fn(width, height, |x, y| {
+        let [iris, pupil, glow, near] = mask.get_pixel(x, y).0.map(|c| c as f32 / 255.0);
+        let texel = albedo.get_pixel(x, y).0;
+        let under = caught.as_ref().map_or([0.0; 3], |map| [0, 1, 2].map(|k| light(map.get_pixel(x, y).0[k])));
+        // SmoothStep with its centre past one, where only its lower half is left.
+        let bright = 1.0 - 1.773 * (glow / 1.773).powf(2.0 / (1.0 - 0.295) - 1.0);
+        let depth = mix(10.0, 5.0, near);
+        let left = (-depth * ABSORB).exp();
+        let share = (iris + 0.37) / (1.0 - pupil).max(0.57) - 1.0;
+        let colour = [0, 1, 2].map(|k| {
+            let base = light(texel[k]);
+            let base = mix(base, base * tint[k], iris);
+            let shone = under[k] * base * 1e6 * glow * bright;
+            let lit = (ABSORB * depth * left * 2.0 * base * shone).clamp(0.0, 1.0) + (left * shone).clamp(0.0, 1.0);
+            let around = mix(base * (1.0 - glow), lit, facing);
+            let within = mix(base, 0.31 * mix(SCLERA_EDGE[k], base + PUPIL_ADD[k], iris), share);
+            store(mix(mix(around, within, pupil), lit, share))
+        });
+        image::Rgba([colour[0], colour[1], colour[2], 255])
+    })
+}
+
 /// The file name of each graph the material is built from, in lower case.
 fn graph_names(doc: &Value) -> impl Iterator<Item = String> + '_ {
     let parents = doc.get("graphinstances").and_then(|g| g.as_array()).into_iter().flatten().filter_map(|inst| inst.get("parent")?.as_str());
@@ -508,6 +590,45 @@ mod tests {
         let grass = json!({ "graphinstances": [{ "parent": "Metadata/Materials/Environment/GrassMeshWorld.fxgraph" }] });
         assert!(is_unseen(&grass) && !is_shadow_only(&grass));
         assert_eq!(shading(&json!({})), Shading::default());
+    }
+
+    /// The Ranger's eye sets only its iris colour; the textures are the graph's own.
+    #[test]
+    fn an_eye_takes_what_its_material_leaves_out_from_its_graph() {
+        let graph = json!({ "nodes": [
+            { "type": "InputTexture", "custom_parameter": "Eye Albedo/AO Texture", "parameters": [{ "path": "Art/Eye_Colour.dds", "srgb": true }] },
+            { "type": "InputTexture", "custom_parameter": "Eye Mask Texture", "parameters": [{ "path": "Art/Eye_Mask.dds", "srgb": false }] },
+            { "type": "ConstantPixel3", "custom_parameter": "Eye Colour", "parameters": [{ "value": [0.5, 0.5, 0.5] }] },
+            { "type": "SubsurfaceGlow", "parameters": [{ "path": "Art/Eye_Glow.dds", "srgb": true }, { "value": "SamplerDynamicWrap" }] }
+        ] });
+        let material = |parameters: Value| json!({ "graphinstances": [
+            { "parent": "Metadata/Materials/Character/Eye.fxgraph", "custom_parameters": parameters },
+            { "parent": "Metadata/Effects/Graphs/General/ForceAlphaTestWithShadow.fxgraph" }
+        ] });
+        let read = |_: &str| Some(graph.clone());
+        let green = material(json!([{ "name": "Eye Colour", "parameters": [{ "value": [0.25, 0.5, 0.125] }] }]));
+        assert_eq!(colour_texture(&green), None);
+        let found = eye(&green, read).unwrap();
+        assert_eq!(found, Eye { albedo: "Art/Eye_Colour.dds".into(), mask: "Art/Eye_Mask.dds".into(), caught: Some("Art/Eye_Glow.dds".into()), colour: [0.25, 0.5, 0.125] });
+        let own = material(json!([{ "name": "Eye Albedo/AO Texture", "parameters": [{ "path": "Art/Other.dds" }] }]));
+        let found = eye(&own, read).unwrap();
+        assert_eq!((found.albedo.as_str(), found.colour), ("Art/Other.dds", [0.5; 3]));
+        assert_eq!(eye(&json!({ "graphinstances": [{ "parent": "Metadata/Materials/Character/Hair.fxgraph" }] }), read), None);
+    }
+
+    /// The white keeps its colour, the iris takes the material's and the pupil is black, whatever the albedo's alpha holds.
+    #[test]
+    fn an_eye_is_painted_white_iris_and_pupil() {
+        let row = |texels: [[u8; 4]; 3]| image::RgbaImage::from_fn(3, 1, |x, _| image::Rgba(texels[x as usize]));
+        let albedo = row([[180, 170, 170, 0], [80, 80, 80, 0], [0, 0, 0, 255]]);
+        let mask = row([[0, 0, 0, 0], [255, 60, 50, 255], [255, 255, 160, 0]]);
+        let caught = row([[0, 0, 0, 255], [90, 90, 90, 255], [130, 130, 130, 255]]);
+        let painted = paint_eye(&albedo, &mask, Some(&caught), [0.1, 0.4, 0.1]);
+        let [white, iris, pupil] = [0, 1, 2].map(|x| painted.get_pixel(x, 0).0);
+        assert!((0..3).all(|k| white[k].abs_diff(albedo.get_pixel(0, 0).0[k]) < 12), "{white:?}");
+        assert!(iris[1] > iris[0] + 10 && iris[1] > iris[2] + 10, "{iris:?}");
+        assert!(pupil[..3].iter().all(|&c| c < 10), "{pupil:?}");
+        assert!([white, iris, pupil].iter().all(|p| p[3] == 255));
     }
 
     #[test]

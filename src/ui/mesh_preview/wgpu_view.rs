@@ -3445,6 +3445,73 @@ mod tests {
         }
     }
 
+    /// Each class looks out of eyes with an iris and a dark pupil: the eyeballs, drawn from in front, show both the white
+    /// and the pupil. Into `%TEMP%\\ggpk_wgpu_eyes_*.png`; `YAW` turns the camera.
+    #[test]
+    #[ignore = "needs a graphics card and the game files"]
+    fn every_class_has_an_iris_in_its_eyes() {
+        let Some(state) = render_state() else {
+            eprintln!("no graphics card; skipped");
+            return;
+        };
+        let (reader, steam, index) = crate::parsers::real_install();
+        let mut loader = |p: &str| crate::bundles::extract::find_file_info_by_path(&index, p).and_then(|f| crate::bundles::extract::extract_bundle_file_sync(f, &index, reader.as_ref(), steam.as_ref()));
+        let yaw = std::env::var("YAW").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+        let size = [640u32, 480];
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+        let mut problems = Vec::new();
+        for class in ["Dex", "Int", "Str", "DexInt", "StrDex", "StrInt"].map(|c| format!("Metadata/Characters/{c}/{c}Four.ao")) {
+            let name = class.rsplit('/').next().unwrap().trim_end_matches(".ao").to_ascii_lowercase();
+            let Some(mesh) = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(&class, None, &mut loader).and_then(|o| o.mesh) else {
+                println!("{name}: no model");
+                continue;
+            };
+            let eyes: Vec<usize> = (0..mesh.shapes.len()).filter(|&i| mesh.materials.get(i).cloned().flatten().is_some_and(|m| m.to_ascii_lowercase().contains("body_") && m.to_ascii_lowercase().ends_with("eyesc.mat"))).collect();
+            let corners: Vec<[f32; 3]> = eyes.iter().flat_map(|&i| mesh.indices[mesh.shapes[i].1 * 3..(mesh.shapes[i].1 + mesh.shapes[i].2) * 3].iter().map(|&v| mesh.positions[v as usize])).collect();
+            if corners.is_empty() {
+                println!("{name}: no eyes among {:?}", mesh.materials.iter().flatten().collect::<Vec<_>>());
+                continue;
+            }
+            let (low, high) = corners.iter().fold(([f32::MAX; 3], [f32::MIN; 3]), |(lo, hi), p| ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k]))));
+            let centre = [0, 1, 2].map(|k| (low[k] + high[k]) * 0.5);
+            let mut wanted: Vec<String> = mesh.materials.iter().flatten().cloned().collect();
+            wanted.sort();
+            wanted.dedup();
+            let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
+            let cam = Camera::orbit(&navigate::Pose { yaw, pitch: 0.0, zoom: 1.0, focus: centre }, true, centre, 28.0, rect);
+            let draw = |only_eyes: bool, name: &str| {
+                let shapes = mesh.shapes.iter().enumerate().filter(|(i, _)| !only_eyes || eyes.contains(i));
+                let draws = shapes.map(|(i, (_, start, count))| {
+                    let material = mesh.materials.get(i).cloned().flatten().and_then(|m| materials.get(&m).cloned().flatten());
+                    let (tint, darkest) = super::super::surface_tint(material.as_ref().is_some_and(|m| m.colour.is_some()), true, super::super::shape_color(i, true));
+                    Draw { first: start * 3, count: count * 3, hidden: material.as_ref().is_some_and(|m| m.hidden), material, tint, darkest }
+                });
+                let key = super::super::norm([0, 1, 2].map(|k| cam.eye[k] - centre[k] + if k == 2 { -8.0 } else { 0.0 }));
+                let view = gpu::View {
+                    mesh: &mesh, positions: &mesh.positions, normals: &mesh.normals, tangents: &mesh.tangents, pose: 1, draws: draws.collect(), cam: &cam, rect,
+                    lit: true, cull: false, wireframe: false, dark: true, key, fill: cam.right, up: [0.0, 0.0, -1.0], flat_light: key,
+                    centre, target: centre, radius: 40.0, reach: 44.0, z_up: true, floor: f32::NAN, step: 1.0, line: egui::Color32::GRAY,
+                    effects: None, skinning: None, extras: Vec::new(), decals: Vec::new(), lighting: None,
+                };
+                capture(&state, &gpu::scene(view, |_| None), size, name)
+            };
+            draw(false, &format!("eyes_{name}"));
+            let bare = draw(true, &format!("eyes_{name}_bare"));
+            // The eyeball left of the middle: its outline, then what is dark in the inner half of it.
+            let sum = |x: usize, y: usize| bare[(y * size[0] as usize + x) * 4..][..3].iter().map(|&c| c as u32).sum::<u32>();
+            let white: Vec<(usize, usize)> = (0..size[1] as usize).flat_map(|y| (0..size[0] as usize / 2).map(move |x| (x, y))).filter(|&(x, y)| sum(x, y) > 330).collect();
+            let span = |of: &dyn Fn(&(usize, usize)) -> usize| (white.iter().map(of).min().unwrap_or(0), white.iter().map(of).max().unwrap_or(0));
+            let ((left, right), (top, bottom)) = (span(&|p| p.0), span(&|p| p.1));
+            let inner = |(from, to): (usize, usize)| from + (to - from) / 4..to - (to - from) / 4;
+            let dark = inner((top, bottom)).flat_map(|y| inner((left, right)).map(move |x| (x, y))).filter(|&(x, y)| sum(x, y) < 150).count();
+            println!("{name}: {} eye shapes, {} white pixels, {dark} dark within", eyes.len(), white.len());
+            if white.len() < 200 || dark < 40 {
+                problems.push(name);
+            }
+        }
+        assert!(problems.is_empty(), "no white or no pupil in the eyes of {problems:?}");
+    }
+
     /// The card skins the square as the processor does: bound to a bone that turns it a quarter about the view axis,
     /// moves it aside and lifts it, it lands on the same pixels whichever moves it, and away from where it was.
     #[test]

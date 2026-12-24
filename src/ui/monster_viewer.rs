@@ -189,101 +189,99 @@ impl MonsterPage {
     pub fn details(&self, ui: &mut egui::Ui) -> MonsterActions {
         let mut actions = MonsterActions::default();
         let Some(v) = self.picked() else { return actions };
-        egui::Panel::right("monster_details").resizable(true).default_size(320.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.heading(v.label());
-                ui.horizontal_wrapped(|ui| {
-                    if !v.category.is_empty() {
-                        tag(ui, &v.category);
-                    }
-                    if v.boss {
-                        tag(ui, "Boss");
-                    }
-                });
-                ui.label(RichText::new(&v.id).small().weak());
-                if ui.small_button("Show row in MonsterVarieties").clicked() {
-                    actions.open_row = Some(("MonsterVarieties", v.row));
+        crate::ui::components::details_panel(ui, "monster_details", |ui| {
+            ui.add_space(4.0);
+            ui.heading(v.label());
+            ui.horizontal_wrapped(|ui| {
+                if !v.category.is_empty() {
+                    tag(ui, &v.category);
                 }
-                ui.add_space(6.0);
-                section(ui, "Base", |ui| {
-                    grid(ui, "monster_base", |ui| {
-                        pair(ui, "Life", percent(v.life));
-                        pair(ui, "Damage", percent(v.damage));
-                        pair(ui, "Experience", percent(v.experience));
-                        pair(ui, "Attack time", format!("{:.2} s", v.attack_time as f64 / 1000.0));
-                        if let Some(crit) = v.attack_crit {
-                            pair(ui, "Attack crit", format!("{:.2}%", crit));
-                        }
-                        pair(ui, "Attack range", format!("{} – {}", v.attack_distance.0, v.attack_distance.1));
-                        pair(ui, "Aggro range", format!("{} – {}", v.aggro_range.0, v.aggro_range.1));
-                        pair(ui, "Movement speed", v.movement_speed.to_string());
-                        pair(ui, "Object size", v.object_size.to_string());
-                        pair(ui, "Model size", percent(v.model_size));
-                    });
+                if v.boss {
+                    tag(ui, "Boss");
+                }
+            });
+            ui.label(RichText::new(&v.id).small().weak());
+            if ui.small_button("Show row in MonsterVarieties").clicked() {
+                actions.open_row = Some(("MonsterVarieties", v.row));
+            }
+            ui.add_space(6.0);
+            section(ui, "Base", |ui| {
+                grid(ui, "monster_base", |ui| {
+                    pair(ui, "Life", percent(v.life));
+                    pair(ui, "Damage", percent(v.damage));
+                    pair(ui, "Experience", percent(v.experience));
+                    pair(ui, "Attack time", format!("{:.2} s", v.attack_time as f64 / 1000.0));
+                    if let Some(crit) = v.attack_crit {
+                        pair(ui, "Attack crit", format!("{:.2}%", crit));
+                    }
+                    pair(ui, "Attack range", format!("{} – {}", v.attack_distance.0, v.attack_distance.1));
+                    pair(ui, "Aggro range", format!("{} – {}", v.aggro_range.0, v.aggro_range.1));
+                    pair(ui, "Movement speed", v.movement_speed.to_string());
+                    pair(ui, "Object size", v.object_size.to_string());
+                    pair(ui, "Model size", percent(v.model_size));
                 });
-                section(ui, "Defences", |ui| {
-                    grid(ui, "monster_defences", |ui| {
-                        pair(ui, "Type", v.monster_type.clone());
-                        pair(ui, "Armour", percent(v.armour));
-                        pair(ui, "Evasion", percent(v.evasion));
-                        pair(ui, "Energy shield", percent(v.energy_shield));
-                        let r = &v.resistances;
-                        for (name, tiers) in [("Fire", &r.fire), ("Cold", &r.cold), ("Lightning", &r.lightning), ("Chaos", &r.chaos)] {
-                            let shown = if tiers.is_empty() { "—".to_string() } else { tiers.iter().map(|t| format!("{}%", t)).collect::<Vec<_>>().join(" / ") };
-                            pair(ui, &format!("{} res", name), shown);
-                        }
-                    });
-                    ui.label(crate::ui::components::hint(ui, "Armour, evasion and energy shield are hundredths of the base for the monster's level; resistances are by tier."));
+            });
+            section(ui, "Defences", |ui| {
+                grid(ui, "monster_defences", |ui| {
+                    pair(ui, "Type", v.monster_type.clone());
+                    pair(ui, "Armour", percent(v.armour));
+                    pair(ui, "Evasion", percent(v.evasion));
+                    pair(ui, "Energy shield", percent(v.energy_shield));
+                    let r = &v.resistances;
+                    for (name, tiers) in [("Fire", &r.fire), ("Cold", &r.cold), ("Lightning", &r.lightning), ("Chaos", &r.chaos)] {
+                        let shown = if tiers.is_empty() { "—".to_string() } else { tiers.iter().map(|t| format!("{}%", t)).collect::<Vec<_>>().join(" / ") };
+                        pair(ui, &format!("{} res", name), shown);
+                    }
                 });
-                match self.details_state() {
-                    (true, _) => {
+                ui.label(crate::ui::components::hint(ui, "Armour, evasion and energy shield are hundredths of the base for the monster's level; resistances are by tier."));
+            });
+            match self.details_state() {
+                (true, _) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Reading mods, skills and spawns").weak());
+                    });
+                }
+                (false, Some(problem)) => {
+                    ui.label(RichText::new(problem).color(egui::Color32::from_rgb(220, 120, 110)));
+                }
+                (false, None) => details_sections(ui, v, self.picked_light(), self.played.as_deref(), &mut actions),
+            }
+            if !v.items.is_empty() {
+                section(ui, "Carries", |ui| {
+                    for (role, socket, file) in &v.items {
                         ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(RichText::new("Reading mods, skills and spawns").weak());
-                        });
-                    }
-                    (false, Some(problem)) => {
-                        ui.label(RichText::new(problem).color(egui::Color32::from_rgb(220, 120, 110)));
-                    }
-                    (false, None) => details_sections(ui, v, self.picked_light(), self.played.as_deref(), &mut actions),
-                }
-                if !v.items.is_empty() {
-                    section(ui, "Carries", |ui| {
-                        for (role, socket, file) in &v.items {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(format!("{} ({})", role, socket)).weak());
-                                if ui.link(short_path(file)).on_hover_text(file).clicked() {
-                                    actions.open = Some(file.clone());
-                                }
-                            });
-                        }
-                    });
-                }
-                if !v.tags.is_empty() {
-                    section(ui, "Tags", |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for name in &v.tags {
-                                tag(ui, name);
-                            }
-                        });
-                    });
-                }
-                section(ui, "Files", |ui| {
-                    let ot = (!v.object_type.is_empty()).then(|| format!("{}.ot", v.object_type));
-                    let files = v.objects.iter().map(|f| ("object", f.clone()))
-                        .chain(v.acts.iter().map(|f| ("actions", f.clone())))
-                        .chain(ot.map(|f| ("type", f)))
-                        .chain((!v.ai.is_empty()).then(|| ("AI", v.ai.clone())));
-                    for (role, file) in files {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(role).weak());
-                            if ui.link(short_path(&file)).on_hover_text(&file).clicked() {
+                            ui.label(RichText::new(format!("{} ({})", role, socket)).weak());
+                            if ui.link(short_path(file)).on_hover_text(file).clicked() {
                                 actions.open = Some(file.clone());
                             }
                         });
                     }
                 });
+            }
+            if !v.tags.is_empty() {
+                section(ui, "Tags", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for name in &v.tags {
+                            tag(ui, name);
+                        }
+                    });
+                });
+            }
+            section(ui, "Files", |ui| {
+                let ot = (!v.object_type.is_empty()).then(|| format!("{}.ot", v.object_type));
+                let files = v.objects.iter().map(|f| ("object", f.clone()))
+                    .chain(v.acts.iter().map(|f| ("actions", f.clone())))
+                    .chain(ot.map(|f| ("type", f)))
+                    .chain((!v.ai.is_empty()).then(|| ("AI", v.ai.clone())));
+                for (role, file) in files {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(role).weak());
+                        if ui.link(short_path(&file)).on_hover_text(&file).clicked() {
+                            actions.open = Some(file.clone());
+                        }
+                    });
+                }
             });
         });
         actions
@@ -532,6 +530,84 @@ mod tests {
         }
         assert!(left.windows(2).all(|w| (w[0] - w[1]).abs() < 1.0), "the space for the model changed: {:?}", left);
         assert!(left[0] > 900.0, "{:?}", left);
+    }
+
+    /// Content that cannot wrap scrolls sideways, so the panel stays the width it was given and can be dragged back.
+    #[test]
+    fn wide_content_keeps_the_details_panel_its_width() {
+        use crate::monsters::{Skill, Spawn, Text};
+        let long = "Expel your own blood as [Chain|Chaining] blood tendrils in a cone in front of you. ".repeat(3);
+        let skill = Skill { id: "VaalBloodPriestExsanguinate".into(), name: "Exsanguinate".into(), description: long.clone(), text: Text { lines: vec![long.clone()], hidden: vec!["stat".into()] }, ..Default::default() };
+        let spawn = Spawn { area: "An area with a rather long name (Act 1)".repeat(3), area_id: "G1".into(), level: 12, how: "pack", pack: Some("VaalMonstersLivingBloodPriestsPack".repeat(4)), environment: String::new() };
+        type Change = Box<dyn Fn(&mut Variety)>;
+        let cases: Vec<(&str, Change)> = vec![
+            ("skills", Box::new(move |v| v.skills = vec![skill.clone(), skill.clone()])),
+            ("spawns", Box::new(move |v| v.spawns = vec![spawn.clone()])),
+            ("files", Box::new(|v| v.objects = vec![format!("Metadata/Monsters/{}.ao", "VaalMonsters/Living/BloodPriests/".repeat(6))])),
+            ("items", Box::new(|v| v.items = vec![("main hand".into(), "R_Weapon".into(), format!("Art/{}.fmt", "BloodPriestMaleWeapon/".repeat(8)))])),
+            ("type", Box::new(|v| v.monster_type = "VaalBloodPriest".repeat(12))),
+        ];
+        let mut wrong = Vec::new();
+        for (name, change) in cases {
+            let mut c = catalog(&[("Metadata/Monsters/Vaal/Priest", "Blood Priest", "Humanoid", false)]);
+            change(&mut c.varieties[0]);
+            c.details_read = true;
+            let mut p = page(c);
+            p.selected = Some(0);
+            let ctx = egui::Context::default();
+            let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), ..Default::default() };
+            let mut left = Vec::new();
+            for _ in 0..8 {
+                crate::ui::run_ui(&ctx, input(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        p.list(ui);
+                        p.details(ui);
+                        left.push(ui.available_rect_before_wrap().width());
+                    });
+                });
+            }
+            if left.iter().any(|w| *w < 900.0 || (w - left[0]).abs() > 1.0) {
+                wrong.push(format!("{name}: {left:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "the space for the model changed:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn the_details_panel_can_be_dragged_wider_and_back() {
+        let mut c = catalog(&[("Metadata/Monsters/Vaal/Priest", "Blood Priest", "Humanoid", false)]);
+        c.varieties[0].objects = vec![format!("Metadata/Monsters/{}.ao", "VaalMonsters/Living/BloodPriests/".repeat(6))];
+        c.details_read = true;
+        let mut p = page(c);
+        p.selected = Some(0);
+        let ctx = egui::Context::default();
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut edge = 0.0;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0))), events, ..Default::default() };
+            crate::ui::run_ui(&ctx, input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    p.list(ui);
+                    p.details(ui);
+                    edge = ui.available_rect_before_wrap().right();
+                });
+            });
+            edge
+        };
+        let mut drag = |by: f32| {
+            let from = frame(Vec::new());
+            let button = |x: f32, pressed| egui::Event::PointerButton { pos: egui::pos2(x, 500.0), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            frame(vec![egui::Event::PointerMoved(egui::pos2(from, 500.0))]);
+            frame(vec![button(from, true)]);
+            frame(vec![egui::Event::PointerMoved(egui::pos2(from + by, 500.0))]);
+            frame(vec![button(from + by, false)]);
+            (0..3).for_each(|_| drop(frame(Vec::new())));
+            frame(Vec::new()) - from
+        };
+        for by in [-150.0, 150.0, 60.0] {
+            let moved = drag(by);
+            assert!((moved - by).abs() < 12.0, "dragged by {by}, moved {moved}");
+        }
+        assert!(drag(-1200.0) > -400.0, "the model keeps its room");
     }
 
     #[test]

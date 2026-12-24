@@ -831,7 +831,7 @@ impl AnimatedObjectViewer {
         ui.add_space(4.0);
         // The files it is built from and its effects scroll in the upper part, so the animations below keep their room.
         let upper = if object.skeleton.is_some() && !object.stand_in { ui.available_height() * 0.45 } else { f32::INFINITY };
-        egui::ScrollArea::vertical().id_salt(("anim_sources", id)).max_height(upper).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt(("anim_sources", id)).max_height(upper).auto_shrink([false, true]).show(ui, |ui| {
             for (group, open) in SOURCE_GROUPS {
                 let members: Vec<&Source> = object.sources.iter().filter(|s| source_group(s.role) == group).collect();
                 if members.is_empty() {
@@ -876,7 +876,7 @@ impl AnimatedObjectViewer {
         ui.add(egui::TextEdit::singleline(&mut anim.filter).hint_text("Filter").desired_width(f32::INFINITY));
         let needle = anim.filter.to_ascii_lowercase();
         let with_effects: Vec<&str> = object.effects.iter().flat_map(|e| &e.notes).filter(|n| n.drawn > 0).filter_map(|n| if let When::During { clip, .. } = &n.when { Some(clip.as_str()) } else { None }).collect();
-        egui::ScrollArea::vertical().id_salt(("anim_list", id)).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::both().id_salt(("anim_list", id)).auto_shrink([false, false]).show(ui, |ui| {
             let selected = anim.clip.is_none();
             if ui.selectable_label(selected, RichText::new("Bind pose").italics()).on_hover_text("The pose the mesh was made in").clicked() {
                 anim.pick(None);
