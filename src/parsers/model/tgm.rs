@@ -173,11 +173,12 @@ fn read_mesh_v8(cur: &mut Cur, version: u8, vf: u8, gi: GeomInfo, is_main: bool)
     for _ in 0..gi.num_shapes {
         shape_extents.push(ShapeExtentsV8 { ordinal: cur.u16()?, bbox: cur.f32s::<6>()?, index_base: cur.u32()?, index_count: cur.u32()? });
     }
-    cur.check_count(gi.num_vertices as usize, 20)?;
-    let mut vertices = Vec::with_capacity(gi.num_vertices as usize);
-    for _ in 0..gi.num_vertices {
-        vertices.push(read_vertex_v8(cur, version, vf, is_main)?);
-    }
+    let size = match (is_main, version >= 4, vf) {
+        (true, ..) | (false, true, 2) => 24,
+        (false, true, 3) => 28,
+        _ => 20,
+    };
+    let vertices = cur.records(gi.num_vertices as usize, size, |c| read_vertex_v8(c, version, vf, is_main))?;
     let indices = read_index_buffer(cur, gi.num_vertices, gi.num_triangles)?;
     Ok(MeshV8 { shape_extents, indices, vertices })
 }

@@ -1,4 +1,5 @@
 pub mod bundle;
+pub mod chunk_cache;
 pub mod extract;
 pub mod index;
 pub mod cdn;

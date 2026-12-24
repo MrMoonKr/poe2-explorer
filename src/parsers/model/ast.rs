@@ -2,6 +2,7 @@
 //! Layout ported from poe_data_tools (`file_parsers/ast`).
 
 use super::cursor::{Cur, PResult};
+use rayon::prelude::*;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,20 +127,12 @@ fn read_track(cur: &mut Cur, version: u8) -> PResult<Track> {
         num_unk4: cur.u32()?,
         unk5: if version >= 10 { Some(cur.u32()?) } else { None },
     };
-    fn vec4(cur: &mut Cur, n: u32) -> PResult<Vec<[f32; 4]>> {
-        cur.check_count(n as usize, 16)?;
-        (0..n).map(|_| cur.f32s::<4>()).collect()
-    }
-    fn vec5(cur: &mut Cur, n: u32) -> PResult<Vec<[f32; 5]>> {
-        cur.check_count(n as usize, 20)?;
-        (0..n).map(|_| cur.f32s::<5>()).collect()
-    }
-    let scales = vec4(cur, header.num_scales)?;
-    let rotations = vec5(cur, header.num_rotations)?;
-    let positions = vec4(cur, header.num_positions)?;
-    let unk2s = vec4(cur, header.num_unk2)?;
-    let unk3s = vec5(cur, header.num_unk3)?;
-    let unk4s = vec4(cur, header.num_unk4)?;
+    let scales = cur.f32_rows(header.num_scales as usize)?;
+    let rotations = cur.f32_rows(header.num_rotations as usize)?;
+    let positions = cur.f32_rows(header.num_positions as usize)?;
+    let unk2s = cur.f32_rows(header.num_unk2 as usize)?;
+    let unk3s = cur.f32_rows(header.num_unk3 as usize)?;
+    let unk4s = cur.f32_rows(header.num_unk4 as usize)?;
     Ok(Track { header, scales, rotations, positions, unk2s, unk3s, unk4s })
 }
 
@@ -172,11 +165,10 @@ fn read_animation(cur: &mut Cur, version: u8) -> PResult<Animation> {
 /// v8+ files end with an Oodle bundle holding the animation keyframes.
 fn decode_bundle(rest: &[u8]) -> (BundleInfo, Option<Vec<u8>>) {
     let mut info = BundleInfo { compressed_size: rest.len(), uncompressed_size: None, decoded: false };
-    let mut cursor = std::io::Cursor::new(rest);
-    let Ok(bundle) = crate::bundles::bundle::Bundle::read_header(&mut cursor) else {
+    let Ok(bundle) = crate::bundles::bundle::Bundle::read_header(std::io::Cursor::new(rest)) else {
         return (info, None);
     };
-    match bundle.decompress(&mut cursor) {
+    match bundle.decompress_parallel(rest) {
         Ok(data) => {
             info.uncompressed_size = Some(data.len());
             info.decoded = true;
@@ -215,29 +207,13 @@ pub fn parse_ast(data: &[u8]) -> PResult<AstFile> {
     let bundle = if version >= 8 {
         let (info, decoded) = decode_bundle(cur.rest());
         if let Some(payload) = decoded {
-            for anim in animations.iter_mut() {
-                let Some(loc) = &anim.data_location else { continue };
+            animations.par_iter_mut().for_each(|anim| {
+                let Some(loc) = &anim.data_location else { return };
                 let start = loc.offset as usize;
-                let end = start.saturating_add(loc.length as usize);
-                if end > payload.len() || start > end {
-                    continue;
-                }
-                let mut tc = Cur::new(&payload[start..end]);
-                let mut tracks = Vec::with_capacity(anim.num_tracks as usize);
-                let mut ok = true;
-                for _ in 0..anim.num_tracks {
-                    match read_track(&mut tc, version) {
-                        Ok(t) => tracks.push(t),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    anim.tracks = Some(tracks);
-                }
-            }
+                let Some(data) = payload.get(start..start.saturating_add(loc.length as usize)) else { return };
+                let mut tc = Cur::new(data);
+                anim.tracks = (0..anim.num_tracks).map(|_| read_track(&mut tc, version)).collect::<PResult<_>>().ok();
+            });
         }
         Some(info)
     } else {

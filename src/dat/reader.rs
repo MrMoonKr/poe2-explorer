@@ -73,19 +73,20 @@ impl DatReader {
              // Scan for the 8-byte separator after the fixed-data section.
              // The fixed data starts at byte 4 (after row_count).
              // We look for the separator at every position from byte 4 onwards.
-             for i in 4..data.len().saturating_sub(7) {
-                 if data[i..i+8] == separator {
-                      let fixed_data_size = i - 4;
-                      if fixed_data_size > 0 && fixed_data_size % (row_count as usize) == 0 {
-                          row_length = Some(fixed_data_size / (row_count as usize));
-                          data_section_offset = (i + 8) as u64; // Variable data starts after separator
-                          found_pattern = true;
-                          println!("DatReader: Found boundary at offset {}, row_length={}, var_data_offset={}",
-                              i, row_length.unwrap(), data_section_offset);
-                          break;
-                      }
-                      // If not aligned, keep scanning — could be a false positive in the data
-                 }
+             let finder = memchr::memmem::Finder::new(&separator);
+             let mut from = 4;
+             while let Some(i) = data.get(from..).and_then(|rest| finder.find(rest)).map(|at| from + at) {
+                  let fixed_data_size = i - 4;
+                  if fixed_data_size > 0 && fixed_data_size % (row_count as usize) == 0 {
+                      row_length = Some(fixed_data_size / (row_count as usize));
+                      data_section_offset = (i + 8) as u64; // Variable data starts after separator
+                      found_pattern = true;
+                      println!("DatReader: Found boundary at offset {}, row_length={}, var_data_offset={}",
+                          i, row_length.unwrap(), data_section_offset);
+                      break;
+                  }
+                  // If not aligned, keep scanning — could be a false positive in the data
+                  from = i + 1;
              }
 
              if !found_pattern {
@@ -141,11 +142,17 @@ impl DatReader {
         let mut cursor = Cursor::new(&self.data[start..end]);
         read_column_value(&mut cursor, col, &self.data, self.data_section_offset, self.is_64bit)
     }
+
+    /// Every row in order, read on every core.
+    pub fn read_rows(&self, table: &Table) -> Vec<io::Result<Vec<DatValue>>> {
+        use rayon::prelude::*;
+        (0..self.row_count).into_par_iter().with_min_len(256).map(|i| self.read_row(i, table)).collect()
+    }
+
     pub fn read_row(&self, index: u32, table: &Table) -> io::Result<Vec<DatValue>> {
 
         
-        let schema_row_len: usize = table.columns.iter().map(|c| get_column_size(c, self.is_64bit)).sum();
-        let row_len = self.row_length.unwrap_or(schema_row_len);
+        let row_len = self.row_length.unwrap_or_else(|| table.columns.iter().map(|c| get_column_size(c, self.is_64bit)).sum());
 
         let start = 4 + (index as usize * row_len); // 4 bytes for row count
         if start >= self.data.len() {
@@ -156,7 +163,7 @@ impl DatReader {
         let end = (start + row_len).min(self.data.len());
         let mut cursor = Cursor::new(&self.data[start..end]);
         
-        let mut values = Vec::new();
+        let mut values = Vec::with_capacity(table.columns.len());
         
         for col in &table.columns {
 
@@ -351,25 +358,12 @@ fn read_string_at(data: &[u8], offset: usize) -> String {
     // Safety
     if offset >= data.len() { return "".to_string(); }
     
-    // Heuristic: iterate u16s
-    let mut vec_u16 = Vec::new();
-    let mut i = offset;
-    while i + 1 < data.len() {
-        let u = data.get(i..i+2).map(|slice| LittleEndian::read_u16(slice)).unwrap_or(0);
-        if u == 0 { break; } // Null terminator
-        vec_u16.push(u);
-        i += 2;
-        // Long lore strings run to several thousand characters; the bound
-        // only exists so a missing terminator cannot read the whole file.
-        if vec_u16.len() > 1_000_000 { break; }
-    }
-    
-    if !vec_u16.is_empty() {
-        return String::from_utf16_lossy(&vec_u16);
-    }
-    
-    // Fallback? empty string
-    "".to_string()
+    // Long lore strings run to several thousand characters; the bound
+    // only exists so a missing terminator cannot read the whole file.
+    let units = data[offset..].as_chunks::<2>().0;
+    let units = &units[..units.len().min(1_000_001)];
+    let end = units.iter().position(|unit| *unit == [0, 0]).unwrap_or(units.len());
+    crate::parsers::utils::utf16le_lossy(units[..end].as_flattened())
 }
 
 

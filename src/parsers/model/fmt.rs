@@ -112,16 +112,10 @@ pub fn parse_fmt(data: &[u8]) -> PResult<FmtFile> {
         }
         let subs = read_subs(&mut cur, header.num_subcomponents as usize)?;
         let index_buffer = read_index_buffer(&mut cur, num_vertices, num_triangles)?;
-        cur.check_count(num_vertices as usize, 24)?;
-        let mut vertex_buffer = Vec::with_capacity(num_vertices as usize);
-        for _ in 0..num_vertices {
-            vertex_buffer.push(V8Vertex {
-                pos: cur.f32s::<3>()?,
-                unk: cur.arr::<8>()?,
-                uv: cur.f16s::<2>()?,
-                uv2: if vertex_format == Some(1) { Some(cur.f16s::<2>()?) } else { None },
-            });
-        }
+        let wide = vertex_format == Some(1);
+        let vertex_buffer = cur.records(num_vertices as usize, if wide { 28 } else { 24 }, |c| {
+            Ok(V8Vertex { pos: c.f32s::<3>()?, unk: c.arr::<8>()?, uv: c.f16s::<2>()?, uv2: if wide { Some(c.f16s::<2>()?) } else { None } })
+        })?;
         (Section::V8(V8Section { vertex_format, index_buffer, vertex_buffer }), shapes, subs)
     } else {
         let dolm = parse_dolm(&mut cur)?;

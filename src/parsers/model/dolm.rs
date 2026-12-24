@@ -78,20 +78,15 @@ pub struct Dolm {
 pub fn read_index_buffer(cur: &mut Cur, num_vertices: u32, num_triangles: u32) -> PResult<IndexBuffer> {
     let n = num_triangles as usize * 3;
     if num_vertices < 0x10000 {
-        cur.check_count(n, 2)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(cur.u16()?);
-        }
-        Ok(IndexBuffer::U16(v))
+        cur.u16_list(n).map(IndexBuffer::U16)
     } else {
-        cur.check_count(n, 4)?;
-        let mut v = Vec::with_capacity(n);
-        for _ in 0..n {
-            v.push(cur.u32()?);
-        }
-        Ok(IndexBuffer::U32(v))
+        cur.u32_list(n).map(IndexBuffer::U32)
     }
+}
+
+/// Bytes `read_vertex` takes for a vertex of this format: position, normal and tangent, then four for each part a bit adds.
+fn vertex_size(vf: u32) -> usize {
+    20 + 4 * [3, 1, 0, 6].iter().filter(|bit| (vf >> **bit) & 1 == 1).count() + 8 * ((vf >> 2) & 1) as usize
 }
 
 fn read_vertex(cur: &mut Cur, vf: u32) -> PResult<Vertex> {
@@ -115,11 +110,7 @@ fn read_mesh(cur: &mut Cur, num_shapes: usize, num_triangles: u32, num_vertices:
         shape_extents.push(ShapeExtents { start_index: cur.u32()?, count_index: cur.u32()? });
     }
     let indices = read_index_buffer(cur, num_vertices, num_triangles)?;
-    cur.check_count(num_vertices as usize, 20)?;
-    let mut vertices = Vec::with_capacity(num_vertices as usize);
-    for _ in 0..num_vertices {
-        vertices.push(read_vertex(cur, vf)?);
-    }
+    let vertices = cur.records(num_vertices as usize, vertex_size(vf), |c| read_vertex(c, vf))?;
     Ok(Mesh { shape_extents, indices, vertices })
 }
 
@@ -207,4 +198,19 @@ impl Dolm {
 
 pub fn bbox_json(b: &[f32; 6]) -> serde_json::Value {
     serde_json::json!({ "min": [b[0], b[1], b[2]], "max": [b[3], b[4], b[5]] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vertex_takes_the_bytes_its_format_says() {
+        for vf in 0..128 {
+            let bytes = [0u8; 64];
+            let mut cur = Cur::new(&bytes);
+            read_vertex(&mut cur, vf).unwrap();
+            assert_eq!(cur.pos(), vertex_size(vf), "format {vf:#x}");
+        }
+    }
 }

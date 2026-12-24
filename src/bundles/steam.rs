@@ -104,15 +104,22 @@ impl SteamBundleLoader {
         )
     }
 
+    fn bundle_path(&self, bundle_name: &str) -> PathBuf {
+        if bundle_name.ends_with(".bundle.bin") {
+            self.bundles2_dir.join(bundle_name)
+        } else {
+            self.bundles2_dir.join(format!("{}.bundle.bin", bundle_name))
+        }
+    }
+
     /// Reads a raw (compressed) bundle file from the Bundles2 directory.
     pub fn fetch_bundle(&self, bundle_name: &str) -> io::Result<Vec<u8>> {
-        let name = if bundle_name.ends_with(".bundle.bin") {
-            bundle_name.to_string()
-        } else {
-            format!("{}.bundle.bin", bundle_name)
-        };
-        let path = self.bundles2_dir.join(&name);
-        std::fs::read(&path)
+        std::fs::read(self.bundle_path(bundle_name))
+    }
+
+    /// Opens a bundle to read parts of it. Not memory-mapped: a mapped file would stop Steam updating it.
+    pub fn open_bundle(&self, bundle_name: &str) -> io::Result<std::fs::File> {
+        std::fs::File::open(self.bundle_path(bundle_name))
     }
 
     /// Convenience: decompresses a bundle and extracts one file by hash.

@@ -5,6 +5,7 @@ use std::time::Duration;
 use reqwest::blocking::Client;
 use std::error::Error;
 use crate::settings::Game;
+use super::bundle::ReadSeek;
 
 const ATTEMPTS: u32 = 3;
 
@@ -40,19 +41,27 @@ impl CdnBundleLoader {
         &self.patch_ver
     }
 
-    pub fn fetch_bundle(&self, bundle_name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        // The index names bundles without their file extension; the CDN serves them with it.
-        let bundle_name = if bundle_name.ends_with(".bundle.bin") || bundle_name.ends_with(".index.bin") {
-            bundle_name.to_string()
-        } else {
-            format!("{}.bundle.bin", bundle_name)
-        };
+    /// A bundle to read parts of, downloaded whole first if it is not cached.
+    pub fn open_bundle(&self, bundle_name: &str) -> Result<Box<dyn ReadSeek>, Box<dyn Error>> {
+        if let Ok(cached) = fs::File::open(self.cache_path(&file_name(bundle_name))) {
+            return Ok(Box::new(cached));
+        }
+        Ok(Box::new(std::io::Cursor::new(self.fetch_bundle(bundle_name)?)))
+    }
 
-        // 1. Check Local Cache. Keyed by patch version: the same bundle name holds
-        // different content in every patch.
+    /// Where a bundle is cached. Keyed by patch version: the same bundle name holds
+    /// different content in every patch.
+    fn cache_path(&self, file_name: &str) -> PathBuf {
+        self.cache_dir.join(&self.patch_ver).join(file_name.replace("/", "@"))
+    }
+
+    pub fn fetch_bundle(&self, bundle_name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        let bundle_name = file_name(bundle_name);
+
+        // 1. Check Local Cache.
         let safe_name = bundle_name.replace("/", "@");
         let cache_dir = self.cache_dir.join(&self.patch_ver);
-        let cache_path = cache_dir.join(&safe_name);
+        let cache_path = self.cache_path(&bundle_name);
 
         if cache_path.exists() {
             let data = fs::read(&cache_path)?;
@@ -132,6 +141,15 @@ impl CdnBundleLoader {
         let bundle = crate::bundles::bundle::Bundle::read_header(&mut cursor)?;
         let decompressed = bundle.decompress(&mut cursor)?;
         Ok(crate::bundles::index::Index::read(&decompressed)?)
+    }
+}
+
+/// The index names bundles without their file extension; the CDN serves them with it.
+fn file_name(bundle_name: &str) -> String {
+    if bundle_name.ends_with(".bundle.bin") || bundle_name.ends_with(".index.bin") {
+        bundle_name.to_string()
+    } else {
+        format!("{}.bundle.bin", bundle_name)
     }
 }
 

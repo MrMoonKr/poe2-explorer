@@ -110,7 +110,7 @@ impl MeshTexture {
             mip += 1;
             side /= 2;
         }
-        Ok(Self::new(&image_dds::image_from_dds(&dds, mip).map_err(|e| e.to_string())?))
+        Ok(Self::new(&crate::parsers::dds::image_from_dds(&dds, mip).map_err(|e| e.to_string())?))
     }
 
     /// The level for a triangle that spends `share` of the texture's area on each pixel it fills.

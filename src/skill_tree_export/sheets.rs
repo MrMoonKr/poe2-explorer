@@ -91,7 +91,7 @@ impl<'a> TextureStore<'a> {
 fn decode_full(bytes: &[u8]) -> Option<RgbaImage> {
     let mut cursor = std::io::Cursor::new(bytes);
     if let Ok(dds) = ddsfile::Dds::read(&mut cursor) {
-        if let Ok(img) = image_dds::image_from_dds(&dds, 0) {
+        if let Ok(img) = crate::parsers::dds::image_from_dds(&dds, 0) {
             return Some(img);
         }
     }

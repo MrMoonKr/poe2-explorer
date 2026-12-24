@@ -6,19 +6,13 @@ use crate::bundles::index::{fnv1a64, murmur_hash64a, Index};
 use crate::bundles::steam::SteamBundleLoader;
 use crate::dat::relational::FileSource;
 use crate::ggpk::reader::GgpkReader;
-use std::cell::RefCell;
 use std::sync::Arc;
-
-/// Decompressed bundles kept around so tables sharing a bundle only pay for
-/// it once. The whole `Data` folder lives in a handful of bundles.
-const BUNDLE_CACHE_SIZE: usize = 6;
 
 pub struct GameFiles {
     pub reader: Option<Arc<GgpkReader>>,
     pub index: Arc<Index>,
     pub steam: Option<SteamBundleLoader>,
     pub cdn: Option<CdnBundleLoader>,
-    bundles: RefCell<Vec<(u32, Arc<Vec<u8>>)>>,
 }
 
 impl GameFiles {
@@ -28,7 +22,7 @@ impl GameFiles {
         steam: Option<SteamBundleLoader>,
         cdn: Option<CdnBundleLoader>,
     ) -> Self {
-        Self { reader, index, steam, cdn, bundles: RefCell::new(Vec::new()) }
+        Self { reader, index, steam, cdn }
     }
 
     /// Index entry for a path. The index keys files by the hash of the
@@ -76,74 +70,26 @@ impl GameFiles {
         out
     }
 
-    fn bundle(&self, bundle_index: u32) -> Option<Arc<Vec<u8>>> {
-        if let Some(hit) = self.bundles.borrow().iter().find(|(i, _)| *i == bundle_index) {
-            return Some(Arc::clone(&hit.1));
-        }
-        let info = self.index.bundles.get(bundle_index as usize)?;
-        let raw = self.raw_bundle(&info.name)?;
-        let mut cursor = std::io::Cursor::new(raw);
-        let header = crate::bundles::bundle::Bundle::read_header(&mut cursor).ok()?;
-        let data = Arc::new(header.decompress(&mut cursor).ok()?);
-        let mut cache = self.bundles.borrow_mut();
-        if cache.len() >= BUNDLE_CACHE_SIZE {
-            cache.remove(0);
-        }
-        cache.push((bundle_index, Arc::clone(&data)));
-        Some(data)
-    }
-
-    fn raw_bundle(&self, name: &str) -> Option<Vec<u8>> {
-        if let Some(reader) = self.reader.as_deref() {
-            let hit = [format!("Bundles2/{}", name), format!("Bundles2/{}.bundle.bin", name)]
-                .iter()
-                .find_map(|c| {
-                    reader.read_file_by_path(c).ok().flatten().and_then(|rec| {
-                        reader.get_data_slice(rec.data_offset, rec.data_length).ok().map(|d| d.to_vec())
-                    })
-                });
-            if hit.is_some() {
-                return hit;
-            }
-        }
-        if let Some(steam) = self.steam.as_ref() {
-            if let Ok(data) = steam.fetch_bundle(name) {
-                return Some(data);
-            }
-        }
-        self.cdn.as_ref().and_then(|cdn| cdn.fetch_bundle(name).ok())
+    fn read(&self, info: &crate::bundles::index::FileInfo) -> Option<Vec<u8>> {
+        crate::bundles::extract::read_file(info, &self.index, self.reader.as_deref(), self.steam.as_ref(), self.cdn.as_ref()).ok()
     }
 }
 
 impl GameFiles {
     /// Several files at once, read in bundle order so a set scattered over many
-    /// bundles decompresses each one once. Paths not in the index are left out.
+    /// bundles opens each one once. Paths not in the index are left out.
     pub fn fetch_many(&self, paths: &[String]) -> std::collections::HashMap<String, Vec<u8>> {
         let mut located: Vec<_> = paths.iter().filter_map(|path| Some((path, self.lookup(path)?))).collect();
         located.sort_by_key(|(_, info)| (info.bundle_index, info.file_offset));
         located
             .into_iter()
-            .filter_map(|(path, info)| {
-                let data = self.bundle(info.bundle_index)?;
-                let start = info.file_offset as usize;
-                let bytes = data.get(start..start.checked_add(info.file_size as usize)?)?.to_vec();
-                Some((path.clone(), bytes))
-            })
+            .filter_map(|(path, info)| Some((path.clone(), self.read(info)?)))
             .collect()
     }
 }
 
 impl FileSource for GameFiles {
     fn fetch(&self, path: &str) -> Option<Vec<u8>> {
-        let info = self.lookup(path)?;
-        if info.bundle_index == crate::bundles::index::GGPK_LOOSE_FILE_SENTINEL {
-            let reader = self.reader.as_deref()?;
-            let record = reader.read_file_by_path(&info.path).ok()??;
-            return reader.get_data_slice(record.data_offset, record.data_length).ok().map(<[u8]>::to_vec);
-        }
-        let data = self.bundle(info.bundle_index)?;
-        let start = info.file_offset as usize;
-        let end = start.checked_add(info.file_size as usize)?;
-        data.get(start..end).map(|s| s.to_vec())
+        self.read(self.lookup(path)?)
     }
 }

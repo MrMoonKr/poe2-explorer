@@ -1,5 +1,5 @@
 use eframe::egui;
-use crate::bundles::extract::{decompress_bundle, dds_path_candidates, extract_bundle_file_sync, find_file_info_by_path, resolve_texture_path};
+use crate::bundles::extract::{decompress_bundle_parallel, dds_path_candidates, extract_bundle_file_sync, find_file_info_by_path, resolve_texture_path};
 use crate::skill_tree::{build_atlas_skill_graph_db, build_skill_graph_db, collect_needed_texture_paths};
 use crate::ggpk::reader::GgpkReader;
 use std::collections::HashMap;
@@ -3123,7 +3123,7 @@ fn decode_file(path: &str, data: Vec<u8>) -> Decoded {
 fn decode_image(path: &str, data: &[u8]) -> Result<egui::ColorImage, String> {
     if path.ends_with(".dds") || path.ends_with(".dds.header") {
         match ddsfile::Dds::read(&mut std::io::Cursor::new(dds_payload(data))) {
-            Ok(dds) => match image_dds::image_from_dds(&dds, 0) {
+            Ok(dds) => match crate::parsers::dds::image_from_dds(&dds, 0) {
                 Ok(image) => return Ok(rgba_to_color_image(&image)),
                 Err(e) => println!("image_dds failed to convert: {:?}", e),
             },
@@ -3624,7 +3624,7 @@ pub(crate) fn scan_table_stats(
             }
             continue;
         }
-        let Some(data) = decompress_bundle(bundle_index, index, reader, steam_loader) else { continue };
+        let Some(data) = decompress_bundle_parallel(bundle_index, index, reader, steam_loader) else { continue };
         for f in files {
             let start = f.file_offset as usize;
             let end = start + f.file_size as usize;
@@ -3661,7 +3661,7 @@ pub(super) fn decode_dds_rgba_sized(bytes: &[u8], max_dim: u32) -> Option<(image
             mip += 1;
             dim /= 2;
         }
-        if let Ok(image) = image_dds::image_from_dds(&dds, mip) {
+        if let Ok(image) = crate::parsers::dds::image_from_dds(&dds, mip) {
             return Some((image, orig));
         }
     }
@@ -3687,7 +3687,7 @@ fn write_cached_dim(path: &std::path::Path, dim: [u32; 2]) {
 fn decode_dds_full(bytes: &[u8]) -> Option<image::RgbaImage> {
     let mut cursor = std::io::Cursor::new(bytes);
     if let Ok(dds) = ddsfile::Dds::read(&mut cursor) {
-        if let Ok(image) = image_dds::image_from_dds(&dds, 0) {
+        if let Ok(image) = crate::parsers::dds::image_from_dds(&dds, 0) {
             return Some(image);
         }
     }
@@ -3720,7 +3720,7 @@ fn fetch_and_decode_dds_batch(
     let cache_dir = crate::settings::AppSettings::cache_dir(game).join("cache").join("tree_art");
     let _ = std::fs::create_dir_all(&cache_dir);
 
-    // Group by bundle so each bundle is decompressed once per batch. A path
+    // In bundle order, so files that share chunks are read while those are held. A path
     // PoE 1 keeps inside a sheet is read as that sheet and cut out of it.
     let mut jobs: Vec<(String, Option<&crate::bundles::index::FileInfo>, Option<crate::skill_tree::ui_atlas::AtlasEntry>)> = paths
         .into_iter()
@@ -3734,7 +3734,6 @@ fn fetch_and_decode_dds_batch(
         .collect();
     jobs.sort_by_key(|(_, info, _)| info.map(|i| (i.bundle_index, i.file_offset)).unwrap_or((u32::MAX, 0)));
 
-    let mut current_bundle: Option<(u32, Vec<u8>)> = None;
     let mut current_sheet: Option<(String, Option<image::RgbaImage>)> = None;
     jobs.into_iter()
         .map(|(path, info, entry)| {
@@ -3757,20 +3756,7 @@ fn fetch_and_decode_dds_batch(
                     return (path, Some((rgba_to_color_image(&rgba), dim)));
                 }
             }
-            let bytes = if info.bundle_index == crate::bundles::index::GGPK_LOOSE_FILE_SENTINEL
-                || info.bundle_index == crate::bundles::steam::LOOSE_FILE_SENTINEL
-            {
-                extract_bundle_file_sync(info, index, reader, steam_loader)
-            } else {
-                if current_bundle.as_ref().map(|(b, _)| *b != info.bundle_index).unwrap_or(true) {
-                    current_bundle = decompress_bundle(info.bundle_index, index, reader, steam_loader).map(|d| (info.bundle_index, d));
-                }
-                current_bundle.as_ref().and_then(|(_, data)| {
-                    let start = info.file_offset as usize;
-                    let end = start + info.file_size as usize;
-                    (end <= data.len()).then(|| data[start..end].to_vec())
-                })
-            };
+            let bytes = extract_bundle_file_sync(info, index, reader, steam_loader);
             let decoded = match &entry {
                 // Sheet coordinates are full-resolution, so the sheet is
                 // decoded at its own size and kept for its other images.

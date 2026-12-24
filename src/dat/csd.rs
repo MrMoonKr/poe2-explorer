@@ -1,5 +1,6 @@
 
 
+use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fmt;
@@ -56,21 +57,52 @@ impl fmt::Display for CsdParameter {
 }
 
 pub fn parse_csd(data: &[u8], file_path: &str) -> Result<CsdFile, String> {
-    // 1. Decode UTF-16LE
-    let u16_vec: Vec<u16> = data
-        .chunks_exact(2)
-        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-        .collect();
-
-    let content = String::from_utf16(&u16_vec)
-        .map_err(|e| format!("Failed to decode UTF-16LE: {}", e))?;
+    let content = crate::parsers::utils::utf16le_strict(data).ok_or("Failed to decode UTF-16LE: unpaired surrogate")?;
     // The byte-order mark would otherwise glue itself to the first keyword.
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
 
+    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+
+    let parts: Vec<Part> = split_at_descriptions(&lines).into_par_iter().map(parse_lines).collect();
+    let mut entries = Vec::with_capacity(parts.iter().map(|p| p.entries.len()).sum());
+    let mut includes = Vec::new();
+    let mut languages = HashSet::new();
+    for part in parts {
+        entries.extend(part.entries);
+        includes.extend(part.includes);
+        languages.extend(part.languages);
+    }
+    let mut languages: Vec<String> = languages.into_iter().collect();
+    languages.sort();
+    Ok(CsdFile { path: file_path.to_string(), entries, includes, languages })
+}
+
+/// What a run of lines holds.
+struct Part {
+    entries: Vec<CsdEntry>,
+    includes: Vec<String>,
+    languages: HashSet<String>,
+}
+
+/// Cuts the lines into runs that parse on their own, each from one description's first line to before another's.
+fn split_at_descriptions<'l, 't>(lines: &'l [&'t str]) -> Vec<&'l [&'t str]> {
+    const RUN: usize = 4096;
+    let opens = |i: usize| lines[i].starts_with("description");
+    let mut runs = Vec::new();
+    let mut from = 0;
+    while from < lines.len() {
+        // The two lines after a description's first are read as its ids and count whatever they say.
+        let to = (from + RUN..lines.len()).find(|&i| opens(i) && !opens(i - 1) && !opens(i - 2)).unwrap_or(lines.len());
+        runs.push(&lines[from..to]);
+        from = to;
+    }
+    runs
+}
+
+fn parse_lines(lines: &[&str]) -> Part {
     let mut entries = Vec::new();
     let mut includes = Vec::new();
     let mut languages = HashSet::new();
-    let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
 
     let mut i = 0;
     while i < lines.len() {
@@ -239,16 +271,7 @@ pub fn parse_csd(data: &[u8], file_path: &str) -> Result<CsdFile, String> {
         i += 1;
     }
 
-    Ok(CsdFile {
-        path: file_path.to_string(),
-        entries,
-        includes,
-        languages: {
-            let mut l: Vec<_> = languages.into_iter().collect();
-            l.sort();
-            l
-        }, // sorted list of languages
-    })
+    Part { entries, includes, languages }
 }
 
 #[cfg(test)]
@@ -294,6 +317,27 @@ lang \"Japanese\"
         assert!(result.languages.contains(&"Traditional Chinese".to_string()));
         assert!(result.languages.contains(&"Japanese".to_string()));
         assert!(result.languages.contains(&"English".to_string()));
+    }
+
+    #[test]
+    fn a_long_file_parses_as_one_run_of_lines_does() {
+        let mut text = String::from("include \"a.csd\"\r\n");
+        for i in 0..6000 {
+            text += &match i % 7 {
+                0 => format!("no_description skipped_{i}\r\n"),
+                1 => "description\r\ndescription\r\ndescription\r\n".to_string(),
+                2 => format!("description\r\n\t1 broken_{i}\r\n"),
+                3 => format!("include \"b{i}.csd\"\r\n"),
+                _ => format!("description named_{i}\r\n\t2 id_{i} other\r\n\t1\r\n\t\t# \"{{0}} é\" negate 1\r\n\tlang \"Lang{}\"\r\n\t1\r\n\t\t# \"{{0}}\" reminderstring X\r\n\r\n", i % 5),
+            };
+        }
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(split_at_descriptions(&lines).len() > 3);
+        let whole = parse_lines(&lines);
+        let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let parsed = parse_csd(&bytes, "test.csd").unwrap();
+        assert!(parsed.entries == whole.entries && parsed.includes == whole.includes);
+        assert_eq!(parsed.languages.iter().cloned().collect::<HashSet<_>>(), whole.languages);
     }
 
     #[test]

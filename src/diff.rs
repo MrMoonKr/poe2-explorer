@@ -470,7 +470,7 @@ mod tests {
             .into_iter()
             .map(|(name, size)| BundleInfo { name: name.to_string(), uncompressed_size: size })
             .collect();
-        let mut map = HashMap::new();
+        let mut map = crate::bundles::index::FileMap::default();
         for (hash, bundle_index, offset, size, path) in files {
             map.insert(
                 hash,

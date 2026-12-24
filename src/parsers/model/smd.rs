@@ -117,11 +117,8 @@ fn parse_v2(cur: &mut Cur, version: u8) -> PResult<(u8, Section, [f32; 6])> {
         shape_extents.push(ShapeExtents { name: cur.utf16le(name_length as usize)?, triangle_index });
     }
     let index_buffer = read_index_buffer(cur, num_vertices, num_triangles)?;
-    cur.check_count(num_vertices as usize, 32)?;
-    let mut vertex_buffer = Vec::with_capacity(num_vertices as usize);
-    for _ in 0..num_vertices {
-        vertex_buffer.push(read_v2_vertex(cur, vertex_format)?);
-    }
+    let size = 32 + 4 * (vertex_format & 1) as usize + 4 * ((vertex_format >> 1) & 1) as usize;
+    let vertex_buffer = cur.records(num_vertices as usize, size, |c| read_v2_vertex(c, vertex_format))?;
     Ok((vertex_format, Section::V2(V2Section { c04_2, shape_extents, index_buffer, vertex_buffer }), bbox))
 }
 
@@ -156,8 +153,7 @@ fn read_skinned_vertex(cur: &mut Cur) -> PResult<SkinnedVertex> {
 }
 
 fn read_u32s(cur: &mut Cur, n: u32) -> PResult<Vec<u32>> {
-    cur.check_count(n as usize, 4)?;
-    (0..n).map(|_| cur.u32()).collect()
+    cur.u32_list(n as usize)
 }
 
 fn parse_tail(cur: &mut Cur, version: u8) -> PResult<Tail> {
@@ -165,8 +161,7 @@ fn parse_tail(cur: &mut Cur, version: u8) -> PResult<Tail> {
     match tail_version {
         2 => {
             let [num_ellipsoids, num_skinned, num_refs1, num_refs2] = cur.u32s::<4>()?;
-            cur.check_count(num_skinned as usize, 44)?;
-            let skinned_vertices = (0..num_skinned).map(|_| read_skinned_vertex(cur)).collect::<PResult<_>>()?;
+            let skinned_vertices = cur.records(num_skinned as usize, 44, read_skinned_vertex)?;
             let sv_refs1 = read_u32s(cur, num_refs1)?;
             let ellipsoids = (0..num_ellipsoids).map(|_| read_ellipsoid(cur, version)).collect::<PResult<_>>()?;
             let sv_refs2 = read_u32s(cur, num_refs2)?;
@@ -178,16 +173,14 @@ fn parse_tail(cur: &mut Cur, version: u8) -> PResult<Tail> {
             let spheres = (0..num_spheres).map(|_| read_sphere(cur, version)).collect::<PResult<_>>()?;
             cur.check_count(num_conn as usize, 8)?;
             let sphere_connections = (0..num_conn).map(|_| Ok(SphereConnection { s0_index: cur.u32()?, s1_index: cur.u32()? })).collect::<PResult<_>>()?;
-            cur.check_count(num_skinned as usize, 44)?;
-            let skinned_vertices = (0..num_skinned).map(|_| read_skinned_vertex(cur)).collect::<PResult<_>>()?;
+            let skinned_vertices = cur.records(num_skinned as usize, 44, read_skinned_vertex)?;
             let sv_refs1 = read_u32s(cur, num_refs1)?;
             let sv_refs2 = read_u32s(cur, num_refs2)?;
             Ok(Tail { tail_version, ellipsoids, spheres, sphere_connections, skinned_vertices, num_t3s, sv_refs1, sv_refs2 })
         }
         4 => {
             let [num_ellipsoids, num_spheres, num_conn, num_t3s, num_skinned, num_refs1, num_refs2] = cur.u32s::<7>()?;
-            cur.check_count(num_skinned as usize, 44)?;
-            let skinned_vertices = (0..num_skinned).map(|_| read_skinned_vertex(cur)).collect::<PResult<_>>()?;
+            let skinned_vertices = cur.records(num_skinned as usize, 44, read_skinned_vertex)?;
             let sv_refs1 = read_u32s(cur, num_refs1)?;
             let ellipsoids = (0..num_ellipsoids).map(|_| read_ellipsoid(cur, version)).collect::<PResult<_>>()?;
             let spheres = (0..num_spheres).map(|_| read_sphere(cur, version)).collect::<PResult<_>>()?;

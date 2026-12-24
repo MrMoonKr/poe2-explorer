@@ -45,8 +45,7 @@ impl LoadedTable {
             .enumerate()
             .filter_map(|(i, c)| c.name.clone().map(|n| (n, i)))
             .collect::<HashMap<_, _>>();
-        let rows: Vec<Vec<DatValue>> =
-            (0..reader.row_count).filter_map(|i| reader.read_row(i, &def).ok()).collect();
+        let rows: Vec<Vec<DatValue>> = reader.read_rows(&def).into_iter().flatten().collect();
         let mut by_id = HashMap::new();
         if let Some(&id_col) = cols.get("Id") {
             for (i, row) in rows.iter().enumerate() {

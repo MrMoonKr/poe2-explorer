@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use std::fmt;
 
 #[derive(Debug, Clone)]
@@ -142,6 +143,40 @@ impl<'a> Cur<'a> {
         Ok(out)
     }
 
+    /// `n` records of `size` bytes, each read by `read` from its own bytes; on every core when they are many.
+    /// `read` must take the same number of bytes whatever they hold, so that the first record fails if any would.
+    pub fn records<T: Send>(&mut self, n: usize, size: usize, read: impl Fn(&mut Cur) -> PResult<T> + Sync) -> PResult<Vec<T>> {
+        self.check_count(n, size)?;
+        let start = self.pos;
+        let bytes = self.take(n * size)?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        read(&mut Cur::new(&bytes[..size])).map_err(|e| ParseError { offset: start + e.offset, ..e })?;
+        let one = |record: &[u8]| read(&mut Cur::new(record)).expect("records of one size read alike");
+        if bytes.len() < 256 << 10 {
+            return Ok(bytes.chunks_exact(size).map(one).collect());
+        }
+        Ok(bytes.par_chunks_exact(size).with_min_len(1024).map(one).collect())
+    }
+
+    pub fn u16_list(&mut self, n: usize) -> PResult<Vec<u16>> {
+        self.check_count(n, 2)?;
+        Ok(self.take(n * 2)?.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b)).collect())
+    }
+
+    pub fn u32_list(&mut self, n: usize) -> PResult<Vec<u32>> {
+        self.check_count(n, 4)?;
+        Ok(self.take(n * 4)?.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect())
+    }
+
+    /// `n` rows of `N` floats.
+    pub fn f32_rows<const N: usize>(&mut self, n: usize) -> PResult<Vec<[f32; N]>> {
+        self.check_count(n, N * 4)?;
+        let floats = self.take(n * N * 4)?.as_chunks::<4>().0;
+        Ok(floats.as_chunks::<N>().0.iter().map(|row| row.map(f32::from_le_bytes)).collect())
+    }
+
     pub fn utf8(&mut self, n: usize) -> PResult<String> {
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
@@ -149,8 +184,7 @@ impl<'a> Cur<'a> {
     /// Reads `n_bytes` of UTF-16LE text.
     pub fn utf16le(&mut self, n_bytes: usize) -> PResult<String> {
         let b = self.take(n_bytes)?;
-        let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        Ok(String::from_utf16_lossy(&units))
+        Ok(crate::parsers::utils::utf16le_lossy(b))
     }
 
     /// Reads `n_bytes` of raw bytes and, when the count is nonsensical, fails early
@@ -192,6 +226,21 @@ pub fn half_to_f32(h: u16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_come_in_order_however_many() {
+        for n in [0usize, 3, 400_000] {
+            let bytes: Vec<u8> = (0..n as u32).flat_map(u32::to_le_bytes).chain([9]).collect();
+            let mut cur = Cur::new(&bytes);
+            let read = cur.records(n, 4, |c| c.u32()).unwrap();
+            assert!(read.iter().enumerate().all(|(i, v)| i as u32 == *v) && read.len() == n);
+            assert_eq!(cur.remaining(), 1);
+            assert_eq!(Cur::new(&bytes).u32_list(n).unwrap(), read);
+        }
+        assert!(Cur::new(&[0; 7]).records(2, 4, |c| c.u32()).is_err());
+        assert_eq!(Cur::new(&[0; 8]).records(2, 4, |c| c.u64()).unwrap_err().offset, 0);
+        assert_eq!(Cur::new(&1.5f32.to_le_bytes().repeat(4)).f32_rows::<2>(2).unwrap(), [[1.5; 2]; 2]);
+    }
 
     #[test]
     fn half_conversion() {

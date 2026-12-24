@@ -623,7 +623,12 @@ impl ExplorerApp {
                 let decompressed = bundle.decompress(&mut cursor)
                     .map_err(|e| format!("Decompress error: {}", e))?;
 
-                let mut index = crate::bundles::index::Index::read(&decompressed)
+                let parsed = if hide_shader_cache {
+                    crate::bundles::index::Index::read_without_shader_cache(&decompressed)
+                } else {
+                    crate::bundles::index::Index::read(&decompressed)
+                };
+                let mut index = parsed
                     .map_err(|e| format!("Index parse error: {}", e))?;
                 steam.add_streamed_textures_to_index(&mut index);
 
@@ -642,11 +647,6 @@ impl ExplorerApp {
 
                 // Inject loose files from the game root (Art/, etc.) so they appear in the tree
                 steam.add_loose_files_to_index(&mut index);
-
-                if hide_shader_cache {
-                    let dropped = index.drop_shader_cache();
-                    println!("Dropped {} shader cache entries from index", dropped);
-                }
 
                 let tree_view = TreeView::new_bundled(None, &index);
                 let is_poe2 = crate::data_export::game_from_index(&index)

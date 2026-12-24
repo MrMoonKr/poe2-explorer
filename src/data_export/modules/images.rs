@@ -79,7 +79,7 @@ fn write(ctx: &Ctx, path: &str, image: &RgbaImage) -> bool {
 fn decode(bytes: &[u8]) -> Option<RgbaImage> {
     let mut cursor = std::io::Cursor::new(bytes);
     if let Ok(dds) = ddsfile::Dds::read(&mut cursor) {
-        if let Ok(image) = image_dds::image_from_dds(&dds, 0) {
+        if let Ok(image) = crate::parsers::dds::image_from_dds(&dds, 0) {
             return Some(image);
         }
     }

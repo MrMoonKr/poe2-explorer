@@ -23,7 +23,7 @@ use crate::ggpk::reader::GgpkReader;
 use crate::skill_tree::atlas_node_db::{
     tree_context_for_graph_type, MainTreeBackdrop, SkillGraphDatabase, SkillGraphNodeInfo, ATLAS_MAIN_TREE_BACKDROPS,
 };
-use crate::bundles::extract::{dds_path_candidates, decompress_bundle, extract_bundle_file_sync};
+use crate::bundles::extract::{dds_path_candidates, decompress_bundle_parallel, extract_bundle_file_sync};
 use crate::skill_tree::art::{FrameArt, NodeFrameKind};
 use crate::skill_tree::layout::{self as skill_tree_layout, ASCENDANCY_PLATE_SIZE, CLASS_ILLUSTRATION_SIZE, CLASS_START_MOUNT_RADIUS, CLASS_START_RING_RADIUS, MAIN_CIRCLE_SIZE};
 use image::RgbaImage;
@@ -177,7 +177,7 @@ impl TreeExportSource {
     }
 
     pub(crate) fn decompress_bundle(&self, bundle_index: u32) -> Option<Vec<u8>> {
-        decompress_bundle(bundle_index, &self.index, self.reader.as_deref(), self.steam.as_ref())
+        decompress_bundle_parallel(bundle_index, &self.index, self.reader.as_deref(), self.steam.as_ref())
             .or_else(|| self.cdn_bundle(bundle_index))
     }
 

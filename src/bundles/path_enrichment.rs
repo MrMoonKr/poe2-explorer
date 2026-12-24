@@ -197,6 +197,8 @@ pub fn enrich_paths_from_dat(
         }
     }
 
+    // The lookups above may have noted the keys before these paths were known.
+    index.odd_keys = Default::default();
     resolved
 }
 

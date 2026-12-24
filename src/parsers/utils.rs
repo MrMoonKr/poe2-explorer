@@ -155,32 +155,102 @@ pub fn split_json_body(text: &str) -> Option<(Vec<String>, &str)> {
 /// Text of a game file: BOM-marked UTF-16 (either endian) or UTF-8, and BOM-less
 /// UTF-16LE (many `.mat` files) recognised by the zero high bytes of ASCII.
 pub fn decode_text_lossy(data: &[u8]) -> String {
-    if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xFE {
-        let u: Vec<u16> = data[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    if let Some(text) = data.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16le_lossy(text);
+    }
+    if let Some(text) = data.strip_prefix(&[0xFE, 0xFF]) {
+        let u: Vec<u16> = text.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
         return String::from_utf16_lossy(&u);
     }
-    if data.len() >= 2 && data[0] == 0xFE && data[1] == 0xFF {
-        let u: Vec<u16> = data[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-        return String::from_utf16_lossy(&u);
-    }
-    if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-        return String::from_utf8_lossy(&data[3..]).to_string();
+    if let Some(text) = data.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(text).to_string();
     }
     let probe = &data[..data.len().min(256)];
     if probe.len() >= 4 && probe.len().is_multiple_of(2) {
         let odd_zero = probe.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
         let even_zero = probe.iter().step_by(2).filter(|b| **b == 0).count();
         if odd_zero * 10 >= probe.len() * 4 && even_zero == 0 {
-            let u: Vec<u16> = data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            return String::from_utf16_lossy(&u);
+            return utf16le_lossy(data);
         }
     }
     String::from_utf8_lossy(data).to_string()
 }
 
+/// UTF-16LE text, with U+FFFD for each unpaired surrogate; a last odd byte is left out.
+pub fn utf16le_lossy(data: &[u8]) -> String {
+    decode_utf16le(data, true).unwrap_or_default()
+}
+
+/// UTF-16LE text, or `None` where a surrogate is unpaired; a last odd byte is left out.
+pub fn utf16le_strict(data: &[u8]) -> Option<String> {
+    decode_utf16le(data, false)
+}
+
+fn decode_utf16le(data: &[u8], lossy: bool) -> Option<String> {
+    let (blocks, _) = data.as_chunks::<16>();
+    let mut out = String::with_capacity(data.len() / 2 + data.len() / 16);
+    let mut at = 0;
+    while at < data.len() / 2 {
+        // Most game text is ASCII, taken eight letters at a time.
+        if at.is_multiple_of(8) {
+            let ascii = blocks[(at / 8).min(blocks.len())..].iter().take_while(|b| u128::from_le_bytes(**b) & 0xFF80_FF80_FF80_FF80_FF80_FF80_FF80_FF80 == 0);
+            for block in ascii {
+                let letters: [u8; 8] = std::array::from_fn(|i| block[i * 2]);
+                out.push_str(std::str::from_utf8(&letters).ok()?);
+                at += 8;
+            }
+        }
+        let end = ((at / 8 + 1) * 8).min(data.len() / 2);
+        while at < end {
+            let unit = |at: usize| data.get(at * 2..at * 2 + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+            let Some(first) = unit(at) else { break };
+            at += 1;
+            match char::from_u32(u32::from(first)) {
+                Some(c) => out.push(c),
+                None => match unit(at).and_then(|second| char::decode_utf16([first, second]).next()?.ok()) {
+                    Some(c) => {
+                        out.push(c);
+                        at += 1;
+                    }
+                    None if lossy => out.push(char::REPLACEMENT_CHARACTER),
+                    None => return None,
+                },
+            }
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod decode_tests {
-    use super::decode_text_lossy;
+    use super::{decode_text_lossy, utf16le_lossy, utf16le_strict};
+
+    #[test]
+    fn utf16_decodes_as_the_standard_library_does() {
+        let mut noise = 7u32;
+        let mut next = |below: u32| {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (noise >> 8) % below
+        };
+        for round in 0..4000 {
+            let units: Vec<u16> = (0..next(60))
+                .map(|_| match next(if round % 2 == 0 { 40 } else { 6 }) {
+                    0 => 0xD800 + next(0x800) as u16,
+                    1 => 0xD83D,
+                    2 => 0xDE00,
+                    3 => next(0x10000) as u16,
+                    _ => next(0x80) as u16,
+                })
+                .collect();
+            let mut bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            if round % 3 == 0 {
+                bytes.push(b'x');
+            }
+            assert_eq!(utf16le_lossy(&bytes), String::from_utf16_lossy(&units));
+            assert_eq!(utf16le_strict(&bytes), String::from_utf16(&units).ok());
+        }
+    }
+
 
     #[test]
     fn decodes_bomless_utf16le() {

@@ -1,6 +1,8 @@
 use std::io::{self, Cursor, Read};
 use byteorder::{ByteOrder, LittleEndian};
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use serde::{Serialize, Deserialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,15 +28,62 @@ pub struct DirectoryInfo {
     pub recursive_size: u32,
 }
 
+/// Files by the hash of their path.
+pub type FileMap = HashMap<u64, FileInfo, PathHashes>;
+
+/// Hashes keys that are hashes already with one multiplication, by a number of each map's own: were it the same for all,
+/// filling one map in another's order, as reading a saved index does, would crowd its entries together.
+#[derive(Debug, Clone, Copy)]
+pub struct PathHashes(u64);
+
+impl Default for PathHashes {
+    fn default() -> Self {
+        Self(std::hash::RandomState::new().hash_one(0u64) | 1)
+    }
+}
+
+impl BuildHasher for PathHashes {
+    type Hasher = PathHasher;
+
+    fn build_hasher(&self) -> PathHasher {
+        PathHasher { factor: self.0, hash: 0 }
+    }
+}
+
+pub struct PathHasher {
+    factor: u64,
+    hash: u64,
+}
+
+impl Hasher for PathHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.write_u64(fnv1a64(bytes));
+    }
+
+    fn write_u64(&mut self, key: u64) {
+        self.hash = (self.hash ^ key).wrapping_mul(self.factor);
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Index {
     pub bundles: Vec<BundleInfo>,
-    pub files: HashMap<u64, FileInfo>,
+    pub files: FileMap,
     /// Streamed files no stub names, such as each area's colour table, reached only by their path's hash.
-    pub unnamed: HashMap<u64, FileInfo>,
+    pub unnamed: FileMap,
     /// The hidden Vulkan shaders, by the hash of their path and without it, for drawing with the game's own shaders.
     #[serde(skip)]
     pub hidden: Vec<FileInfo>,
+    /// Keys of the files not under the hash of their lowercase path, by that hash; made at the first look and to be reset when a path changes.
+    #[serde(skip)]
+    pub odd_keys: std::sync::OnceLock<HashMap<u64, u64>>,
+    /// Chunks of the bundles read so far.
+    #[serde(skip)]
+    pub chunks: super::chunk_cache::ChunkCache,
 }
 
 /// Sentinel bundle_index value meaning "read this file as a loose FILE record
@@ -55,10 +104,25 @@ enum HashAlgorithm {
 
 impl Index {
     pub fn read(data: &[u8]) -> io::Result<Self> {
+        Self::read_index(data, false)
+    }
+
+    /// What `read` then `drop_shader_cache` give, without naming the shaders first.
+    pub fn read_without_shader_cache(data: &[u8]) -> io::Result<Self> {
+        Self::read_index(data, true)
+    }
+
+    fn read_index(data: &[u8], drop_shaders: bool) -> io::Result<Self> {
         let mut cursor = Cursor::new(data);
         let bundles = read_bundle_list(&mut cursor)?;
-        let mut files_map = read_file_list(&mut cursor)?;
-        println!("Index::read: Found {} files", files_map.len());
+        let file_count = read_i32(&mut cursor)?.max(0) as usize;
+        let from = cursor.position() as usize;
+        let entries = file_count
+            .checked_mul(FILE_ENTRY)
+            .and_then(|len| data.get(from..from.checked_add(len)?))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "File list past the index's end"))?;
+        cursor.set_position((from + entries.len()) as u64);
+        println!("Index::read: Found {} files", file_count);
 
         let directory_count = read_i32(&mut cursor)?;
         if directory_count < 0 {
@@ -98,21 +162,102 @@ impl Index {
              HashAlgorithm::Unknown
         };
 
-        let mut dir_cursor = Cursor::new(directory_bundle_data);
-        if let Ok(bundle) = crate::bundles::bundle::Bundle::read_header(&mut dir_cursor) {
-             if let Ok(dir_data) = bundle.decompress(&mut dir_cursor) {
-                 Self::parse_paths(&directories, &dir_data, &mut files_map, hash_algo);
-             } else {
-                 println!("Failed to decompress directory bundle");
-             }
+        let dir_data = match crate::bundles::bundle::Bundle::read_header(Cursor::new(directory_bundle_data)) {
+            Ok(bundle) => bundle.decompress_parallel(directory_bundle_data).unwrap_or_else(|e| {
+                println!("Failed to decompress directory bundle: {}", e);
+                Vec::new()
+            }),
+            Err(e) => {
+                println!("Failed to read directory bundle header: {}", e);
+                Vec::new()
+            }
+        };
+
+        let mut index = Self { bundles, ..Self::default() };
+        if hash_algo == HashAlgorithm::Murmur64A {
+            index.name_files(entries, &directories, &dir_data, drop_shaders);
         } else {
-            println!("Failed to read directory bundle header");
+            index.files = entries.as_chunks().0.iter().map(read_file_entry).map(|f| (f.path_hash, f)).collect();
+            Self::parse_paths(&directories, &dir_data, &mut index.files, hash_algo);
+            if drop_shaders {
+                index.drop_shader_cache();
+            }
+        }
+        let populated_count = index.files.values().filter(|f| !f.path.is_empty()).count();
+        println!("Index::read: {}/{} files have paths", populated_count, index.files.len());
+        Ok(index)
+    }
+
+    /// Fills the files in from their entries and the paths, whose hashes are the entries' keys.
+    fn name_files(&mut self, entries: &[u8], directories: &[DirectoryInfo], dir_data: &[u8], drop_shaders: bool) {
+        #[derive(Default)]
+        struct Names {
+            paths: Vec<(u64, String)>,
+            /// Vulkan shaders: their key, and the hash of their lowercase path.
+            hidden: Vec<(u64, u64)>,
+            dropped: Vec<u64>,
+        }
+        let named: Vec<Names> = directories
+            .par_iter()
+            .map(|directory| {
+                let mut names = Names::default();
+                each_path(directory, dir_data, |path| {
+                    let hash = murmur_hash64a(path);
+                    let starts = |prefix: &[u8]| path.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix));
+                    if !drop_shaders || !starts(b"shadercache") {
+                        names.paths.push((hash, String::from_utf8_lossy(path).into_owned()));
+                    } else if starts(b"shadercachevulkan/") {
+                        names.hidden.push((hash, murmur_hash64a(&path.to_ascii_lowercase())));
+                    } else {
+                        names.dropped.push(hash);
+                    }
+                });
+                names
+            })
+            .collect();
+
+        type Keyed<V> = HashMap<u64, V, PathHashes>;
+        let count = |of: fn(&Names) -> usize| named.iter().map(of).sum::<usize>();
+        let mut paths: Keyed<String> = Keyed::with_capacity_and_hasher(count(|n| n.paths.len()), Default::default());
+        let mut hidden: Keyed<u64> = Keyed::with_capacity_and_hasher(count(|n| n.hidden.len()), Default::default());
+        let mut dropped: HashSet<u64, PathHashes> = HashSet::with_capacity_and_hasher(count(|n| n.dropped.len()), Default::default());
+        for names in named {
+            paths.extend(names.paths);
+            hidden.extend(names.hidden);
+            dropped.extend(names.dropped);
         }
 
-        let populated_count = files_map.values().filter(|f| !f.path.is_empty()).count();
-        println!("Index::read: {}/{} files have paths", populated_count, files_map.len());
-        
-        Ok(Self { bundles, files: files_map, ..Self::default() })
+        self.files.reserve(paths.len());
+        for mut file in entries.as_chunks().0.iter().map(read_file_entry) {
+            let key = file.path_hash;
+            if let Some(path) = paths.remove(&key) {
+                file.path = path;
+            } else if let Some(path_hash) = hidden.remove(&key) {
+                self.hidden.push(FileInfo { path_hash, ..file });
+                continue;
+            } else if dropped.contains(&key) {
+                continue;
+            } else if let Some(earlier) = self.files.get_mut(&key) {
+                // Listed twice: the later entry counts, under the name the earlier one took.
+                file.path = std::mem::take(&mut earlier.path);
+            }
+            self.files.insert(key, file);
+        }
+        self.hidden.sort_unstable_by_key(|f| f.path_hash);
+    }
+
+    /// The file at this path when it is keyed by neither hash of it, as where the key comes from a name in another case.
+    pub fn oddly_keyed(&self, path: &str) -> Option<&FileInfo> {
+        let lower_hash = |path: &str| murmur_hash64a(path.to_ascii_lowercase().as_bytes());
+        let odd = self.odd_keys.get_or_init(|| {
+            self.files
+                .par_iter()
+                .filter(|(_, f)| !f.path.is_empty())
+                .map(|(key, f)| (lower_hash(&f.path), *key))
+                .filter(|(hash, key)| hash != key)
+                .collect()
+        });
+        self.files.get(odd.get(&lower_hash(path))?).filter(|f| f.path.eq_ignore_ascii_case(path))
     }
 
     /// The index of a GGPK with no bundles: every file is a record of its own.
@@ -184,7 +329,7 @@ impl Index {
     }
 
     /// The streamed index lists no paths, so each texture takes the name of the `.dds.header` stub beside it; the rest are kept by hash.
-    fn name_streamed_textures(&mut self, bundles: Vec<BundleInfo>, mut files: HashMap<u64, FileInfo>) -> usize {
+    fn name_streamed_textures(&mut self, bundles: Vec<BundleInfo>, mut files: FileMap) -> usize {
         let first_bundle = self.bundles.len() as u32;
         self.bundles.extend(bundles);
         let named: Vec<(u64, String)> = self
@@ -234,126 +379,112 @@ impl Index {
         Ok(Self { bundles, files, ..Self::default() })
     }
 
-    fn parse_paths(directories: &[DirectoryInfo], dir_data: &[u8], files: &mut HashMap<u64, FileInfo>, hash_algo: HashAlgorithm) {
+    fn parse_paths(directories: &[DirectoryInfo], dir_data: &[u8], files: &mut FileMap, hash_algo: HashAlgorithm) {
         if dir_data.is_empty() { return; }
 
         for d in directories {
-            if d.offset as usize >= dir_data.len() { continue; }
-            let start = d.offset as usize;
-            let end = start + d.size as usize;
-            if end > dir_data.len() { continue; }
-            
-            let chunk = &dir_data[start..end];
-            let mut ptr = 0;
-            let mut temp: Vec<Vec<u8>> = Vec::new();
-            let mut base = false;
+            each_path(d, dir_data, |full_path_bytes| {
+                let path_str = String::from_utf8_lossy(full_path_bytes).to_string();
 
-            while ptr + 4 <= chunk.len() {
-                let val = LittleEndian::read_u32(&chunk[ptr..ptr+4]);
-                ptr += 4;
-
-                if val == 0 {
-                    base = !base;
-                    if base {
-                        temp.clear();
-                    }
-                    continue;
-                }
-
-                let idx = (val - 1) as usize;
-                
-                // Read String
-                let mut str_len = 0;
-                while ptr + str_len < chunk.len() && chunk[ptr + str_len] != 0 {
-                    str_len += 1;
-                }
-                
-                let s_bytes = if ptr + str_len < chunk.len() {
-                    &chunk[ptr..ptr+str_len]
-                } else {
-                    &[]
-                };
-                
-                // Construct full path content
-                let full_path_bytes = if idx < temp.len() {
-                    let mut p = temp[idx].clone();
-                    p.extend_from_slice(s_bytes);
-                    p
-                } else {
-                    s_bytes.to_vec()
-                };
-                
-                ptr += str_len + 1; // +1 for null
-
-                if base {
-                    temp.push(full_path_bytes);
-                } else {
-                    // File Mode
-                    let path_str = String::from_utf8_lossy(&full_path_bytes).to_string();
-
-                    match hash_algo {
-                        HashAlgorithm::Murmur64A => {
-                             let hash = murmur_hash64a(&full_path_bytes);
-                             if let Some(f) = files.get_mut(&hash) { 
+                match hash_algo {
+                    HashAlgorithm::Murmur64A => {
+                         let hash = murmur_hash64a(full_path_bytes);
+                         if let Some(f) = files.get_mut(&hash) { 
+                             f.path = path_str;
+                         }
+                    },
+                    HashAlgorithm::Fnv1a => {
+                         // FNV1a usually expects lowercase in old GGPK? 
+                         // LibGGPK3 says: "NameHash(utf8Name) ... utf8Name must be lowercased unless it comes from ggpk before patch 3.21.2"
+                         // But wait, older GGPK (FNV) used various casing?
+                         // Actually LibGGPK3 code:
+                         // case 0x07E47507B4A92E53: return FNV1a64Hash(utf8Name);
+                         // AND NameHash(name) calls name.ToLowerInvariant() first if directory hash matches recent Murmur magic.
+                         // Wait, if it is FNV (else branch), it allocates stackalloc byte[name.Length] ... NO, it uses original casing?
+                         
+                         // LibGGPK3 logic:
+                         // If root_hash == MURMUR_MAGIC: lower case it, then hash.
+                         // Else: use original name to hash?
+                         
+                         // Let's look at `NameHash(scoped ReadOnlySpan<char> name)` in Index.cs again.
+                         /*
+                            if (_Directories[0].PathHash == 0xF42A94E69CFF42FEul) { // Murmur
+                                name.ToLowerInvariant(span);
+                                return MurmurHash64A(...);
+                            } else {
+                                return NameHash(utf8... original); -> which uses FNV1a64Hash
+                            }
+                         */
+                         
+                         // So for FNV, we try original casing?
+                         // But my previous code tried all 4 combinations.
+                         // Let's try Original first, then Lower?
+                         // Optimization: Only compute FNV.
+                         
+                         let hash = fnv1a64(full_path_bytes);
+                         if let Some(f) = files.get_mut(&hash) {
+                             f.path = path_str.clone();
+                         } else {
+                             // Fallback to lower?
+                             let lower_bytes = full_path_bytes.to_ascii_lowercase();
+                             let hash_lower = fnv1a64(&lower_bytes);
+                             if let Some(f) = files.get_mut(&hash_lower) {
                                  f.path = path_str;
                              }
-                        },
-                        HashAlgorithm::Fnv1a => {
-                             // FNV1a usually expects lowercase in old GGPK? 
-                             // LibGGPK3 says: "NameHash(utf8Name) ... utf8Name must be lowercased unless it comes from ggpk before patch 3.21.2"
-                             // But wait, older GGPK (FNV) used various casing?
-                             // Actually LibGGPK3 code:
-                             // case 0x07E47507B4A92E53: return FNV1a64Hash(utf8Name);
-                             // AND NameHash(name) calls name.ToLowerInvariant() first if directory hash matches recent Murmur magic.
-                             // Wait, if it is FNV (else branch), it allocates stackalloc byte[name.Length] ... NO, it uses original casing?
-                             
-                             // LibGGPK3 logic:
-                             // If root_hash == MURMUR_MAGIC: lower case it, then hash.
-                             // Else: use original name to hash?
-                             
-                             // Let's look at `NameHash(scoped ReadOnlySpan<char> name)` in Index.cs again.
-                             /*
-                                if (_Directories[0].PathHash == 0xF42A94E69CFF42FEul) { // Murmur
-                                    name.ToLowerInvariant(span);
-                                    return MurmurHash64A(...);
-                                } else {
-                                    return NameHash(utf8... original); -> which uses FNV1a64Hash
-                                }
-                             */
-                             
-                             // So for FNV, we try original casing?
-                             // But my previous code tried all 4 combinations.
-                             // Let's try Original first, then Lower?
-                             // Optimization: Only compute FNV.
-                             
-                             let hash = fnv1a64(&full_path_bytes);
-                             if let Some(f) = files.get_mut(&hash) {
-                                 f.path = path_str.clone();
-                             } else {
-                                 // Fallback to lower?
-                                 let lower_bytes = full_path_bytes.to_ascii_lowercase();
-                                 let hash_lower = fnv1a64(&lower_bytes);
-                                 if let Some(f) = files.get_mut(&hash_lower) {
-                                     f.path = path_str;
-                                 }
-                             }
-                        },
-                        HashAlgorithm::Unknown => {
-                            // Fallback to trying everything (old slow behavior)
-                            let lower_bytes = full_path_bytes.to_ascii_lowercase();
-                            let hash_murmur = murmur_hash64a(&full_path_bytes);
-                            let hash_murmur_lower = murmur_hash64a(&lower_bytes);
-                            let hash_fnv = fnv1a64(&full_path_bytes);
-                            let hash_fnv_lower = fnv1a64(&lower_bytes);
-                            
-                            if let Some(f) = files.get_mut(&hash_murmur) { f.path = path_str; }
-                            else if let Some(f) = files.get_mut(&hash_murmur_lower) { f.path = path_str; }
-                            else if let Some(f) = files.get_mut(&hash_fnv) { f.path = path_str; }
-                            else if let Some(f) = files.get_mut(&hash_fnv_lower) { f.path = path_str; }
-                        }
+                         }
+                    },
+                    HashAlgorithm::Unknown => {
+                        // Fallback to trying everything (old slow behavior)
+                        let lower_bytes = full_path_bytes.to_ascii_lowercase();
+                        let hash_murmur = murmur_hash64a(full_path_bytes);
+                        let hash_murmur_lower = murmur_hash64a(&lower_bytes);
+                        let hash_fnv = fnv1a64(full_path_bytes);
+                        let hash_fnv_lower = fnv1a64(&lower_bytes);
+                        
+                        if let Some(f) = files.get_mut(&hash_murmur) { f.path = path_str; }
+                        else if let Some(f) = files.get_mut(&hash_murmur_lower) { f.path = path_str; }
+                        else if let Some(f) = files.get_mut(&hash_fnv) { f.path = path_str; }
+                        else if let Some(f) = files.get_mut(&hash_fnv_lower) { f.path = path_str; }
                     }
                 }
+            });
+        }
+    }
+}
+
+/// Calls `found` with each file path one directory's data spells out: names built on the prefixes given before them.
+fn each_path(directory: &DirectoryInfo, dir_data: &[u8], mut found: impl FnMut(&[u8])) {
+    let start = directory.offset as usize;
+    let Some(chunk) = start.checked_add(directory.size as usize).and_then(|end| dir_data.get(start..end)) else { return };
+    let mut ptr = 0;
+    let mut prefixes: Vec<Vec<u8>> = Vec::new();
+    let mut base = false;
+    let mut path = Vec::new();
+    while ptr + 4 <= chunk.len() {
+        let val = LittleEndian::read_u32(&chunk[ptr..ptr + 4]) as usize;
+        ptr += 4;
+        if val == 0 {
+            base = !base;
+            if base {
+                prefixes.clear();
             }
+            continue;
+        }
+        let rest = &chunk[ptr..];
+        let (name, used) = match memchr::memchr(0, rest) {
+            Some(end) => (&rest[..end], end + 1),
+            None => (&rest[..0], rest.len()),
+        };
+        ptr += used;
+        path.clear();
+        if let Some(prefix) = prefixes.get(val - 1) {
+            path.extend_from_slice(prefix);
+        }
+        path.extend_from_slice(name);
+        if base {
+            prefixes.push(path.clone());
+        } else {
+            found(&path);
         }
     }
 }
@@ -435,21 +566,28 @@ fn read_bundle_list<R: Read>(reader: &mut R) -> io::Result<Vec<BundleInfo>> {
     Ok(bundles)
 }
 
-fn read_file_list<R: Read>(reader: &mut R) -> io::Result<HashMap<u64, FileInfo>> {
-    let count = read_i32(reader)?;
-    let mut files = HashMap::with_capacity(count.max(0) as usize);
+/// Bytes of one file's entry: its path's hash, then its bundle, offset and size.
+const FILE_ENTRY: usize = 20;
+
+fn read_file_entry(entry: &[u8; FILE_ENTRY]) -> FileInfo {
+    let field = |at: usize| LittleEndian::read_u32(&entry[at..at + 4]);
+    FileInfo { path_hash: LittleEndian::read_u64(&entry[..8]), bundle_index: field(8), file_offset: field(12), file_size: field(16), path: String::new() }
+}
+
+fn read_file_list<R: Read>(reader: &mut R) -> io::Result<FileMap> {
+    let count = read_i32(reader)?.max(0) as usize;
+    let mut files = FileMap::with_capacity_and_hasher(count, Default::default());
+    let mut entry = [0u8; FILE_ENTRY];
     for _ in 0..count {
-        let path_hash = read_u64(reader)?;
-        let bundle_index = read_u32(reader)?;
-        let file_offset = read_u32(reader)?;
-        let file_size = read_u32(reader)?;
-        files.insert(path_hash, FileInfo { path_hash, bundle_index, file_offset, file_size, path: String::new() });
+        reader.read_exact(&mut entry)?;
+        let file = read_file_entry(&entry);
+        files.insert(file.path_hash, file);
     }
     Ok(files)
 }
 
 /// A streamed-texture index is stored as a bundle and holds only the bundle and file lists, with no paths.
-fn read_streamed_index(stored: &[u8]) -> io::Result<(Vec<BundleInfo>, HashMap<u64, FileInfo>)> {
+fn read_streamed_index(stored: &[u8]) -> io::Result<(Vec<BundleInfo>, FileMap)> {
     let mut cursor = Cursor::new(stored);
     let data = crate::bundles::bundle::Bundle::read_header(&mut cursor)?.decompress(&mut cursor)?;
     let mut cursor = Cursor::new(&data[..]);
@@ -487,12 +625,12 @@ impl Index {
     pub fn drop_shader_cache(&mut self) -> usize {
         let before = self.files.len();
         let vulkan = |path: &str| path.get(..18).is_some_and(|p| p.eq_ignore_ascii_case("shadercachevulkan/"));
-        self.hidden = self
+        let hidden = self
             .files
             .extract_if(|_, f| is_shader_cache_path(&f.path))
             .filter(|(_, f)| vulkan(&f.path))
-            .map(|(_, f)| FileInfo { path_hash: murmur_hash64a(f.path.to_ascii_lowercase().as_bytes()), path: String::new(), ..f })
-            .collect();
+            .map(|(_, f)| FileInfo { path_hash: murmur_hash64a(f.path.to_ascii_lowercase().as_bytes()), path: String::new(), ..f });
+        self.hidden.extend(hidden);
         self.hidden.sort_unstable_by_key(|f| f.path_hash);
         self.hidden.shrink_to_fit();
         self.files.shrink_to_fit();
@@ -522,6 +660,63 @@ mod tests {
         assert!(index.files.is_empty());
         let found = crate::bundles::extract::find_file_info_by_path(&index, "ShaderCacheVulkan/59/592693b16c834d6e57d7bc21f68fdbb4").expect("the hidden shader");
         assert_eq!((found.file_offset, found.path.as_str()), (shader.file_offset, ""));
+    }
+
+    #[test]
+    fn a_truncated_file_list_is_an_error() {
+        let mut data = 0i32.to_le_bytes().to_vec();
+        data.extend(2i32.to_le_bytes());
+        data.extend([0u8; FILE_ENTRY]);
+        assert_eq!(Index::read(&data).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    fn directory_data() -> (Vec<DirectoryInfo>, Vec<u8>) {
+        let mut data = Vec::new();
+        let name = |data: &mut Vec<u8>, prefix: u32, text: &str| {
+            data.extend(prefix.to_le_bytes());
+            data.extend(text.as_bytes());
+            data.push(0);
+        };
+        data.extend(0u32.to_le_bytes());
+        name(&mut data, 1, "art/");
+        name(&mut data, 1, "models/");
+        data.extend(0u32.to_le_bytes());
+        name(&mut data, 1, "a.dds");
+        name(&mut data, 2, "b.sm");
+        let first = data.len() as u32;
+        name(&mut data, 1, "shadercachevulkan/59/ab");
+        name(&mut data, 1, "shadercached3d11/59/cd");
+        let directory = |offset, size| DirectoryInfo { path_hash: 0, offset, size, recursive_size: size };
+        (vec![directory(0, first), directory(first, data.len() as u32 - first)], data)
+    }
+
+    #[test]
+    fn files_are_named_from_the_directories_and_shaders_left_out_when_asked() {
+        let (directories, data) = directory_data();
+        let paths = ["art/a.dds", "art/models/b.sm", "shadercachevulkan/59/ab", "shadercached3d11/59/cd"];
+        let mut entries = Vec::new();
+        for (i, key) in paths.iter().map(|p| murmur_hash64a(p.as_bytes())).chain([77]).enumerate() {
+            entries.extend(key.to_le_bytes());
+            [i as u32, 0, 1].iter().for_each(|field| entries.extend(field.to_le_bytes()));
+        }
+        let mut all = Index::default();
+        all.name_files(&entries, &directories, &data, false);
+        for (i, path) in paths.iter().enumerate() {
+            let file = &all.files[&murmur_hash64a(path.as_bytes())];
+            assert_eq!((file.path.as_str(), file.bundle_index), (*path, i as u32));
+        }
+        assert_eq!(all.files[&77].path, "", "a file no directory names is kept");
+
+        let mut without = Index::default();
+        without.name_files(&entries, &directories, &data, true);
+        all.drop_shader_cache();
+        let listed = |index: &Index| {
+            let mut files: Vec<_> = index.files.iter().map(|(key, f)| (*key, f.path.clone(), f.bundle_index)).collect();
+            files.sort();
+            (files, index.hidden.iter().map(|f| (f.path_hash, f.bundle_index)).collect::<Vec<_>>())
+        };
+        assert_eq!(listed(&without), listed(&all));
+        assert_eq!((without.files.len(), without.hidden.len()), (3, 1));
     }
 
     #[test]
