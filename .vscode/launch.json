@@ -188,28 +188,6 @@
             "environment": [{ "name": "RUST_BACKTRACE", "value": "1" }],
             "console": "integratedTerminal",
             "preLaunchTask": "cargo build (debug)"
-        },
-        {
-            "name": "fetch_version: PoE 2 (global)",
-            "type": "debugpy",
-            "request": "launch",
-            "program": "${workspaceFolder}/tools/fetch_version.py",
-            "args": ["--poe2", "--region", "global"],
-            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
-            "cwd": "${workspaceFolder}",
-            "console": "integratedTerminal",
-            "justMyCode": true
-        },
-        {
-            "name": "fetch_index: PoE 2 (global)",
-            "type": "debugpy",
-            "request": "launch",
-            "program": "${workspaceFolder}/tools/fetch_index.py",
-            "args": ["--poe2", "--region", "global"],
-            "python": "${workspaceFolder}/.venv/Scripts/python.exe",
-            "cwd": "${workspaceFolder}",
-            "console": "integratedTerminal",
-            "justMyCode": true
         }
     ],
     "inputs": [

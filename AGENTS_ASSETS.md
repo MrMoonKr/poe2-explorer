@@ -299,20 +299,23 @@ RenderPasses { "passes": ... }     ← 본문이 JSON인 블록
 
 ## 다음 패치에서 다시 세는 방법
 
-`tools/fetch_index.py`로 `assets.json`을 만든 뒤, 확장자별로 셉니다.
+[poe2-downloader-rs](https://github.com/MrMoonKr/poe2-downloader-rs)로 파일 목록을 만든 뒤, 확장자별로 셉니다.
+
+```sh
+poe2-downloader list --shader-cache --textures none > files.tsv
+```
 
 ```python
-import json, collections
-assets = json.load(open(".cache/cdn/poe2/<version>/assets.json", encoding="utf-8"))["assets"]
+import collections
 count, size = collections.Counter(), collections.Counter()
-for a in assets:
-    p = a["path"].lower()
+for line in open("files.tsv", encoding="utf-8"):
+    bytes_, p = line.rstrip("\n").lower().split("\t")
     name = p.rsplit("/", 1)[-1]
     ext = ("shadercache" if p.startswith("shadercache")
            else "dds.header" if name.endswith(".dds.header")
            else name.rsplit(".", 1)[1] if "." in name else "(none)")
     count[ext] += 1
-    size[ext] += a["size"]
+    size[ext] += int(bytes_)
 for ext, n in count.most_common():
     print(f"{ext}\t{n}\t{size[ext] / 1e6:.1f} MB")
 ```

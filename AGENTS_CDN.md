@@ -19,27 +19,25 @@ PC에서 받을 필요가 없는 에셋은 [AGENTS_CDN_USELESS.md](AGENTS_CDN_US
 ```
 
 - 인덱스(`_.index.bin`)에 기록된 번들 이름에는 확장자가 없습니다. URL을 만들 때 `.bundle.bin`을 붙여야 합니다.
-- 버전은 패치 서버에 물어 확인합니다(`tools/fetch_version.py`, `src/patch_server.rs`).
+- 버전은 패치 서버에 물어 확인합니다(`poe2-downloader info`, `src/patch_server.rs`).
   클라이언트 로그의 `Web root:` 줄에서도 확인할 수 있습니다.
 - 받은 번들은 압축된 상태 그대로 저장합니다. 압축은 탐색기가 읽을 때 풉니다(ooz).
 
 ## 받는 순서
 
-```sh
-# 1. 인덱스를 받아 번들 목록을 만든다 (.cache/cdn/poe2/<version>/bundles.json)
-python tools/fetch_index.py --shader-cache --compact
+별도 프로젝트인 [poe2-downloader-rs](https://github.com/MrMoonKr/poe2-downloader-rs)로 받습니다. 그 폴더에서 실행합니다.
 
-# 2. 번들을 설치 폴더 아래 Bundles2/에 받는다
-python tools/download_bundles.py .cache/cdn/poe2/<version>/bundles.json \
-    "D:/SteamLibrary/steamapps/common/PoE2" https://patch-poe2.poecdn.com/<version>/
+```sh
+# 번들을 설치 폴더 아래 Bundles2/에 받는다 (인덱스와 고해상도 텍스처 포함)
+cargo run --release -- bundles --all -o "D:/SteamLibrary/steamapps/common/PoE2"
 ```
 
-- `--shader-cache`를 빼면 셰이더 캐시 번들은 목록에서 빠집니다. 셰이더 캐시는 인덱스 항목의 약 2/3를 차지합니다.
-- `download_bundles.py`는 같은 명령으로 다시 실행하면 이어 받습니다.
-  - 이미 받은 파일은 건너뜁니다.
+- 같은 명령으로 다시 실행하면 이어 받습니다.
+  - 온전히 받은 번들은 건너뜁니다.
   - 받는 중인 파일은 끝날 때까지 `.part`로만 둡니다.
   - 404는 재시도하지 않고 바로 실패로 기록합니다.
-  - 기본값으로 `ShadersAGC`, `ShadersXS`를 제외합니다(`--skip`으로 변경할 수 있음).
+- CDN에 없는 `ShadersAGC`, `ShadersXS`는 항상 제외합니다. 더 뺄 번들은 `--skip "ShadersMetal/*"`처럼 지정합니다.
+- 텍스처 품질은 `--textures high|low|none`으로 고릅니다(기본값 `high`).
 
 ## 1.0.0.5.3 결과 (2026-12-18)
 
@@ -84,10 +82,8 @@ PoE 2 1.0부터 메인 인덱스(`_.index.bin`)에는 텍스처가 `.dds.header`
   따라서 high를 받았다면 low는 필요 없습니다.
 - Steam 폴더를 열 때는 인덱스를 매번 새로 만들기 때문에, 받은 직후 다시 열기만 하면 바로 반영됩니다.
   1.0.0.5.3에서는 로그에 `Added 109886 streamed textures from Bundles2/_.index.high.bin`이 찍혔습니다.
-- `tools/fetch_index.py`는 메인 인덱스만 다룹니다.
-  스트리밍 번들 목록은 `_.index.high.bin`을 받아 ooz로 압축을 풀고, 앞부분의 번들 목록을 읽어 만들면 됩니다.
+- `poe2-downloader`는 메인 인덱스와 `--textures`로 고른 스트리밍 인덱스를 함께 읽습니다.
   번들 목록 형식은 메인 인덱스와 같습니다(`i32` 개수, 각 항목은 `i32` 길이 + 이름 + `u32` 크기).
-  그 목록을 `{"bundles":[{"name","size"}]}` 형식으로 저장해 `download_bundles.py`에 넘깁니다.
 
 설치 폴더의 전체 디스크 사용량은 메인 46 GB와 HighQ 87 GB를 더해 약 133 GB입니다.
 
@@ -98,5 +94,5 @@ PoE 2 1.0부터 메인 인덱스(`_.index.bin`)에는 텍스처가 `.dds.header`
 - 처음에는 동시 연결 제한 때문에 실패한다고 생각했지만, 원인은 404였습니다.
   인덱스에는 모든 플랫폼의 셰이더가 들어 있는데, PC용 CDN에는 콘솔 셰이더가 없습니다.
 - 처음 쓴 스크립트는 404도 5회 재시도하며 매번 대기했습니다. 그래서 파일 하나에 약 30초가 걸려 다운로드가 멈춘 것처럼 보였습니다.
-  지금 스크립트는 404를 바로 실패로 처리합니다.
+  지금 쓰는 `poe2-downloader`는 404를 바로 실패로 처리합니다.
 - 다운로드 중에 `du`로 폴더 크기를 재면, 이름이 바뀌는 `.part` 파일 때문에 에러가 날 수 있습니다. 다운로드 자체에는 영향이 없습니다.

@@ -12,6 +12,6 @@ GET https://patch-poe2.poecdn.com
 
 
 ### 패치 버전은 socket 을 통해 얻어야 한다.  
-### tools/fetch_version.py 사용 가능.  
+### poe2-downloader info 사용 가능. (poe2-downloader-rs 프로젝트)  
 GET https://patch-poe2.poecdn.com/1.0.0.5.3/
 

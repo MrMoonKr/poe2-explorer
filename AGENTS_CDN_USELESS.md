@@ -8,7 +8,7 @@ Windows PC에서는 아래 번들을 받지 않아도 됩니다.
 
 ## 1. CDN에 없음 (404): 받을 수 없음
 
-`tools/download_bundles.py`가 기본값으로 제외합니다(`--skip ShadersAGC ShadersXS`).
+`poe2-downloader`는 이 번들을 항상 제외합니다.
 
 | 최상위 폴더 | 플랫폼 | 번들 수 | 압축 해제 크기 | 번들 이름 |
 |---|---|---|---|---|
@@ -24,7 +24,7 @@ Windows PC에서는 아래 번들을 받지 않아도 됩니다.
 |---|---|---|---|---|
 | `ShadersMetal/` | macOS (Metal) | 766 | 13.5 GB | 6.1 GB |
 
-- 1.0.0.5.3에서는 받았습니다. 받지 않으려면 `--skip ShadersAGC ShadersXS ShadersMetal`을 쓰면 됩니다.
+- 1.0.0.5.3에서는 받았습니다. 받지 않으려면 `poe2-downloader bundles --all --skip "ShadersMetal/*"`을 쓰면 됩니다.
 
 ## 3. 쓰는 렌더러에 따라 필요 없음
 
@@ -38,14 +38,15 @@ Windows PC에서는 아래 번들을 받지 않아도 됩니다.
 
 ## 모든 셰이더 캐시를 빼고 받기
 
-게임 데이터(dat, 텍스처, 메시, 오디오 등)만 필요하면 `tools/fetch_index.py`를 `--shader-cache` 없이 실행합니다.
-그러면 `shadercache*` 에셋과 그 번들이 목록에서 빠집니다. 셰이더 캐시는 인덱스 항목의 약 2/3입니다.
-또는 `--skip`에 `Shaders*` 폴더를 모두 지정해도 됩니다.
+게임 데이터(dat, 텍스처, 메시, 오디오 등)만 필요하면 `poe2-downloader bundles --all --skip "Shaders*"`로 받습니다.
+셰이더 캐시는 인덱스 항목의 약 2/3입니다.
 
 ## 다음 패치에서 다시 확인하는 방법
 
 다운로드가 끝나면 `FAIL 404` 줄을 최상위 폴더별로 셉니다. 1번 목록에 없는 폴더가 나오면 이 문서를 고칩니다.
 
 ```sh
-grep "^FAIL 404" download.log | awk '{print $3}' | cut -d/ -f1 | sort | uniq -c
+grep "^FAIL 404" download.log | awk '{print $3}' | cut -d/ -f6 | sort | uniq -c
 ```
+
+`poe2-downloader`는 실패를 20개까지만 표시하고, 1번의 콘솔 셰이더는 요청하지 않으므로 여기에 나오지 않습니다.
