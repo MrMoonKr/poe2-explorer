@@ -2,7 +2,6 @@
 
 use super::bundle::Bundle;
 use lru::LruCache;
-use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The most bytes of chunks held at once.
@@ -52,9 +51,9 @@ impl ChunkCache {
     }
 
     /// The chunks asked for in order, `None` where one is not held.
-    pub fn chunks(&self, bundle: u32, wanted: RangeInclusive<usize>) -> Vec<Option<Arc<Vec<u8>>>> {
+    pub fn chunks(&self, bundle: u32, wanted: impl IntoIterator<Item = usize>) -> Vec<Option<Arc<Vec<u8>>>> {
         let mut held = self.held();
-        wanted.map(|chunk| held.chunks.get(&(bundle, chunk)).cloned()).collect()
+        wanted.into_iter().map(|chunk| held.chunks.get(&(bundle, chunk)).cloned()).collect()
     }
 
     /// Holds a chunk, letting go of the ones used longest ago when there are too many.

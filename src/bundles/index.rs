@@ -183,8 +183,6 @@ impl Index {
                 index.drop_shader_cache();
             }
         }
-        let populated_count = index.files.values().filter(|f| !f.path.is_empty()).count();
-        println!("Index::read: {}/{} files have paths", populated_count, index.files.len());
         Ok(index)
     }
 

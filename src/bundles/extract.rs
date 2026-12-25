@@ -5,6 +5,7 @@ use super::cdn::CdnBundleLoader;
 use super::index::{BundleInfo, FileInfo, Index, GGPK_LOOSE_FILE_SENTINEL};
 use super::steam::{SteamBundleLoader, LOOSE_FILE_SENTINEL};
 use crate::ggpk::reader::GgpkReader;
+use std::collections::HashMap;
 use std::io::{self, Cursor};
 use std::sync::Arc;
 
@@ -115,7 +116,7 @@ impl<'i> FileByFile<'i> {
 }
 
 /// The chunk size every bundle seen so far uses, for weighing a read before its header is known.
-const USUAL_CHUNK: u64 = 256 * 1024;
+const USUAL_CHUNK: usize = 256 * 1024;
 
 fn bundle_candidates(name: &str) -> [String; 4] {
     [format!("Bundles2/{name}.bundle.bin"), format!("Bundles2/{name}"), format!("{name}.bundle.bin"), name.to_string()]
@@ -137,23 +138,33 @@ pub fn extract_many(paths: &[String], index: &Index, reader: Option<&GgpkReader>
         .into_par_iter()
         .flat_map_iter(|(bundle, wanted)| {
             let loose = matches!(bundle, GGPK_LOOSE_FILE_SENTINEL | LOOSE_FILE_SENTINEL);
-            // A few small files cost less read on their own than the whole bundle does.
+            // Files that lie in a small part of the bundle cost less read from there than the whole bundle does.
             let apart = !loose && index.bundles.get(bundle as usize).is_some_and(|b| {
-                let touched: u64 = wanted.iter().filter_map(|&i| infos[i]).map(|info| u64::from(info.file_size) + USUAL_CHUNK).sum();
-                touched < u64::from(b.uncompressed_size) / 2
+                let touched = shared_chunks(wanted.iter().filter_map(|&i| infos[i]), USUAL_CHUNK).len() * USUAL_CHUNK;
+                touched < b.uncompressed_size as usize / 2
             });
             let unpacked = match loose || apart {
                 true => None,
                 false if few => decompress_bundle_parallel(bundle, index, reader, steam_loader),
                 false => decompress_bundle(bundle, index, reader, steam_loader),
             };
+            let mut together = match index.bundles.get(bundle as usize).filter(|_| apart) {
+                Some(info) => {
+                    let files: Vec<&FileInfo> = wanted.iter().filter_map(|&i| infos[i]).collect();
+                    read_together(index, bundle, &files, || open_bundle(info, reader, steam_loader))
+                }
+                None => Vec::new(),
+            }
+            .into_iter();
             wanted
                 .into_iter()
                 .filter_map(|i| {
+                    let part = together.next().flatten();
                     let info = infos[i]?;
                     let data = match &unpacked {
                         Some(unpacked) => slice_file(unpacked, info)?.to_vec(),
                         None if loose => read_file(info, index, reader, steam_loader, None).ok()?,
+                        None if part.is_some() => part?,
                         None if apart => extract_bundle_file_sync(info, index, reader, steam_loader).or_else(|| reader.and_then(|r| read_ggpk_record(r, &info.path)))?,
                         None => reader.and_then(|r| read_ggpk_record(r, &info.path))?,
                     };
@@ -180,47 +191,108 @@ fn open_bundle<'a>(bundle: &BundleInfo, reader: Option<&'a GgpkReader>, steam_lo
 /// A file larger than this is read past the chunk cache, which it would empty of everything else.
 const MOST_CACHED_FILE: usize = 16 << 20;
 
-/// One file out of its bundle, reading only the chunks that hold it and are not held already; `open` gives the compressed bundle when it is needed.
-fn read_from_bundle<'a>(index: &Index, file_info: &FileInfo, mut open: impl FnMut() -> Option<Box<dyn ReadSeek + 'a>>) -> io::Result<Vec<u8>> {
-    let (bundle, start, len) = (file_info.bundle_index, file_info.file_offset as usize, file_info.file_size as usize);
-    let mut opened = None;
-    let mut raw = |opened: &mut Option<Box<dyn ReadSeek + 'a>>| match opened.take().or_else(&mut open) {
-        Some(raw) => Ok(raw),
-        None => Err(io::Error::new(io::ErrorKind::NotFound, "no source holds the bundle")),
-    };
-    let header = match index.chunks.header(bundle) {
-        Some(header) => header,
-        None => {
-            let mut source = raw(&mut opened)?;
-            let header = Arc::new(Bundle::read_header(&mut source)?);
-            index.chunks.keep_header(bundle, header.clone());
-            opened = Some(source);
-            header
-        }
-    };
-    let (size, chunk) = (header.uncompressed_size as usize, header.chunk_size as usize);
-    if len == 0 || len > MOST_CACHED_FILE || chunk == 0 || start + len > size {
-        return header.decompress_range(raw(&mut opened)?, start, len);
+/// A compressed bundle opened the first time something has to be read from it, and only once.
+struct Source<'a, F> {
+    open: F,
+    opened: Option<Box<dyn ReadSeek + 'a>>,
+}
+
+impl<'a, F: FnMut() -> Option<Box<dyn ReadSeek + 'a>>> Source<'a, F> {
+    fn new(open: F) -> Self {
+        Self { open, opened: None }
     }
 
-    let (first, last) = (start / chunk, (start + len - 1) / chunk);
-    let mut chunks = index.chunks.chunks(bundle, first..=last);
-    if let Some(from) = chunks.iter().position(Option::is_none) {
-        let to = chunks.iter().rposition(Option::is_none).unwrap_or(from);
-        let at = (first + from) * chunk;
-        let read = header.decompress_range(raw(&mut opened)?, at, size.min((first + to + 1) * chunk) - at)?;
-        for (i, data) in read.chunks(chunk).enumerate() {
-            let data = Arc::new(data.to_vec());
-            index.chunks.keep_chunk(bundle, first + from + i, data.clone());
-            chunks[from + i] = Some(data);
+    fn raw(&mut self) -> io::Result<&mut Box<dyn ReadSeek + 'a>> {
+        if self.opened.is_none() {
+            self.opened = (self.open)();
         }
+        self.opened.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no source holds the bundle"))
     }
+
+    fn header(&mut self, index: &Index, bundle: u32) -> io::Result<Arc<Bundle>> {
+        if let Some(header) = index.chunks.header(bundle) {
+            return Ok(header);
+        }
+        let header = Arc::new(Bundle::read_header(self.raw()?)?);
+        index.chunks.keep_header(bundle, header.clone());
+        Ok(header)
+    }
+
+    /// The chunks of `wanted`, which runs upward, each run that is not held already decompressed in one go; `keep` holds those for the next read.
+    fn chunks(&mut self, index: &Index, bundle: u32, header: &Bundle, wanted: &[usize], keep: bool) -> io::Result<HashMap<usize, Arc<Vec<u8>>>> {
+        let (size, chunk) = (header.uncompressed_size as usize, header.chunk_size as usize);
+        let held = index.chunks.chunks(bundle, wanted.iter().copied());
+        let missing: Vec<usize> = wanted.iter().zip(&held).filter(|(_, held)| held.is_none()).map(|(&at, _)| at).collect();
+        let mut found: HashMap<usize, Arc<Vec<u8>>> = wanted.iter().zip(held).filter_map(|(&at, held)| Some((at, held?))).collect();
+        for run in missing.chunk_by(|a, b| a + 1 == *b) {
+            let at = run[0] * chunk;
+            let read = header.decompress_range(self.raw()?, at, size.min((run[run.len() - 1] + 1) * chunk) - at)?;
+            for (&at, data) in run.iter().zip(read.chunks(chunk)) {
+                let data = Arc::new(data.to_vec());
+                if keep {
+                    index.chunks.keep_chunk(bundle, at, data.clone());
+                }
+                found.insert(at, data);
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The chunks a file lies in, when they are `chunk` bytes long.
+fn chunks_of(file: &FileInfo, chunk: usize) -> std::ops::Range<usize> {
+    let (start, len) = (file.file_offset as usize, file.file_size as usize);
+    match len {
+        0 => 0..0,
+        _ => start / chunk..(start + len - 1) / chunk + 1,
+    }
+}
+
+/// The chunks any of the files lie in, once each and upward.
+fn shared_chunks<'f>(files: impl Iterator<Item = &'f FileInfo>, chunk: usize) -> Vec<usize> {
+    let mut wanted: Vec<usize> = files.flat_map(|file| chunks_of(file, chunk)).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    wanted
+}
+
+/// A file out of the chunks it lies in.
+fn join_chunks(file: &FileInfo, chunk: usize, chunks: &HashMap<usize, Arc<Vec<u8>>>) -> Option<Vec<u8>> {
+    let (start, len) = (file.file_offset as usize, file.file_size as usize);
     let mut out = Vec::with_capacity(len);
-    for (i, data) in chunks.iter().flatten().enumerate() {
-        let at = (first + i) * chunk;
-        out.extend_from_slice(&data[start.saturating_sub(at)..(start + len - at).min(data.len())]);
+    for i in chunks_of(file, chunk) {
+        let (data, at) = (chunks.get(&i)?, i * chunk);
+        out.extend_from_slice(data.get(start.saturating_sub(at)..(start + len - at).min(data.len()))?);
     }
-    Ok(out)
+    Some(out)
+}
+
+/// One file out of its bundle, reading only the chunks that hold it and are not held already; `open` gives the compressed bundle when it is needed.
+fn read_from_bundle<'a>(index: &Index, file: &FileInfo, open: impl FnMut() -> Option<Box<dyn ReadSeek + 'a>>) -> io::Result<Vec<u8>> {
+    let (start, len) = (file.file_offset as usize, file.file_size as usize);
+    let mut source = Source::new(open);
+    let header = source.header(index, file.bundle_index)?;
+    let chunk = header.chunk_size as usize;
+    if len == 0 || len > MOST_CACHED_FILE || chunk == 0 || start + len > header.uncompressed_size as usize {
+        return header.decompress_range(source.raw()?, start, len);
+    }
+    let wanted: Vec<usize> = chunks_of(file, chunk).collect();
+    let chunks = source.chunks(index, file.bundle_index, &header, &wanted, true)?;
+    join_chunks(file, chunk, &chunks).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "File past the bundle's chunks"))
+}
+
+/// Several files of one bundle, each chunk they share decompressed once; `None` for one that cannot be read this way.
+fn read_together<'a>(index: &Index, bundle: u32, files: &[&FileInfo], open: impl FnMut() -> Option<Box<dyn ReadSeek + 'a>>) -> Vec<Option<Vec<u8>>> {
+    let mut source = Source::new(open);
+    let read = |source: &mut Source<'a, _>| -> Option<Vec<Option<Vec<u8>>>> {
+        let header = source.header(index, bundle).ok()?;
+        let chunk = Some(header.chunk_size as usize).filter(|&chunk| chunk > 0)?;
+        let inside = |file: &FileInfo| u64::from(file.file_offset) + u64::from(file.file_size) <= u64::from(header.uncompressed_size);
+        let wanted = shared_chunks(files.iter().copied().filter(|file| inside(file)), chunk);
+        let chunks = source.chunks(index, bundle, &header, &wanted, wanted.len() * chunk <= MOST_CACHED_FILE).ok()?;
+        Some(files.iter().map(|file| join_chunks(file, chunk, &chunks).filter(|_| inside(file))).collect())
+    };
+    read(&mut source).unwrap_or_else(|| vec![None; files.len()])
 }
 
 /// Decompresses a whole bundle (the raw payload for `bundle_index`) on the calling thread, for callers that share many bundles out.
@@ -388,6 +460,50 @@ mod tests {
         assert_eq!(find_file_info_by_path(&index, "art/models/OLD.sm").map(|f| f.file_offset), Some(5));
         assert!(find_file_info_by_path(&index, "art/models/older.sm").is_none());
         assert!(find_file_info_by_path(&index, "").is_none());
+    }
+
+    /// Files close together share chunks, which count once however many lie in them; an empty file takes none.
+    #[test]
+    fn chunks_shared_by_files_count_once() {
+        let file = |file_offset: usize, file_size: usize| FileInfo { path_hash: 0, bundle_index: 0, file_offset: file_offset as u32, file_size: file_size as u32, path: String::new() };
+        let small: Vec<FileInfo> = (0..64).rev().map(|i| file(i * 1024, 1024)).collect();
+        assert_eq!(shared_chunks(small.iter(), USUAL_CHUNK), [0]);
+        let spread = [file(9 * 100, 50), file(250, 100), file(50, 100), file(500, 0), file(300, 100)];
+        assert_eq!(shared_chunks(spread.iter(), 100), [0, 1, 2, 3, 9]);
+        let chunks: HashMap<usize, Arc<Vec<u8>>> = (0..4).map(|i| (i, Arc::new((0..100).map(|k| (i * 100 + k) as u8).collect()))).collect();
+        assert_eq!(join_chunks(&spread[1], 100, &chunks), Some((250..350).map(|k| k as u8).collect()));
+        assert_eq!(join_chunks(&spread[3], 100, &chunks), Some(Vec::new()));
+        assert_eq!(join_chunks(&spread[0], 100, &chunks), None);
+    }
+
+    /// Needs an install configured in the app settings.
+    #[test]
+    #[ignore]
+    fn files_read_together_have_the_bytes_of_the_whole_bundle() {
+        let (reader, steam, index) = crate::parsers::real_install();
+        let (reader, steam) = (reader.as_ref(), steam.as_ref());
+        let mut by_bundle: HashMap<u32, Vec<&FileInfo>> = HashMap::new();
+        for file in index.files.values().filter(|f| !f.path.is_empty() && (f.bundle_index as usize) < index.bundles.len()) {
+            by_bundle.entry(file.bundle_index).or_default().push(file);
+        }
+        let mut bundles: Vec<(u32, Vec<&FileInfo>)> = by_bundle.into_iter().filter(|(b, files)| files.len() > 100 && index.bundles[*b as usize].uncompressed_size > 8 << 20).collect();
+        bundles.sort_unstable_by_key(|(bundle, _)| *bundle);
+        let mut checked = 0;
+        for (bundle, files) in bundles.iter_mut().step_by(400) {
+            files.sort_unstable_by_key(|f| (f.file_offset, f.path_hash));
+            // Neighbours, a gap, then every tenth, out of order.
+            let picked: Vec<&FileInfo> = files[..20].iter().chain(files[40..].iter().step_by(10).take(20)).rev().copied().collect();
+            let Some(whole) = decompress_bundle(*bundle, &index, reader, steam) else { continue };
+            // Twice: the second time from the chunks the first one held.
+            for _ in 0..2 {
+                let read = read_together(&index, *bundle, &picked, || open_bundle(&index.bundles[*bundle as usize], reader, steam));
+                for (file, read) in picked.iter().zip(read) {
+                    assert_eq!(read.as_deref(), slice_file(&whole, file), "{}", file.path);
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 200, "only {checked} files could be read");
     }
 
     /// Needs an install configured in the app settings.
