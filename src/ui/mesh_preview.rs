@@ -25,9 +25,9 @@ pub type Materials = HashMap<String, Option<Arc<Material>>>;
 
 /// A material as the preview draws it.
 pub struct Material {
-    pub colour: Option<MeshTexture>,
+    pub colour: Option<Arc<MeshTexture>>,
     /// The map the lit picture reads surface detail from, and how its channels are packed.
-    pub surface: Option<(MeshTexture, SurfaceMap)>,
+    pub surface: Option<(Arc<MeshTexture>, SurfaceMap)>,
     pub glow: Option<GlowMap>,
     /// How the lit picture reads the colour and surface maps.
     pub shading: crate::ui::material_viewer::Shading,
@@ -35,10 +35,17 @@ pub struct Material {
     pub hidden: bool,
 }
 
+impl Material {
+    pub fn textures(&self) -> impl Iterator<Item = &Arc<MeshTexture>> {
+        let glow = self.glow.as_ref();
+        [self.colour.as_ref(), self.surface.as_ref().map(|(map, _)| map), glow.map(|g| &g.texture), glow.and_then(|g| g.mask.as_ref())].into_iter().flatten()
+    }
+}
+
 /// What a material adds after lighting: its texture, the texture whose red masks it, and its colour times its intensity.
 pub struct GlowMap {
-    pub texture: MeshTexture,
-    pub mask: Option<MeshTexture>,
+    pub texture: Arc<MeshTexture>,
+    pub mask: Option<Arc<MeshTexture>>,
     pub colour: [f32; 3],
 }
 
@@ -68,6 +75,10 @@ impl MeshTexture {
     pub fn solid(mut self) -> Self {
         self.cut_out = false;
         self
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.levels.iter().map(|level| level.pixels.len() * 4).sum()
     }
 
     /// The level for a triangle that spends `share` of the texture's area on each pixel it fills.
@@ -460,16 +471,22 @@ pub struct Decal {
     pub lit: bool,
 }
 
+/// Asks for a material or texture the view shows, whether it is decoded or not: what a view stops asking for may be let go.
+fn ask(wanted: &mut Vec<String>, name: &str) {
+    if wanted.last().is_none_or(|last| last != name) {
+        wanted.push(name.to_string());
+    }
+}
+
 /// The card's runs of decals, one a material and blend, `gpu::DECAL` floats a decal.
 fn decal_draws(decals: &[Decal], textured: bool, materials: &Materials, wanted: &mut Vec<String>) -> Vec<gpu::DecalDraw> {
     let mut draws: Vec<gpu::DecalDraw> = Vec::new();
     for decal in decals {
-        let Some(material) = materials.get(&decal.material).cloned().flatten().filter(|_| textured) else {
-            if textured && !materials.contains_key(&decal.material) && !wanted.contains(&decal.material) {
-                wanted.push(decal.material.clone());
-            }
+        if !textured {
             continue;
-        };
+        }
+        ask(wanted, &decal.material);
+        let Some(material) = materials.get(&decal.material).cloned().flatten() else { continue };
         let at = match draws.iter().position(|d| Arc::ptr_eq(&d.material, &material) && d.multiply == decal.multiply) {
             Some(at) => at,
             None => {
@@ -488,19 +505,12 @@ pub struct Placed<'a> {
     pub at: &'a [crate::parsers::model::pose::Mat4],
 }
 
-/// The card's draws of every shape of a model drawn beside the one shown, asking for the materials not yet read.
+/// The card's draws of every shape of a model drawn beside the one shown, asking for their materials.
 fn extra_draws(mesh: &MeshData, textured: bool, lit: bool, dark: bool, materials: &Materials, wanted: &mut Vec<String>) -> Vec<gpu::Draw> {
     let material = |i: usize, wanted: &mut Vec<String>| {
         let name = mesh.materials.get(i)?.as_ref().filter(|_| textured)?;
-        match materials.get(name) {
-            Some(known) => known.clone(),
-            None => {
-                if !wanted.contains(name) {
-                    wanted.push(name.clone());
-                }
-                None
-            }
-        }
+        ask(wanted, name);
+        materials.get(name).cloned().flatten()
     };
     if mesh.shapes.is_empty() {
         let (tint, darkest) = surface_tint(false, lit, shape_color(0, dark));
@@ -1432,7 +1442,6 @@ pub fn install_wgpu(state: &eframe::egui_wgpu::RenderState, ctx: &egui::Context)
 pub struct MeshPreview;
 
 impl MeshPreview {
-    /// Materials that are not in `materials` yet are pushed to `wanted`.
     /// Whether the picture is drawn by the graphics card, the only way effects are drawn.
     pub fn draws_on_card(ctx: &egui::Context, state: &MeshPreviewState) -> bool {
         state.gpu && gpu::problem(ctx).is_none()
@@ -1481,15 +1490,8 @@ impl MeshPreview {
                 let look = &shown.looks[look_at];
                 let mut load = |path: Option<&String>| {
                     let path = path?;
-                    match materials.get(path) {
-                        Some(known) => known.clone(),
-                        None => {
-                            if !wanted.contains(path) {
-                                wanted.push(path.clone());
-                            }
-                            None
-                        }
-                    }
+                    ask(wanted, path);
+                    materials.get(path).cloned().flatten()
                 };
                 let textures = look.layers.iter().map(|layer| load(layer.texture.as_ref())).collect();
                 let shader_textures = look.shader.iter().flat_map(|s| s.0.textures.iter()).map(|t| load(t.path.as_ref())).collect();
@@ -1524,6 +1526,7 @@ impl MeshPreview {
         Self::show_all(ui, id, mesh, None, placed, effects, room, state, materials, wanted);
     }
 
+    /// Every material and texture drawn is pushed to `wanted`, decoded or not.
     #[allow(clippy::too_many_arguments)]
     fn show_all(ui: &mut egui::Ui, id: u64, mesh: &MeshData, motion: Option<&Motion>, placed: &[Placed], effects: Option<&crate::ui::effects::Shown>, room: &Room, state: &mut MeshPreviewState, materials: &Materials, wanted: &mut Vec<String>) {
         let dark = ui.visuals().dark_mode;
@@ -1689,13 +1692,8 @@ impl MeshPreview {
             .iter()
             .map(|material| {
                 let material = material.as_ref().filter(|_| state.textured)?;
-                match materials.get(material) {
-                    Some(known) => known.as_deref(),
-                    None => {
-                        wanted.push(material.clone());
-                        None
-                    }
-                }
+                ask(wanted, material);
+                materials.get(material).and_then(Option::as_deref)
             })
             .collect();
         let hidden = |tri: usize| shape_materials.get(shape_of(tri)).copied().flatten().is_some_and(|m| m.hidden);
@@ -2101,6 +2099,31 @@ fn player_ball(ui: &egui::Ui, painter: &egui::Painter, cam: &Camera, spot: gpu::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache lets go of what a view does not ask for, so what is decoded is asked for as much as what is not.
+    #[test]
+    fn everything_drawn_is_asked_for_whether_decoded_or_not() {
+        let known = Arc::new(Material { colour: None, surface: None, glow: None, shading: Default::default(), hidden: false });
+        let materials: Materials = [("known".to_string(), Some(known)), ("unreadable".to_string(), None)].into();
+        let names = ["known", "unreadable", "missing"];
+        let mut mesh = span([-1.0; 3], [1.0; 3]);
+        mesh.materials = names.iter().map(|name| Some(name.to_string())).collect();
+        mesh.shapes = names.iter().map(|name| (name.to_string(), 0, 0)).collect();
+        let mut wanted = Vec::new();
+        extra_draws(&mesh, true, true, true, &materials, &mut wanted);
+        assert_eq!(wanted, names);
+        let to_world = crate::parsers::model::pose::IDENTITY;
+        let decals: Vec<Decal> = names.iter().map(|name| Decal { material: name.to_string(), to_world, uv: [0.0, 0.0, 1.0, 1.0], multiply: false, lit: false }).collect();
+        wanted.clear();
+        assert_eq!(decal_draws(&decals, true, &materials, &mut wanted).len(), 1);
+        assert_eq!(wanted, names);
+        // The picture itself, through the view a mesh page shows.
+        let ctx = egui::Context::default();
+        wanted.clear();
+        let _ = crate::ui::run_ui(&ctx, egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(640.0, 480.0))), ..Default::default() }, |ui| MeshPreview::show(ui, 1, &mesh, &mut MeshPreviewState { shared: true, textured: true, ..Default::default() }, &materials, &mut wanted));
+        wanted.dedup();
+        assert!(names.iter().all(|name| wanted.iter().any(|w| w == name)), "{wanted:?}");
+    }
 
     /// The ball shows the light's hue at full strength: a warm key stays warm, a blue light blue, however bright either is.
     #[test]

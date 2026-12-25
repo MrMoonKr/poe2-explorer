@@ -219,6 +219,111 @@ pub(crate) fn with_ini_section(text: &str, name: &str, lines: &[(String, String)
 }
 
 
+/// How much each cache keeps of what has been read. The numbers are the `[cache]` section of `config.ini`, which holds
+/// them from one run to the next and can be edited there or in the settings window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheLimit {
+    Chunks,
+    Files,
+    Materials,
+    GpuMaterials,
+    Parsed,
+    Images,
+    Models,
+    Scenes,
+    AreaLights,
+}
+
+/// What a limit is called in the file and on screen, and the numbers it takes.
+pub struct CacheLimitInfo {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub about: &'static str,
+    /// Counted in megabytes rather than in things.
+    pub megabytes: bool,
+    pub default: u32,
+    pub range: std::ops::RangeInclusive<u32>,
+}
+
+const CACHE_SECTION: &str = "cache";
+
+impl CacheLimit {
+    pub const ALL: [Self; 9] = [Self::Chunks, Self::Files, Self::Materials, Self::GpuMaterials, Self::Parsed, Self::Images, Self::Models, Self::Scenes, Self::AreaLights];
+
+    pub fn info(self) -> CacheLimitInfo {
+        let info = |key, label, about, megabytes, default, range| CacheLimitInfo { key, label, about, megabytes, default, range };
+        match self {
+            Self::Chunks => info("bundle_chunks_mb", "Bundle chunks", "Decompressed parts of bundles, so files that lie together are read once.", true, 128, 16..=8192),
+            Self::Files => info("file_bytes_mb", "File bytes", "The bytes of opened files.", true, 96, 16..=8192),
+            Self::Materials => info("materials_mb", "3D textures in memory", "Decoded textures of the 3D views, one the materials share counted once. Those in view are always kept.", true, 512, 64..=32768),
+            Self::GpuMaterials => info("gpu_materials_mb", "3D textures on the graphics card", "Those in view are always kept.", true, 512, 64..=32768),
+            Self::Parsed => info("parsed_files", "Parsed files", "Models, graphs, tables of text and other files as their viewers read them.", false, 32, 1..=2000),
+            Self::Images => info("image_textures", "Images", "Pictures opened in the image viewer.", false, 16, 1..=512),
+            Self::Models => info("assembled_models", "Assembled models", "Monsters, characters and objects put together from their parts.", false, 6, 1..=64),
+            Self::Scenes => info("scenes", "Hideouts and levels", "Whole places built in 3D, each of which can take gigabytes.", false, 2, 1..=16),
+            Self::AreaLights => info("area_lights", "Area lights", "The environments models are lit by.", false, 6, 1..=64),
+        }
+    }
+
+    /// The limits in use, first read from `config.ini`; tests keep to the defaults whatever that file says.
+    fn all() -> &'static [std::sync::atomic::AtomicU32; Self::ALL.len()] {
+        static LIMITS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; CacheLimit::ALL.len()]> = std::sync::OnceLock::new();
+        LIMITS.get_or_init(|| {
+            let saved = if cfg!(test) { None } else { config_path().and_then(|path| read_config_section(&path, CACHE_SECTION)) };
+            Self::from_ini(&saved.unwrap_or_default()).map(std::sync::atomic::AtomicU32::new)
+        })
+    }
+
+    /// Each limit from INI lines: its default when it is missing or no number, and its nearest allowed number when out of range.
+    fn from_ini(lines: &[(String, String)]) -> [u32; Self::ALL.len()] {
+        Self::ALL.map(|limit| {
+            let info = limit.info();
+            let saved = lines.iter().find(|(key, _)| key == info.key).and_then(|(_, value)| value.parse::<u64>().ok());
+            saved.map_or(info.default, |value| value.clamp(u64::from(*info.range.start()), u64::from(*info.range.end())) as u32)
+        })
+    }
+
+    /// The limit in its own unit.
+    pub fn get(self) -> u32 {
+        Self::all()[self as usize].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The limit as a count.
+    pub fn count(self) -> usize {
+        self.get() as usize
+    }
+
+    /// A limit in megabytes, in bytes.
+    pub fn bytes(self) -> usize {
+        self.count() << 20
+    }
+
+    /// Changes the limit for every cache from now on; `save` keeps it for the next run.
+    pub fn set(self, value: u32) {
+        let range = self.info().range;
+        Self::all()[self as usize].store(value.clamp(*range.start(), *range.end()), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn save() {
+        if let Some(path) = config_path() {
+            Self::save_to(&path);
+        }
+    }
+
+    fn save_to(path: &std::path::Path) {
+        let lines = Self::ALL.map(|limit| (limit.info().key.to_string(), limit.get().to_string())).to_vec();
+        write_config_sections(path, &[(CACHE_SECTION, lines)]);
+    }
+
+    /// Writes the limits out when the file does not name them all, so they are there to be edited.
+    pub fn save_missing() {
+        let saved = config_path().and_then(|path| read_config_section(&path, CACHE_SECTION)).unwrap_or_default();
+        if Self::ALL.iter().any(|limit| !saved.iter().any(|(key, _)| key == limit.info().key)) {
+            Self::save();
+        }
+    }
+}
+
 impl AppSettings {
     pub fn patch_version(&self, game: Game) -> &str {
         match game {
@@ -613,6 +718,25 @@ mod config_ini_tests {
         assert_eq!(beside_the_programs(&release.join("deps")), release);
         assert_eq!(beside_the_programs(&release), release);
         assert_eq!(config_path().unwrap().parent().unwrap().file_name().unwrap(), std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().file_name().unwrap());
+    }
+
+    #[test]
+    fn cache_limits_are_read_from_and_written_to_their_section() {
+        use super::{read_config_section, CacheLimit};
+        let line = |key: &str, value: &str| (key.to_string(), value.to_string());
+        let read = CacheLimit::from_ini(&[line("materials_mb", "2048"), line("parsed_files", "many"), line("scenes", "0"), line("bundle_chunks_mb", "99999999999")]);
+        let of = |limit: CacheLimit| read[limit as usize];
+        assert_eq!([of(CacheLimit::Materials), of(CacheLimit::Parsed), of(CacheLimit::Scenes), of(CacheLimit::Chunks), of(CacheLimit::Files)], [2048, 32, 1, 8192, 96]);
+        assert!(CacheLimit::ALL.iter().enumerate().all(|(i, limit)| *limit as usize == i && limit.info().range.contains(&limit.info().default)));
+
+        let file = std::env::temp_dir().join(format!("ggpk_limits_{}.ini", std::process::id()));
+        std::fs::write(&file, "[view]\nbloom = false\n").unwrap();
+        CacheLimit::save_to(&file);
+        // The app's own settings, saved after, leave the section as it is.
+        AppSettings::default().save_to(&file);
+        assert_eq!(CacheLimit::from_ini(&read_config_section(&file, "cache").unwrap()), CacheLimit::ALL.map(CacheLimit::get));
+        assert_eq!(read_config_section(&file, "view").unwrap().len(), 1);
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// An INI file's section is read and written without disturbing the rest of the file.

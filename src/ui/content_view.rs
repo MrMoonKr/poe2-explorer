@@ -1,4 +1,6 @@
 use eframe::egui;
+use crate::settings::CacheLimit;
+use crate::ui::kept::{Background, Batch, Most, SharedTextures};
 use crate::bundles::extract::{decompress_bundle_parallel, dds_path_candidates, extract_bundle_file_sync, find_file_info_by_path, resolve_texture_path};
 use crate::skill_tree::{build_atlas_skill_graph_db, build_skill_graph_db, collect_needed_texture_paths};
 use crate::ggpk::reader::GgpkReader;
@@ -19,8 +21,6 @@ use std::collections::BTreeMap;
 // each); without eviction the GPU driver eventually spills to system memory and
 // every repaint — including window drags — stalls. Dropping a TextureHandle
 // frees the VRAM, so we keep a small most-recently-used set.
-const MAX_CACHED_TEXTURES: usize = 16;
-const MAX_RAW_CACHE_BYTES: usize = 96 * 1024 * 1024; // raw file bytes in system RAM
 
 struct ImageViewState {
     zoom: f32,
@@ -66,6 +66,10 @@ pub struct ContentView {
     thumbs: Background<egui::ColorImage, egui::TextureHandle>,
     /// What each material gives the 3D preview, by material path.
     mesh_textures: Background<crate::ui::mesh_preview::Material, std::sync::Arc<crate::ui::mesh_preview::Material>>,
+    /// The textures those materials hold, so two that read the same one share it.
+    shared_textures: SharedTextures,
+    /// The files whose parsed forms are kept, the one shown last newest.
+    opened: lru::LruCache<u64, ()>,
     /// Drawable geometry per model file; `None` when the file has no vertices.
     mesh_cache: HashMap<u64, Option<std::sync::Arc<crate::ui::mesh_preview::MeshData>>>,
     mesh_view_state: HashMap<u64, crate::ui::mesh_preview::MeshPreviewState>,
@@ -131,7 +135,6 @@ pub struct ContentView {
     folder_children_cache: HashMap<String, Vec<(String, String, Vec<u64>)>>,
     folder_cache_index_size: usize,
 
-    pub parsed_content_cache: HashMap<u64, crate::parsers::ParsedContent>,
     /// Parsed `.ast/.fmt/.tgm/.smd` files plus their display summary.
     pub model_cache: HashMap<u64, (std::sync::Arc<crate::parsers::model::ModelFile>, serde_json::Value)>,
 
@@ -206,8 +209,10 @@ impl Default for ContentView {
             room_cache: HashMap::new(),
             room_viewer_state: HashMap::new(),
             structured_json: HashMap::new(),
-            thumbs: Background::new(96),
-            mesh_textures: Background::new(256),
+            thumbs: Background::new(Most::Count(96)),
+            mesh_textures: Background::new(Most::Bytes(CacheLimit::Materials)),
+            shared_textures: SharedTextures::default(),
+            opened: lru::LruCache::unbounded(),
             mesh_cache: HashMap::new(),
             mesh_view_state: HashMap::new(),
             skinned_mesh_cache: HashMap::new(),
@@ -219,7 +224,7 @@ impl Default for ContentView {
             monsters: Default::default(),
             characters: Default::default(),
             character_env: Default::default(),
-            area_lights: lru::LruCache::new(std::num::NonZeroUsize::new(6).unwrap()),
+            area_lights: lru::LruCache::unbounded(),
             animation_state: HashMap::new(),
             object_inspector: std::collections::HashSet::new(),
             model_summary_view: std::collections::HashSet::new(),
@@ -248,7 +253,6 @@ impl Default for ContentView {
             fxgraph_viewer_state: HashMap::new(),
             folder_children_cache: HashMap::new(),
             folder_cache_index_size: 0,
-            parsed_content_cache: HashMap::new(),
             model_cache: HashMap::new(),
 
             bank_info_cache: HashMap::new(),
@@ -317,11 +321,11 @@ impl ContentView {
     }
 
     /// Insert a decoded texture, evicting the least-recently-used one(s) so the
-    /// GPU texture set stays bounded (see `MAX_CACHED_TEXTURES`).
+    /// GPU texture set stays bounded (see `CacheLimit::Images`).
     fn insert_texture(&mut self, hash: u64, texture: egui::TextureHandle) {
         self.texture_cache.insert(hash, texture);
         self.touch_texture(hash);
-        while self.texture_lru.len() > MAX_CACHED_TEXTURES {
+        while self.texture_lru.len() > CacheLimit::Images.count() {
             let evicted = self.texture_lru.remove(0);
             // Dropping the TextureHandle releases the VRAM on the next frame.
             self.texture_cache.remove(&evicted);
@@ -337,6 +341,38 @@ impl ContentView {
         self.texture_lru.push(hash);
     }
 
+    /// Notes that a file is shown, letting go of what was parsed of the files shown longest ago, past the limit.
+    fn show_opened(&mut self, hash: u64) {
+        self.opened.put(hash, ());
+        while self.opened.len() > CacheLimit::Parsed.count() {
+            let Some((old, ())) = self.opened.pop_lru() else { break };
+            self.forget_parsed(old);
+        }
+    }
+
+    /// Lets go of every parsed form of a file and of its bytes, which would otherwise keep it from being read again.
+    /// How its view was left is kept.
+    fn forget_parsed(&mut self, hash: u64) {
+        self.csd_cache.remove(&hash);
+        self.json_cache.remove(&hash);
+        self.text_cache.remove(&hash);
+        self.object_cache.remove(&hash);
+        self.curve_cache.remove(&hash);
+        self.level_cache.remove(&hash);
+        self.room_cache.remove(&hash);
+        self.structured_json.remove(&hash);
+        self.mesh_cache.remove(&hash);
+        self.skinned_mesh_cache.remove(&hash);
+        self.psg_cache.remove(&hash);
+        self.fxgraph_cache.remove(&hash);
+        self.model_cache.remove(&hash);
+        self.bank_info_cache.remove(&hash);
+        if let Some(bytes) = self.raw_data_cache.remove(&hash) {
+            self.raw_cache_bytes = self.raw_cache_bytes.saturating_sub(bytes.len());
+            self.raw_cache_order.retain(|h| *h != hash);
+        }
+    }
+
     /// Insert raw file bytes, evicting oldest entries to stay under the RAM cap.
     fn insert_raw(&mut self, hash: u64, data: Vec<u8>) {
         if let Some(old) = self.raw_data_cache.remove(&hash) {
@@ -349,7 +385,7 @@ impl ContentView {
         self.raw_data_cache.insert(hash, data);
         self.raw_cache_order.push(hash);
         // Keep the just-inserted (currently viewed) entry; evict older ones.
-        while self.raw_cache_bytes > MAX_RAW_CACHE_BYTES && self.raw_cache_order.len() > 1 {
+        while self.raw_cache_bytes > CacheLimit::Files.bytes() && self.raw_cache_order.len() > 1 {
             let evicted = self.raw_cache_order.remove(0);
             if let Some(d) = self.raw_data_cache.remove(&evicted) {
                 self.raw_cache_bytes = self.raw_cache_bytes.saturating_sub(d.len());
@@ -445,6 +481,7 @@ impl ContentView {
                 FileSelection::BundleFile(hash) => {
                     if let Some(index) = bundle_index {
                         if let Some(file_info) = index.files.get(&hash) {
+                             self.show_opened(hash);
 
 
                              // Auto-load logic
@@ -2212,9 +2249,6 @@ impl ContentView {
                         match reader.get_data_slice(file.data_offset, file.data_length) {
                             Ok(data) => {
                                 if let Some(parsed) = parse_with_new_formats(&file.name, data) {
-                                    // Store in cache for potential later use
-                                    self.parsed_content_cache.insert(offset, parsed.clone());
-
                                     render_parsed_content(ui, &file.name, &parsed);
                                 } else {
                                     // Fallback to hex view
@@ -2283,9 +2317,6 @@ impl ContentView {
         }
         let data = self.raw_data_cache.get(&hash)?;
         let text = std::sync::Arc::new(decode_text_with_detection(data));
-        if self.text_cache.len() > 32 {
-            self.text_cache.clear();
-        }
         self.text_cache.insert(hash, text.clone());
         Some(text)
     }
@@ -2378,9 +2409,9 @@ impl ContentView {
     fn ensure_mesh_textures(&mut self, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>, materials: Vec<String>) {
         let Some((missing, tx)) = self.mesh_textures.start(materials) else { return };
         let index = index.clone();
-        let steam = self.steam_loader.clone();
+        let (steam, textures) = (self.steam_loader.clone(), self.shared_textures.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(fetch_mesh_textures(reader.as_deref(), &index, steam.as_ref(), missing));
+            let _ = tx.send(fetch_mesh_textures(reader.as_deref(), &index, steam.as_ref(), &textures, missing));
         });
     }
 
@@ -2550,6 +2581,10 @@ impl ContentView {
 
     /// The area light at `env`, once read; `None` while it is read and when it cannot be.
     fn area_lighting(&mut self, ctx: &egui::Context, env: &str, reader: Option<std::sync::Arc<GgpkReader>>, index: &std::sync::Arc<crate::bundles::index::Index>) -> Option<std::sync::Arc<crate::ui::mesh_preview::lighting::Lighting>> {
+        self.area_lights.promote(env);
+        while self.area_lights.len() + usize::from(!self.area_lights.contains(env)) > CacheLimit::AreaLights.count() {
+            self.area_lights.pop_lru();
+        }
         let slot = self.area_lights.get_or_insert_mut(env.to_string(), || {
             let (tx, rx) = std::sync::mpsc::channel();
             let (index, steam, path) = (index.clone(), self.steam_loader.clone(), crate::ui::links::normalize(env));
@@ -2603,7 +2638,7 @@ impl ContentView {
         });
         self.hideouts.push((hash, HideoutSlot::Loading(rx)));
         // A hideout's ground runs to millions of triangles, so only the last two opened are kept.
-        while self.hideouts.len() > 2 {
+        while self.hideouts.len() > CacheLimit::Scenes.count() {
             let (old, _) = self.hideouts.remove(0);
             self.scene_plays.remove(&old);
         }
@@ -2655,7 +2690,7 @@ impl ContentView {
     fn keep_animated_object(&mut self, hash: u64, slot: AnimatedSlot) {
         self.animated_objects.push((hash, slot));
         // A model holds its whole mesh in memory, so only the last few opened are kept.
-        while self.animated_objects.len() > 6 {
+        while self.animated_objects.len() > CacheLimit::Models.count() {
             let (old, _) = self.animated_objects.remove(0);
             self.animation_state.remove(&old);
         }
@@ -3188,7 +3223,6 @@ fn variety_hash(id: &str) -> u64 {
 
 /// What monsters carry, with the index (by address) and game it was read for.
 type CarriedItems = ((usize, bool), std::sync::Arc<HashMap<String, crate::ui::animated_object_viewer::Carried>>);
-type Batch<D> = Vec<(String, Option<D>)>;
 
 enum HideoutSlot {
     Loading(std::sync::mpsc::Receiver<crate::ui::hideout_viewer::Hideout>),
@@ -3200,87 +3234,12 @@ enum AnimatedSlot {
     Ready(Option<std::sync::Arc<crate::ui::animated_object_viewer::AnimatedObject>>),
 }
 
-/// What a worker thread decodes one batch at a time, kept by path (`None` = it could not be decoded), the oldest dropped past `limit`.
-struct Background<D, T> {
-    cache: HashMap<String, Option<T>>,
-    order: Vec<String>,
-    pending: std::collections::HashSet<String>,
-    rx: Option<std::sync::mpsc::Receiver<Batch<D>>>,
-    limit: usize,
-    active_keep: usize,
-}
-
-impl<D, T> Background<D, T> {
-    fn new(limit: usize) -> Self {
-        Self { cache: HashMap::new(), order: Vec::new(), pending: std::collections::HashSet::new(), rx: None, limit, active_keep: limit }
-    }
-
-    fn touch(&mut self, path: &str) {
-        if let Some(pos) = self.order.iter().position(|p| p == path) {
-            let item = self.order.remove(pos);
-            self.order.push(item);
-        }
-    }
-
-    /// The paths neither decoded nor on their way, and where to send them once decoded; `None` while a batch is out.
-    fn start(&mut self, mut paths: Vec<String>) -> Option<(Vec<String>, std::sync::mpsc::Sender<Batch<D>>)> {
-        paths.sort();
-        paths.dedup();
-        self.active_keep = self.limit.max(paths.len());
-        let mut missing = Vec::new();
-        for p in paths {
-            if self.cache.contains_key(&p) {
-                self.touch(&p);
-            } else if !self.pending.contains(&p) {
-                missing.push(p);
-            }
-        }
-        if self.rx.is_some() || missing.is_empty() {
-            return None;
-        }
-        self.pending.extend(missing.iter().cloned());
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.rx = Some(rx);
-        Some((missing, tx))
-    }
-
-    fn poll(&mut self, ctx: &egui::Context, keep: impl Fn(&str, D) -> T) {
-        let Some(rx) = &self.rx else { return };
-        // A finished batch raises no input event, so the wait for one has to ask for its own frames.
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        match rx.try_recv() {
-            Ok(batch) => {
-                self.rx = None;
-                for (path, decoded) in batch {
-                    self.pending.remove(&path);
-                    let kept = decoded.map(|decoded| keep(&path, decoded));
-                    if self.cache.insert(path.clone(), kept).is_some() {
-                        self.touch(&path);
-                    } else {
-                        self.order.push(path);
-                    }
-                }
-                let cap = self.limit.max(self.active_keep);
-                while self.order.len() > cap {
-                    let old = self.order.remove(0);
-                    self.cache.remove(&old);
-                }
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.rx = None;
-                self.pending.clear();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-}
-
 /// What each material gives the 3D preview: its colour texture and its surface map, decoded.
 pub(crate) fn fetch_mesh_textures(
     reader: Option<&GgpkReader>,
     index: &crate::bundles::index::Index,
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,
+    textures: &SharedTextures,
     materials: Vec<String>,
 ) -> Batch<crate::ui::mesh_preview::Material> {
     use crate::ui::material_viewer::{colour_texture, eye, glow, hair, is_opaque, is_unseen, paint_eye, paint_hair, shading, surface_texture, SurfaceMap, EYE_GLOSS, EYE_SPECULAR};
@@ -3294,45 +3253,58 @@ pub(crate) fn fetch_mesh_textures(
         let info = find_file_info_by_path(index, path)?;
         json_body(&crate::parsers::utils::decode_text_lossy(&extract_bundle_file_sync(info, index, reader, steam_loader)?)).map(|(_, doc)| doc)
     };
+    textures.sweep();
+    // A texture as it is, under its own path; one made into something else goes by how as well.
+    let plain = |texture: &str| textures.get_or(texture.to_ascii_lowercase(), || Some(MeshTexture::new(&decode(texture)?)));
     materials
         .into_iter()
         .map(|material| {
             // Effects ask for their textures by name, with no material around them.
             if material.to_ascii_lowercase().ends_with(".dds") {
-                let colour = decode(&material).map(|image| MeshTexture::new(&image));
+                let colour = plain(&material);
                 return (material, colour.map(|colour| Material { colour: Some(colour), surface: None, glow: None, shading: Default::default(), hidden: false }));
             }
             let read = document(&material).map(|doc| {
                 let mut shading = shading(&doc);
                 if let Some(eye) = eye(&doc, document) {
-                    if let (Some(albedo), Some(mask)) = (decode(&eye.albedo), decode(&eye.mask)) {
+                    let painted = textures.get_or(format!("{eye:?}"), || {
                         let caught = eye.caught.as_deref().and_then(decode);
-                        let colour = MeshTexture::new(&paint_eye(&albedo, &mask, caught.as_ref(), eye.colour));
+                        Some(MeshTexture::new(&paint_eye(&decode(&eye.albedo)?, &decode(&eye.mask)?, caught.as_ref(), eye.colour)))
+                    });
+                    if let Some(colour) = painted {
                         // The graph keeps the eyeball smooth, unshaded and evenly glossy.
                         let smooth = image::Rgba([128, 128, 255, (EYE_GLOSS * 255.0).round() as u8]);
-                        let surface = MeshTexture::new(&image::RgbaImage::from_pixel(1, 1, smooth));
+                        let surface = std::sync::Arc::new(MeshTexture::new(&image::RgbaImage::from_pixel(1, 1, smooth)));
                         shading.specular = EYE_SPECULAR;
                         return Material { colour: Some(colour), surface: Some((surface, SurfaceMap::NormalGlossAo)), glow: None, shading, hidden: is_unseen(&doc) };
                     }
                 }
-                let colour = colour_texture(&doc).and_then(|texture| decode(&texture)).map(|mut image| {
-                    if let Some(hair) = hair(&doc, document) {
-                        paint_hair(&mut image, hair.mask.as_deref().and_then(decode).as_ref(), &hair);
+                let colour = colour_texture(&doc).and_then(|texture| {
+                    let hair = hair(&doc, document);
+                    let (metal, opaque) = (shading.metal_in_alpha, is_opaque(&doc));
+                    if hair.is_none() && !metal && !opaque {
+                        return plain(&texture);
                     }
-                    // Metalness rides in the alpha channel, so it is kept, but it cuts no holes.
-                    if shading.metal_in_alpha {
-                        return MeshTexture::new(&image).solid();
-                    }
-                    // An opaque material keeps something other than coverage in its colour texture's alpha channel.
-                    if is_opaque(&doc) {
-                        image.pixels_mut().for_each(|pixel| pixel.0[3] = 255);
-                    }
-                    MeshTexture::new(&image)
+                    textures.get_or(format!("{} {hair:?} {metal} {opaque}", texture.to_ascii_lowercase()), || {
+                        let mut image = decode(&texture)?;
+                        if let Some(hair) = &hair {
+                            paint_hair(&mut image, hair.mask.as_deref().and_then(decode).as_ref(), hair);
+                        }
+                        // Metalness rides in the alpha channel, so it is kept, but it cuts no holes.
+                        if metal {
+                            return Some(MeshTexture::new(&image).solid());
+                        }
+                        // An opaque material keeps something other than coverage in its colour texture's alpha channel.
+                        if opaque {
+                            image.pixels_mut().for_each(|pixel| pixel.0[3] = 255);
+                        }
+                        Some(MeshTexture::new(&image))
+                    })
                 });
-                let surface = surface_texture(&doc).and_then(|(texture, packing)| Some((MeshTexture::new(&decode(&texture)?), packing)));
+                let surface = surface_texture(&doc).and_then(|(texture, packing)| Some((plain(&texture)?, packing)));
                 let glow = glow(&doc).and_then(|g| {
-                    let mask = g.mask.as_deref().and_then(decode).map(|image| MeshTexture::new(&image));
-                    Some(GlowMap { texture: MeshTexture::new(&decode(&g.texture)?), mask, colour: g.colour })
+                    let mask = g.mask.as_deref().and_then(plain);
+                    Some(GlowMap { texture: plain(&g.texture)?, mask, colour: g.colour })
                 });
                 Material { colour, surface, glow, shading, hidden: is_unseen(&doc) }
             });
@@ -3819,6 +3791,28 @@ fn render_parsed_content(ui: &mut egui::Ui, file_name: &str, parsed: &crate::par
 }
 
 #[cfg(test)]
+mod opened_tests {
+    use super::*;
+
+    /// Past the limit the file shown longest ago is forgotten, bytes and all, so that it is read again when it is next shown.
+    #[test]
+    fn the_file_shown_longest_ago_is_forgotten_whole() {
+        let mut view = ContentView::default();
+        let most = CacheLimit::Parsed.count() as u64;
+        for hash in 0..most {
+            view.show_opened(hash);
+            view.insert_raw(hash, vec![0; 10]);
+            view.structured_json.insert(hash, None);
+        }
+        view.show_opened(0);
+        view.show_opened(most);
+        assert!(view.structured_json.contains_key(&0) && view.raw_data_cache.contains_key(&0));
+        assert!(!view.structured_json.contains_key(&1) && !view.raw_data_cache.contains_key(&1) && !view.raw_cache_order.contains(&1));
+        assert_eq!(view.raw_cache_bytes, (most as usize - 1) * 10);
+    }
+}
+
+#[cfg(test)]
 mod unreadable_tests {
     use super::*;
 
@@ -3847,41 +3841,6 @@ mod unreadable_tests {
         let lines = describe_not_a_table(&[1, 2, 3]);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].starts_with("Not a data table.") && !lines[0].contains("below"));
-    }
-}
-
-#[cfg(test)]
-mod background_tests {
-    use super::*;
-
-    fn deliver(bg: &mut Background<u32, u32>, ctx: &egui::Context, paths: &[&str]) {
-        let Some((missing, tx)) = bg.start(paths.iter().map(|p| p.to_string()).collect()) else { return };
-        tx.send(missing.into_iter().map(|p| (p, Some(1))).collect()).unwrap();
-        bg.poll(ctx, |_, d| d);
-    }
-
-    #[test]
-    fn what_is_in_view_stays_past_the_limit_and_the_least_recently_used_goes_first() {
-        let ctx = egui::Context::default();
-        let mut bg: Background<u32, u32> = Background::new(2);
-        deliver(&mut bg, &ctx, &["a", "b", "c"]);
-        assert_eq!(bg.cache.len(), 3, "a view of three keeps all three");
-        deliver(&mut bg, &ctx, &["a"]);
-        deliver(&mut bg, &ctx, &["a", "d"]);
-        let mut kept: Vec<&str> = bg.cache.keys().map(String::as_str).collect();
-        kept.sort();
-        assert_eq!(kept, ["a", "d"]);
-    }
-
-    #[test]
-    fn a_worker_that_dies_frees_its_paths_to_be_asked_again() {
-        let ctx = egui::Context::default();
-        let mut bg: Background<u32, u32> = Background::new(4);
-        let (_, tx) = bg.start(vec!["a".to_string()]).unwrap();
-        drop(tx);
-        bg.poll(&ctx, |_, d| d);
-        assert!(bg.rx.is_none() && bg.pending.is_empty());
-        assert!(bg.start(vec!["a".to_string()]).is_some());
     }
 }
 

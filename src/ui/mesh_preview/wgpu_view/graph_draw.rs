@@ -188,7 +188,8 @@ pub(super) struct Graphs {
     /// The engine's environment cubes where the scene gives none (the pass's `*_cube_enabled` are false then).
     black_cube: wgpu::TextureView,
     materials: Vec<(Arc<Built>, Result<Material, String>)>,
-    textures: Vec<((usize, bool), Arc<crate::ui::mesh_preview::Material>, wgpu::TextureView)>,
+    /// Whether each was sent as sRGB, and the texture.
+    pub(super) textures: OnCard<(bool, wgpu::TextureView)>,
     samples: u32,
 }
 
@@ -231,7 +232,7 @@ impl Graphs {
             white: plain(wgpu::TextureFormat::Rgba8Unorm, &[255; 4]),
             uint: plain(wgpu::TextureFormat::Rgba32Uint, &[0; 16]),
             materials: Vec::new(),
-            textures: Vec::new(),
+            textures: OnCard::default(),
             samples,
         }
     }
@@ -347,15 +348,12 @@ impl Graphs {
 
     /// A texture the material samples, uploaded once.
     fn texture(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, material: &Arc<crate::ui::mesh_preview::Material>, srgb: bool) -> Option<wgpu::TextureView> {
-        let key = (Arc::as_ptr(material) as usize, srgb);
-        if let Some((_, _, view)) = self.textures.iter().find(|(k, m, _)| *k == key && Arc::ptr_eq(m, material)) {
-            return Some(view.clone());
+        if let Some(at) = self.textures.place_where(material, |(as_srgb, _)| *as_srgb == srgb) {
+            return Some(self.textures.draw(at).1.clone());
         }
-        let view = upload(device, queue, material.colour.as_ref()?, srgb);
-        self.textures.push((key, material.clone(), view.clone()));
-        while self.textures.len() > KEEP_MATERIALS {
-            self.textures.remove(0);
-        }
+        let colour = material.colour.as_ref()?;
+        let view = upload(device, queue, colour, srgb);
+        self.textures.put(material, vec![(Arc::as_ptr(colour) as usize | usize::from(srgb), colour.bytes())], (srgb, view.clone()));
         Some(view)
     }
 

@@ -1,11 +1,10 @@
 //! Decompressed chunks kept by the index they were read through, so files that share a chunk cost one decompression.
 
 use super::bundle::Bundle;
+use crate::settings::CacheLimit;
 use lru::LruCache;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// The most bytes of chunks held at once.
-const MOST_BYTES: usize = 128 << 20;
 /// The most bundle headers held; one is a few kilobytes at most.
 const MOST_HEADERS: usize = 1024;
 
@@ -63,7 +62,7 @@ impl ChunkCache {
         if let Some(before) = held.chunks.put((bundle, chunk), data) {
             held.bytes -= before.len();
         }
-        while held.bytes > MOST_BYTES {
+        while held.bytes > CacheLimit::Chunks.bytes() {
             let Some((_, oldest)) = held.chunks.pop_lru() else { break };
             held.bytes -= oldest.len();
         }
@@ -77,13 +76,14 @@ mod tests {
     #[test]
     fn the_chunks_used_longest_ago_go_first() {
         let cache = ChunkCache::default();
-        let size = MOST_BYTES / 4;
+        let most = CacheLimit::Chunks.bytes();
+        let size = most / 4;
         let held = |bundle| cache.chunks(bundle, 0..=0)[0].is_some();
         (0..4).for_each(|bundle| cache.keep_chunk(bundle, 0, Arc::new(vec![0; size])));
         cache.keep_chunk(3, 0, Arc::new(vec![0; size]));
         assert!(held(0), "a chunk kept twice counts once");
         cache.keep_chunk(4, 0, Arc::new(vec![0; size]));
         assert_eq!((0..5).map(held).collect::<Vec<_>>(), [true, false, true, true, true]);
-        assert!(cache.held().bytes <= MOST_BYTES);
+        assert!(cache.held().bytes <= most);
     }
 }

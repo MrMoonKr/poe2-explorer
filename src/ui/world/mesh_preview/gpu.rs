@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 
 const SHADOW_SIZE: i32 = 2048;
 const KEEP_MESHES: usize = 8;
-const KEEP_MATERIALS: usize = 128;
 /// Floats per vertex in the buffer that moves with the pose: position, normal, tangent.
 const MOVING: usize = 10;
 
@@ -1898,9 +1897,12 @@ impl Renderer {
         }
         // Dropping a material this frame still draws would send it again every frame and draw it untextured meanwhile.
         let drawn: std::collections::HashSet<*const Material> = found.iter().flatten().map(|m| Arc::as_ptr(m)).collect();
-        while self.materials.len() > KEEP_MATERIALS {
+        let most = crate::settings::CacheLimit::GpuMaterials.bytes();
+        let mut bytes: usize = self.materials.iter().map(|(m, _)| m.bytes()).sum();
+        while bytes > most {
             let Some(at) = self.materials.iter().position(|(m, _)| !drawn.contains(&Arc::as_ptr(m))) else { break };
-            let (_, old) = self.materials.remove(at);
+            let (material, old) = self.materials.remove(at);
+            bytes -= material.bytes();
             [old.colour, old.surface, old.glow_texture, old.glow_mask].into_iter().flatten().for_each(|t| gl.delete_texture(t));
         }
         Ok(found.into_iter().map(|m| m.and_then(|m| self.materials.iter().position(|(known, _)| Arc::ptr_eq(known, m)))).collect())
@@ -1945,9 +1947,12 @@ impl Renderer {
         }
         // Only a texture this picture does not draw is dropped, however many it draws.
         let drawn: Vec<glow::Texture> = out.iter().flatten().flatten().copied().collect();
-        while self.effect_textures.len() > KEEP_MATERIALS {
+        let most = crate::settings::CacheLimit::GpuMaterials.bytes();
+        let mut bytes: usize = self.effect_textures.iter().map(|(m, _)| m.bytes()).sum();
+        while bytes > most {
             let Some(at) = self.effect_textures.iter().position(|(_, t)| !drawn.contains(t)) else { break };
-            let (_, old) = self.effect_textures.remove(at);
+            let (material, old) = self.effect_textures.remove(at);
+            bytes -= material.bytes();
             gl.delete_texture(old);
         }
         Ok(out)

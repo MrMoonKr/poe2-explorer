@@ -59,7 +59,7 @@ impl World {
         wanted.sort();
         wanted.dedup();
         let materials =
-            crate::ui::content_view::fetch_mesh_textures(reader, &files.index, steam, wanted)
+            crate::ui::content_view::fetch_mesh_textures(reader, &files.index, steam, &Default::default(), wanted)
                 .into_iter()
                 .map(|(p, m)| (p, m.map(Arc::new)))
                 .collect::<Materials>();
@@ -213,6 +213,7 @@ impl Asset {
             files.reader.as_deref(),
             &files.index,
             files.steam.as_ref(),
+            &Default::default(),
             paths,
         )
         .into_iter()

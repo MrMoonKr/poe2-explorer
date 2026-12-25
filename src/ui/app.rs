@@ -106,6 +106,7 @@ impl ExplorerApp {
         }
         _cc.egui_ctx.set_global_style(style);
 
+        crate::settings::CacheLimit::save_missing();
         let mut content_view = ContentView::default();
         
         let app_data_dir = crate::settings::AppSettings::get_app_data_dir();

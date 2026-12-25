@@ -2,6 +2,8 @@
 use crate::ui::content_view::{json_body, dds_payload, decode_dds_rgba_sized};
 use crate::bundles::extract::{extract_bundle_file_sync, find_file_info_by_path, resolve_texture_path};
 use crate::ggpk::reader::GgpkReader;
+use crate::settings::CacheLimit;
+use crate::ui::kept::{Background, Batch, SharedTextures};
 use std::collections::HashMap;
 pub mod animated_object_viewer;
 pub mod effects;
@@ -44,6 +46,7 @@ impl WgpuWorld {
 pub struct Scene {
     inspector: crate::ui::mesh_preview::lighting::Inspector,
     preview_textures: Background<crate::ui::mesh_preview::Material, std::sync::Arc<crate::ui::mesh_preview::Material>>,
+    shared_textures: SharedTextures,
     preview_states: HashMap<u64,crate::ui::mesh_preview::MeshPreviewState>,
     pub opened: Option<String>,
     mesh_textures: Background<crate::ui::world::mesh_preview::Material, std::sync::Arc<crate::ui::world::mesh_preview::Material>>,
@@ -279,7 +282,7 @@ impl Scene {
         });
         self.hideouts.push((hash, view_id, HideoutSlot::Loading(rx, progress, previous)));
         // A hideout's ground runs to millions of triangles, so only the last two opened are kept.
-        while self.hideouts.len() > 2 {
+        while self.hideouts.len() > CacheLimit::Scenes.count() {
             self.hideouts.remove(0);
         }
     }
@@ -502,9 +505,9 @@ impl Scene {
             let room = Room { lighting:lighting.as_ref(),..Default::default() };
             MeshPreview::show_posed_in(ui, view_id, &scene.mesh,None,&room,state,&self.preview_textures.cache,&mut wanted);
             if let Some((missing,tx)) = self.preview_textures.start(wanted) {
-                let (index,steam) = (index.clone(),self.steam_loader.clone());
+                let (index,steam,textures) = (index.clone(),self.steam_loader.clone(),self.shared_textures.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(crate::ui::content_view::fetch_mesh_textures(reader.as_deref(),&index,steam.as_ref(),missing));
+                    let _ = tx.send(crate::ui::content_view::fetch_mesh_textures(reader.as_deref(),&index,steam.as_ref(),&textures,missing));
                 });
             }
             return None;
@@ -543,7 +546,6 @@ impl Scene {
 }
 type DoodadCatalogCache = ((usize, bool), std::sync::Arc<crate::parsers::hideout::DoodadCatalog>);
 type MusicCatalogCache = ((usize, bool), std::sync::Arc<HashMap<String, crate::ui::world::hideout_viewer::MusicEntry>>);
-type Batch<D> = Vec<(String, Option<D>)>;
 
 /// Inputs for the scene worker.
 enum Build {
@@ -561,81 +563,6 @@ enum HideoutSlot {
     Ready(std::sync::Arc<crate::ui::world::hideout_viewer::Hideout>),
 }
 
-/// What a worker thread decodes one batch at a time, kept by path (`None` = it could not be decoded), the oldest dropped past `limit`.
-struct Background<D, T> {
-    cache: HashMap<String, Option<T>>,
-    order: Vec<String>,
-    pending: std::collections::HashSet<String>,
-    rx: Option<std::sync::mpsc::Receiver<Batch<D>>>,
-    limit: usize,
-    active_keep: usize,
-}
-
-impl<D, T> Background<D, T> {
-    fn new(limit: usize) -> Self {
-        Self { cache: HashMap::new(), order: Vec::new(), pending: std::collections::HashSet::new(), rx: None, limit, active_keep: limit }
-    }
-
-    fn touch(&mut self, path: &str) {
-        if let Some(pos) = self.order.iter().position(|p| p == path) {
-            let item = self.order.remove(pos);
-            self.order.push(item);
-        }
-    }
-
-    /// The paths neither decoded nor on their way, and where to send them once decoded; `None` while a batch is out.
-    fn start(&mut self, mut paths: Vec<String>) -> Option<(Vec<String>, std::sync::mpsc::Sender<Batch<D>>)> {
-        paths.sort();
-        paths.dedup();
-        self.active_keep = self.limit.max(paths.len());
-        let mut missing = Vec::new();
-        for p in paths {
-            if self.cache.contains_key(&p) {
-                self.touch(&p);
-            } else if !self.pending.contains(&p) {
-                missing.push(p);
-            }
-        }
-        if self.rx.is_some() || missing.is_empty() {
-            return None;
-        }
-        self.pending.extend(missing.iter().cloned());
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.rx = Some(rx);
-        Some((missing, tx))
-    }
-
-    fn poll(&mut self, ctx: &egui::Context, keep: impl Fn(&str, D) -> T) {
-        let Some(rx) = &self.rx else { return };
-        // A finished batch raises no input event, so the wait for one has to ask for its own frames.
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        match rx.try_recv() {
-            Ok(batch) => {
-                self.rx = None;
-                for (path, decoded) in batch {
-                    self.pending.remove(&path);
-                    let kept = decoded.map(|decoded| keep(&path, decoded));
-                    if self.cache.insert(path.clone(), kept).is_some() {
-                        self.touch(&path);
-                    } else {
-                        self.order.push(path);
-                    }
-                }
-                let cap = self.limit.max(self.active_keep);
-                while self.order.len() > cap {
-                    let old = self.order.remove(0);
-                    self.cache.remove(&old);
-                }
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.rx = None;
-                self.pending.clear();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-    }
-}
 
 /// What each material gives the 3D preview: its colour texture and its surface map, decoded.
 fn fetch_mesh_textures(
@@ -710,9 +637,4 @@ fn fetch_mesh_textures(
             (material, read)
         })
         .collect()
-}
-
-
-impl<D,T> Default for Background<D,T> {
-    fn default() -> Self { Self::new(256) }
 }

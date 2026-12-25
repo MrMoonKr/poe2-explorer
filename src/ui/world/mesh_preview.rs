@@ -40,6 +40,14 @@ pub struct Material {
     pub opaque: bool,
 }
 
+impl Material {
+    pub fn bytes(&self) -> usize {
+        let glow = self.glow.as_ref();
+        let textures = [self.colour.as_ref(), self.surface.as_ref().map(|(map, _)| map), glow.map(|g| &g.texture), glow.and_then(|g| g.mask.as_ref())];
+        textures.into_iter().flatten().map(MeshTexture::bytes).sum()
+    }
+}
+
 /// What a material adds after lighting: its texture, the texture whose red masks it, and its colour times its intensity.
 pub struct GlowMap {
     pub texture: MeshTexture,
@@ -111,6 +119,10 @@ impl MeshTexture {
             side /= 2;
         }
         Ok(Self::new(&crate::parsers::dds::image_from_dds(&dds, mip).map_err(|e| e.to_string())?))
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.levels.iter().map(|level| level.pixels.len() * 4).sum()
     }
 
     /// The level for a triangle that spends `share` of the texture's area on each pixel it fills.

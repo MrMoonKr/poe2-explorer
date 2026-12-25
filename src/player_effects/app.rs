@@ -346,7 +346,7 @@ impl Ready {
         let source = self.source.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(crate::ui::content_view::fetch_mesh_textures(source.ggpk.as_ref(), &source.index, source.steam.as_ref(), missing));
+            let _ = tx.send(crate::ui::content_view::fetch_mesh_textures(source.ggpk.as_ref(), &source.index, source.steam.as_ref(), &Default::default(), missing));
         });
         self.textures = Some(rx);
     }

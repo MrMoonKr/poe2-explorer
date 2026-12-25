@@ -2,7 +2,7 @@
 //! section per area down the side, so each game can show its own paths, patch
 //! and cache.
 
-use crate::settings::{AppSettings, Game};
+use crate::settings::{AppSettings, CacheLimit, Game};
 use crate::ui::components::{card, modal_section};
 use eframe::egui;
 use std::sync::mpsc::{channel, Receiver};
@@ -404,6 +404,36 @@ impl SettingsWindow {
                 note(ui, msg);
             }
         });
+        ui.separator();
+        modal_section(ui, "KEPT IN MEMORY");
+        note(ui, "How much of what has been opened is kept, so it opens again at once. What went longest unused goes first. Saved in config.ini beside the program, under [cache].");
+        ui.add_space(4.0);
+        // Written once a change is finished rather than at each step of a drag.
+        let mut finished = false;
+        egui::Grid::new("cache_limits").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+            for limit in CacheLimit::ALL {
+                let info = limit.info();
+                ui.label(egui::RichText::new(info.label).size(12.5)).on_hover_text(info.about);
+                let mut value = limit.get();
+                let speed = if info.megabytes { 8.0 } else { 0.1 };
+                let field = ui.add(egui::DragValue::new(&mut value).range(info.range.clone()).speed(speed).suffix(if info.megabytes { " MB" } else { "" }));
+                let field = field.on_hover_text(format!("{} {} to {}, {} unless changed.", info.about, info.range.start(), info.range.end(), info.default));
+                if field.changed() {
+                    limit.set(value);
+                }
+                finished |= field.drag_stopped() || field.lost_focus();
+                ui.end_row();
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Restore defaults").clicked() {
+                CacheLimit::ALL.iter().for_each(|limit| limit.set(limit.info().default));
+                finished = true;
+            }
+        });
+        if finished {
+            CacheLimit::save();
+        }
     }
 }
 

@@ -8,7 +8,11 @@ use super::gpu::{self, Batch, EffectScene, Scene, MOVING};
 use crate::parsers::model::pose::Mat4;
 use std::collections::HashMap;
 use super::lighting::{Cube, Lighting};
-use super::{Material, MeshTexture};
+#[cfg(test)]
+use super::Material;
+use super::MeshTexture;
+use crate::settings::CacheLimit;
+use crate::ui::kept::OnCard;
 
 /// Whether two optional lightings are the same one.
 fn same_cubes(a: &Lighting, b: &Lighting) -> bool {
@@ -37,6 +41,7 @@ mod graph_draw;
 
 const SHADOW_SIZE: u32 = 2048;
 const KEEP_MESHES: usize = 512;
+/// How many materials compiled from the game's graphs are kept ready.
 const KEEP_MATERIALS: usize = 128;
 /// Bytes between one draw's settings and the next, which every device accepts as a dynamic offset.
 const DRAW_STRIDE: u64 = 256;
@@ -594,6 +599,8 @@ impl Item<'_> {
 
 struct GpuMaterial {
     group: wgpu::BindGroup,
+    /// Its textures and whether each was sent as sRGB, for the next material that shares one.
+    textures: Vec<(std::sync::Weak<MeshTexture>, bool, wgpu::TextureView)>,
     flags: [u32; 4],
     glow_colour: [f32; 3],
     shading: Shading,
@@ -1061,8 +1068,8 @@ struct Preview {
     meshes: HashMap<u64, GpuMesh>,
     /// Pictures drawn so far, to tell which meshes went longest unused.
     drawn: u64,
-    materials: Vec<(Arc<Material>, GpuMaterial)>,
-    effect_textures: Vec<(Arc<Material>, wgpu::TextureView)>,
+    materials: OnCard<GpuMaterial>,
+    effect_textures: OnCard<wgpu::TextureView>,
     /// The materials compiled from the game's graphs, made ready to draw as the effects first need them.
     graphs: Option<graph_draw::Graphs>,
     /// The diffuse and specular cubes of the last areas drawn.
@@ -1747,7 +1754,7 @@ impl Preview {
         let samples = render::samples(&state.adapter, &[SCENE_FORMAT, DEPTH_FORMAT], SAMPLES);
         let profiler = Profiler::new(&state.device, &state.queue);
         lock(&status).can_measure = profiler.is_some();
-        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: Vec::new(), effect_textures: Vec::new(), graphs: None, cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0, profiler }
+        Self { status, pipelines: Pipelines::new(state, samples), samples, meshes: HashMap::new(), drawn: 0, materials: OnCard::default(), effect_textures: OnCard::default(), graphs: None, cubes: Vec::new(), slots: Vec::new(), pass: u64::MAX, used: 0, profiler }
     }
 
     /// The slot for the next picture of egui's pass `pass`; slots no picture of the last pass used are let go.
@@ -1824,10 +1831,18 @@ impl Preview {
         };
         let decals = scene.decals.iter().map(|d| &d.material);
         for material in scene.batches.iter().flat_map(|b| &b.draws).filter_map(|d| d.material.as_ref()).chain(decals) {
-            if self.materials.iter().any(|(m, _)| Arc::ptr_eq(m, material)) {
+            if let Some(at) = self.materials.place(material) {
+                self.materials.draw(at);
                 continue;
             }
-            let send = |texture: Option<&MeshTexture>, srgb| texture.map(|t| upload(device, queue, t, srgb));
+            let mut textures = Vec::new();
+            let mut send = |texture: Option<&Arc<MeshTexture>>, srgb: bool| -> Option<wgpu::TextureView> {
+                let texture = texture?;
+                let sent = self.materials.values().flat_map(|m| &m.textures).find(|(known, as_srgb, _)| *as_srgb == srgb && std::ptr::eq(known.as_ptr(), Arc::as_ptr(texture)));
+                let view = sent.map_or_else(|| upload(device, queue, texture, srgb), |(_, _, view)| view.clone());
+                textures.push((Arc::downgrade(texture), srgb, view.clone()));
+                Some(view)
+            };
             let colour = send(material.colour.as_ref(), true);
             let surface = send(material.surface.as_ref().map(|(t, _)| t), false);
             let glow = send(material.glow.as_ref().map(|g| &g.texture), true);
@@ -1841,16 +1856,12 @@ impl Preview {
             let glow_kind = if glow.is_none() { 0 } else if mask.is_some() { 2 } else { 1 };
             let views = [&colour, &surface, &glow, &mask].map(|v| v.as_ref().unwrap_or(&pipelines.white));
             let group = material_group(device, &pipelines.material_layout, &pipelines.material_sampler, views);
-            let gpu = GpuMaterial { group, flags: [colour.is_some() as u32, cut_out as u32, kind, glow_kind], glow_colour: material.glow.as_ref().map_or([0.0; 3], |g| g.colour), shading: material.shading };
-            self.materials.push((material.clone(), gpu));
+            // A texture sent both ways is on the card twice; its address, never odd, tells the two apart.
+            let parts = textures.iter().filter_map(|(texture, srgb, _)| Some((texture.as_ptr() as usize | usize::from(*srgb), texture.upgrade()?.bytes()))).collect();
+            let gpu = GpuMaterial { group, textures, flags: [colour.is_some() as u32, cut_out as u32, kind, glow_kind], glow_colour: material.glow.as_ref().map_or([0.0; 3], |g| g.colour), shading: material.shading };
+            self.materials.put(material, parts, gpu);
         }
-        // Past the cap the oldest materials go, but never one this picture draws with: a level draws with more than the cap.
-        let used = |m: &Arc<Material>| scene.batches.iter().flat_map(|b| &b.draws).filter_map(|d| d.material.as_ref()).chain(scene.decals.iter().map(|d| &d.material)).any(|u| Arc::ptr_eq(u, m));
-        while self.materials.len() > KEEP_MATERIALS {
-            let Some(oldest) = self.materials.iter().position(|(m, _)| !used(m)) else { break };
-            self.materials.remove(oldest);
-        }
-        let find = |d: &gpu::Draw| d.material.as_ref().and_then(|m| self.materials.iter().position(|(known, _)| Arc::ptr_eq(known, m)));
+        let find = |d: &gpu::Draw| self.materials.place(d.material.as_ref()?);
         scene.batches.iter().map(|b| b.draws.iter().map(find).collect()).collect()
     }
 
@@ -1864,18 +1875,15 @@ impl Preview {
             let mut units: [Option<wgpu::TextureView>; MAX_LAYERS] = Default::default();
             for (unit, material) in units.iter_mut().zip(&draw.textures) {
                 let Some((material, colour)) = material.as_ref().and_then(|m| Some((m, m.colour.as_ref()?))) else { continue };
-                if let Some((_, known)) = self.effect_textures.iter().find(|(m, _)| Arc::ptr_eq(m, material)) {
-                    *unit = Some(known.clone());
+                if let Some(at) = self.effect_textures.place(material) {
+                    *unit = Some(self.effect_textures.draw(at).clone());
                     continue;
                 }
                 let view = upload(device, queue, colour, false);
-                self.effect_textures.push((material.clone(), view.clone()));
+                self.effect_textures.put(material, vec![(Arc::as_ptr(colour) as usize, colour.bytes())], view.clone());
                 *unit = Some(view);
             }
             out.push(units);
-        }
-        while self.effect_textures.len() > KEEP_MATERIALS {
-            self.effect_textures.remove(0);
         }
         out
     }
@@ -1889,6 +1897,15 @@ impl Preview {
             self.mesh(device, queue, batch, scene.wireframe);
         }
         self.forget_meshes();
+        // One limit for all three, the few textures of effects before the many of models.
+        let mut most = CacheLimit::GpuMaterials.bytes();
+        self.effect_textures.next_picture(most);
+        most = most.saturating_sub(self.effect_textures.bytes());
+        if let Some(graphs) = &mut self.graphs {
+            graphs.textures.next_picture(most);
+            most = most.saturating_sub(graphs.textures.bytes());
+        }
+        self.materials.next_picture(most);
         let materials = self.materials(device, queue, scene);
         let effect_units = self.effect_units(device, queue, scene);
         lock(&self.status).meshes = self.meshes.values().map(|m| (m.serial, (m.pose, m.lines.is_some()))).collect();
@@ -2005,7 +2022,7 @@ impl Preview {
         let mut first_draw = 0;
         for (b, (batch, materials)) in scene.batches.iter().zip(&materials).enumerate() {
             for (i, (draw, material)) in batch.draws.iter().zip(materials).enumerate() {
-                let material = material.map(|at| &self.materials[at].1);
+                let material = material.map(|at| &self.materials[at]);
                 let (surface, metal) = shading_uniform(material.map_or(&Shading::default(), |m| &m.shading));
                 let uniform = DrawUniform {
                     tint: with(draw.tint, draw.darkest),
@@ -2030,7 +2047,7 @@ impl Preview {
                     .map(|(i, (draw, material))| Run {
                         at: ((first_draw + i) as u64 * DRAW_STRIDE) as u32,
                         range: draw.first as u32..(draw.first + draw.count) as u32,
-                        group: material.map_or(&pipelines.plain, |at| &self.materials[at].1.group),
+                        group: material.map_or(&pipelines.plain, |at| &self.materials[at].group),
                         hidden: draw.hidden,
                     })
                     .collect();
@@ -2152,7 +2169,7 @@ impl Preview {
             .decals
             .iter()
             .filter(|d| d.instances.len() >= gpu::DECAL)
-            .filter_map(|d| Some((d, &self.materials.iter().find(|(m, _)| Arc::ptr_eq(m, &d.material))?.1.group)))
+            .filter_map(|d| Some((d, &self.materials[self.materials.place(&d.material)?].group)))
             .collect();
         let decal_floats: Vec<f32> = decal_draws.iter().flat_map(|(d, _)| d.instances.iter().copied()).collect();
         if let Some(boxes) = picture.decals.write(device, queue, bytemuck::cast_slice(&decal_floats)) {
@@ -3006,8 +3023,8 @@ mod tests {
         };
         let material = |metal: bool| {
             let shading = crate::ui::material_viewer::Shading { metal_in_alpha: metal, ..Default::default() };
-            let colour = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255])));
-            let surface = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 200])));
+            let colour = Arc::new(MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]))));
+            let surface = Arc::new(MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([128, 128, 255, 200]))));
             Some(Arc::new(Material { colour: Some(colour), surface: Some((surface, SurfaceMap::NormalGlossAo)), glow: None, shading, hidden: false }))
         };
         let plastic = shoot_with(&state, false, |_| None, material(false), None, &|_| Vec::new(), &|_| Vec::new(), None, "plastic");
@@ -3029,7 +3046,7 @@ mod tests {
             return;
         };
         let green = |alpha: u8| {
-            let colour = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, alpha])));
+            let colour = Arc::new(MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, alpha]))));
             Arc::new(Material { colour: Some(colour), surface: None, glow: None, shading: Default::default(), hidden: false })
         };
         let decal = |material: Arc<Material>, multiply: bool, mirrored: bool, along: f32, deep: f32| {
@@ -3109,7 +3126,7 @@ mod tests {
             Some(Arc::new(Lighting { lamps: Default::default(), noise: None, weather: None, backdrop: None, path: String::new(), env, diffuse: Some(cube(lit_face)), specular: Some(cube(lit_face)) }))
         };
         let white = || {
-            let colour = MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255])));
+            let colour = Arc::new(MeshTexture::new(&image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]))));
             Some(Arc::new(Material { colour: Some(colour), surface: None, glow: None, shading: Default::default(), hidden: false }))
         };
         let (mx, my) = (WIDTH / 2, HEIGHT / 2);
@@ -3359,7 +3376,7 @@ mod tests {
         wanted.extend(hideout.decals.iter().map(|d| d.material.clone()));
         wanted.sort();
         wanted.dedup();
-        let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
+        let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), &Default::default(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
         println!("{} materials, {} read", materials.len(), materials.values().filter(|m| m.is_some()).count());
 
         let (low, high) = (ground.min, ground.max);
@@ -3477,7 +3494,7 @@ mod tests {
             let mut wanted: Vec<String> = mesh.materials.iter().flatten().cloned().collect();
             wanted.sort();
             wanted.dedup();
-            let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
+            let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), &Default::default(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
             let cam = Camera::orbit(&navigate::Pose { yaw, pitch: 0.0, zoom: 1.0, focus: centre }, true, centre, 28.0, rect);
             let draw = |only_eyes: bool, name: &str| {
                 let shapes = mesh.shapes.iter().enumerate().filter(|(i, _)| !only_eyes || eyes.contains(i));
@@ -3686,7 +3703,7 @@ mod tests {
                     let shown = Shown { frame: &frame, looks: &effects.looks, meshes: &effects.meshes, pool: None };
                     MeshPreview::effect_scene(&shown, &cam, false, &crate::ui::mesh_preview::Materials::new(), &mut wanted);
                 }
-                let materials: crate::ui::mesh_preview::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
+                let materials: crate::ui::mesh_preview::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), &Default::default(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
                 println!("    {} textures, {} read", materials.len(), materials.values().filter(|m| m.is_some()).count());
                 materials
             };
@@ -3986,7 +4003,7 @@ mod tests {
         wanted.sort();
         wanted.dedup();
         println!("textures wanted {wanted:?}");
-        for (name, material) in crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted) {
+        for (name, material) in crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), &Default::default(), wanted) {
             materials.insert(name, material.map(Arc::new));
         }
         // A dark wall behind the bones.
@@ -4410,7 +4427,7 @@ mod tests {
         MeshPreview::effect_scene(&Shown { frame: &frame, looks: &effects.effects.looks, meshes: &effects.effects.meshes, pool: None }, &cam, false, &crate::ui::mesh_preview::Materials::new(), &mut wanted);
         wanted.sort();
         wanted.dedup();
-        let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
+        let materials: super::super::Materials = crate::ui::content_view::fetch_mesh_textures(reader.as_ref(), &index, steam.as_ref(), &Default::default(), wanted).into_iter().map(|(p, m)| (p, m.map(Arc::new))).collect();
         let draws: Vec<Draw> = ground
             .shapes
             .iter()
