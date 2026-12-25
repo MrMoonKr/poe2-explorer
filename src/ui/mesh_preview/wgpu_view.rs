@@ -3460,7 +3460,7 @@ mod tests {
         let size = [640u32, 480];
         let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
         let mut problems = Vec::new();
-        for class in ["Dex", "Int", "Str", "DexInt", "StrDex", "StrInt"].map(|c| format!("Metadata/Characters/{c}/{c}Four.ao")) {
+        for class in ["Dex", "Int", "Str", "DexInt", "StrDex", "StrInt"].iter().flat_map(|c| ["", "b"].map(|b| format!("Metadata/Characters/{c}/{c}Four{b}.ao"))) {
             let name = class.rsplit('/').next().unwrap().trim_end_matches(".ao").to_ascii_lowercase();
             let Some(mesh) = crate::ui::animated_object_viewer::AnimatedObject::load_carrying(&class, None, &mut loader).and_then(|o| o.mesh) else {
                 println!("{name}: no model");

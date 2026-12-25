@@ -298,6 +298,105 @@ pub fn glow(doc: &Value) -> Option<Glow> {
     glow.filter(|g| g.colour.iter().any(|&c| c > 0.0))
 }
 
+/// The values one of a material's graphs works with: what the material sets, else the graph's own defaults.
+struct GraphValues {
+    set: Vec<Value>,
+    nodes: Vec<Value>,
+}
+
+impl GraphValues {
+    /// Those of the graph whose path ends with `graph`, in lower case, if the material is built from it; `read_graph` gives a graph's document.
+    fn of(doc: &Value, graph: &str, read_graph: impl Fn(&str) -> Option<Value>) -> Option<Self> {
+        let named = |inst: &&Value| inst.get("parent").and_then(Value::as_str).is_some_and(|p| p.to_ascii_lowercase().ends_with(graph));
+        let instance = doc.get("graphinstances")?.as_array()?.iter().find(named)?;
+        let list = |of: &Value, key: &str| of.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let nodes = read_graph(instance.get("parent")?.as_str()?).map_or_else(Vec::new, |g| list(&g, "nodes"));
+        Some(Self { set: list(instance, "custom_parameters"), nodes })
+    }
+
+    fn first(holder: &Value) -> Option<&Value> {
+        holder.get("parameters")?.as_array()?.first()
+    }
+
+    fn own(&self, name: &str) -> Option<&Value> {
+        self.set.iter().find(|p| p.get("name").and_then(Value::as_str) == Some(name)).and_then(Self::first)
+    }
+
+    fn default(&self, name: &str) -> Option<&Value> {
+        self.nodes.iter().find(|n| n.get("custom_parameter").and_then(Value::as_str) == Some(name)).and_then(Self::first)
+    }
+
+    fn texture(&self, name: &str) -> Option<String> {
+        let path = |value: Option<&Value>| Some(links::normalize(value?.get("path")?.as_str()?));
+        path(self.own(name)).or_else(|| path(self.default(name)))
+    }
+
+    /// A number, or the zero a file leaves out.
+    fn number(&self, name: &str) -> Option<f32> {
+        let value = self.own(name).or_else(|| self.default(name))?;
+        Some(value.get("value").and_then(Value::as_f64).unwrap_or(0.0) as f32)
+    }
+
+    /// A colour, or the black a file leaves out.
+    fn colour(&self, name: &str) -> Option<[f32; 3]> {
+        let value = self.own(name).or_else(|| self.default(name))?;
+        let channel = |k: usize| value.get("value").and_then(|v| v.get(k)?.as_f64()).unwrap_or(0.0) as f32;
+        Some([0, 1, 2].map(channel))
+    }
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// The light an sRGB channel stands for.
+fn to_light(c: u8) -> f32 {
+    let c = c as f32 / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// The sRGB channel that stands for an amount of light.
+fn from_light(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    ((if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }) * 255.0).round() as u8
+}
+
+/// `map` at the size of the texture it is read beside.
+fn fitted(map: &image::RgbaImage, (width, height): (u32, u32)) -> image::RgbaImage {
+    if map.dimensions() == (width, height) { map.clone() } else { image::imageops::resize(map, width, height, image::imageops::FilterType::Triangle) }
+}
+
+/// How the characters' hair graph (`Character/Hair.fxgraph`) colours its grey textures, brows and lashes among them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hair {
+    /// What is not hair in red, how near a strand's tip in green, the fibres that go grey in blue.
+    pub mask: Option<String>,
+    pub colour: [f32; 3],
+    pub tip: [f32; 3],
+    /// How much of the greying fibres keep the texture's own grey.
+    pub greying: f32,
+}
+
+/// The hair a material draws, if its graphs include the hair graph; `read_graph` gives a graph's document.
+pub fn hair(doc: &Value, read_graph: impl Fn(&str) -> Option<Value>) -> Option<Hair> {
+    let values = GraphValues::of(doc, "character/hair.fxgraph", read_graph)?;
+    let colour = values.colour("Hair Colour")?;
+    Some(Hair { mask: values.texture("Hair Mask"), colour, tip: values.colour("Hair Tip Colour").unwrap_or(colour), greying: values.number("Greying Fibres").unwrap_or(0.0) })
+}
+
+/// The colour the hair graph gives each texel of its grey texture, whose alpha it leaves as it is.
+pub fn paint_hair(albedo: &mut image::RgbaImage, mask: Option<&image::RgbaImage>, hair: &Hair) {
+    let mask = mask.map(|mask| fitted(mask, albedo.dimensions()));
+    for (x, y, texel) in albedo.enumerate_pixels_mut() {
+        let [other, tip, grey] = mask.as_ref().map_or([0.0; 3], |map| [0, 1, 2].map(|k| map.get_pixel(x, y).0[k] as f32 / 255.0));
+        for k in 0..3 {
+            let base = to_light(texel.0[k]);
+            let dyed = mix(base, base * mix(hair.colour[k], hair.tip[k], tip), 1.0 - other);
+            texel.0[k] = from_light(mix(dyed, base, grey * hair.greying));
+        }
+    }
+}
+
 /// What the characters' eye graph (`Character/Eye.fxgraph`) paints an eyeball from. A material usually sets only the
 /// iris colour and leaves the textures to the graph's own defaults.
 #[derive(Debug, Clone, PartialEq)]
@@ -312,24 +411,13 @@ pub struct Eye {
 
 /// The eye a material draws, if its graphs include the eye graph; `read_graph` gives a graph's document.
 pub fn eye(doc: &Value, read_graph: impl Fn(&str) -> Option<Value>) -> Option<Eye> {
-    let instances = doc.get("graphinstances")?.as_array()?;
-    let parent = |inst: &Value| inst.get("parent").and_then(Value::as_str).map(str::to_string);
-    let (instance, graph) = instances.iter().find_map(|inst| Some((inst, parent(inst).filter(|p| p.to_ascii_lowercase().ends_with("character/eye.fxgraph"))?)))?;
-    let graph = read_graph(&graph);
-    let nodes = graph.as_ref().and_then(|g| g.get("nodes")?.as_array()).map_or(&[][..], Vec::as_slice);
-    let first = |holder: &Value| holder.get("parameters")?.as_array()?.first().cloned();
-    let parameter = |name: &str, key: &str| -> Option<Value> {
-        let own = instance.get("custom_parameters").and_then(Value::as_array).into_iter().flatten().find(|p| p.get("name").and_then(Value::as_str) == Some(name));
-        let default = nodes.iter().find(|n| n.get("custom_parameter").and_then(Value::as_str) == Some(name));
-        [own, default].into_iter().flatten().find_map(|holder| first(holder)?.get(key).cloned())
-    };
-    let path = |value: Value| value.as_str().map(links::normalize);
-    let colour = parameter("Eye Colour", "value").and_then(|v| Some(v.as_array()?.iter().filter_map(Value::as_f64).map(|c| c as f32).collect::<Vec<_>>()));
+    let values = GraphValues::of(doc, "character/eye.fxgraph", read_graph)?;
+    let caught = values.nodes.iter().find(|n| n.get("type").and_then(Value::as_str) == Some("SubsurfaceGlow")).and_then(|n| GraphValues::first(n)?.get("path")?.as_str());
     Some(Eye {
-        albedo: parameter("Eye Albedo/AO Texture", "path").and_then(path)?,
-        mask: parameter("Eye Mask Texture", "path").and_then(path)?,
-        caught: nodes.iter().find(|n| n.get("type").and_then(Value::as_str) == Some("SubsurfaceGlow")).and_then(|n| path(first(n)?.get("path")?.clone())),
-        colour: colour.and_then(|c| c.first_chunk::<3>().copied()).unwrap_or([1.0; 3]),
+        albedo: values.texture("Eye Albedo/AO Texture")?,
+        mask: values.texture("Eye Mask Texture")?,
+        caught: caught.map(links::normalize),
+        colour: values.colour("Eye Colour").unwrap_or([1.0; 3]),
     })
 }
 
@@ -344,37 +432,27 @@ pub fn paint_eye(albedo: &image::RgbaImage, mask: &image::RgbaImage, caught: Opt
     const SCLERA_EDGE: [f32; 3] = [0.196_390_21, 0.112_222_716, 0.099_334_45];
     const PUPIL_ADD: [f32; 3] = [0.158_878_5, 0.026_892_368, 0.006_681_808];
     const ABSORB: f32 = 2.0;
-    let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
-    let light = |c: u8| {
-        let c = c as f32 / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    let store = |c: f32| {
-        let c = c.clamp(0.0, 1.0);
-        ((if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }) * 255.0).round() as u8
-    };
     let (width, height) = albedo.dimensions();
-    let fit = |map: &image::RgbaImage| if map.dimensions() == (width, height) { map.clone() } else { image::imageops::resize(map, width, height, image::imageops::FilterType::Triangle) };
-    let (mask, caught) = (fit(mask), caught.map(fit));
+    let (mask, caught) = (fitted(mask, (width, height)), caught.map(|map| fitted(map, (width, height))));
     // The fresnel factor face on, which the graph holds above 1e-5, to the power 0.134 and doubled.
     let facing = 2.0 * 1e-5_f32.powf(0.134);
     image::RgbaImage::from_fn(width, height, |x, y| {
         let [iris, pupil, glow, near] = mask.get_pixel(x, y).0.map(|c| c as f32 / 255.0);
         let texel = albedo.get_pixel(x, y).0;
-        let under = caught.as_ref().map_or([0.0; 3], |map| [0, 1, 2].map(|k| light(map.get_pixel(x, y).0[k])));
+        let under = caught.as_ref().map_or([0.0; 3], |map| [0, 1, 2].map(|k| to_light(map.get_pixel(x, y).0[k])));
         // SmoothStep with its centre past one, where only its lower half is left.
         let bright = 1.0 - 1.773 * (glow / 1.773).powf(2.0 / (1.0 - 0.295) - 1.0);
         let depth = mix(10.0, 5.0, near);
         let left = (-depth * ABSORB).exp();
         let share = (iris + 0.37) / (1.0 - pupil).max(0.57) - 1.0;
         let colour = [0, 1, 2].map(|k| {
-            let base = light(texel[k]);
+            let base = to_light(texel[k]);
             let base = mix(base, base * tint[k], iris);
             let shone = under[k] * base * 1e6 * glow * bright;
             let lit = (ABSORB * depth * left * 2.0 * base * shone).clamp(0.0, 1.0) + (left * shone).clamp(0.0, 1.0);
             let around = mix(base * (1.0 - glow), lit, facing);
             let within = mix(base, 0.31 * mix(SCLERA_EDGE[k], base + PUPIL_ADD[k], iris), share);
-            store(mix(mix(around, within, pupil), lit, share))
+            from_light(mix(mix(around, within, pupil), lit, share))
         });
         image::Rgba([colour[0], colour[1], colour[2], 255])
     })
@@ -393,8 +471,10 @@ pub fn is_shadow_only(doc: &Value) -> bool {
 
 /// Whether the preview leaves the material's shapes out: it only casts a shadow, or it is grass the game draws by casting
 /// rays through a shell over the ground (`GrassMeshWorld`), which the preview cannot, so the ground beneath shows instead.
+/// The same goes for a shell of nothing but fur (`FurV2`), which lies over hair of its own and names no colour.
 pub fn is_unseen(doc: &Value) -> bool {
-    is_shadow_only(doc) || graph_names(doc).any(|graph| graph == "grassmeshworld.fxgraph")
+    let only_fur = graph_names(doc).next().is_some() && graph_names(doc).all(|graph| graph == "furv2.fxgraph");
+    is_shadow_only(doc) || only_fur || graph_names(doc).any(|graph| graph == "grassmeshworld.fxgraph")
 }
 
 /// Whether the material draws without alpha, so its texture's alpha channel holds something other than coverage.
@@ -589,6 +669,9 @@ mod tests {
         assert_eq!(shading(&ground).ground_repeat, crate::parsers::arm::WORLD_UNITS_PER_TILE);
         let grass = json!({ "graphinstances": [{ "parent": "Metadata/Materials/Environment/GrassMeshWorld.fxgraph" }] });
         assert!(is_unseen(&grass) && !is_shadow_only(&grass));
+        let fur = |parents: &[&str]| json!({ "graphinstances": parents.iter().map(|p| json!({ "parent": p })).collect::<Vec<_>>() });
+        let shell = "Metadata/Effects/Graphs/General/FurV2.fxgraph";
+        assert!(is_unseen(&fur(&[shell, shell])) && !is_unseen(&fur(&["Metadata/Materials/DielectricSpecGloss.fxgraph", shell])) && !is_unseen(&json!({})));
         assert_eq!(shading(&json!({})), Shading::default());
     }
 
@@ -614,6 +697,29 @@ mod tests {
         let found = eye(&own, read).unwrap();
         assert_eq!((found.albedo.as_str(), found.colour), ("Art/Other.dds", [0.5; 3]));
         assert_eq!(eye(&json!({ "graphinstances": [{ "parent": "Metadata/Materials/Character/Hair.fxgraph" }] }), read), None);
+    }
+
+    /// Hair takes the material's colours over its grey texture, along the strand and all but where the mask says; a mask
+    /// the material names no texture for is the graph's, and its alpha still cuts it out.
+    #[test]
+    fn hair_is_dyed_by_its_materials_colours() {
+        let graph = json!({ "nodes": [
+            { "type": "ConstantPixel3", "custom_parameter": "Hair Tip Colour", "parameters": [{ "value": [0.5, 0.25, 0.125] }] },
+            { "type": "SampleTexture", "custom_parameter": "Hair Mask", "parameters": [{ "path": "Art/Null.dds", "srgb": false }] },
+            { "type": "MultiplyConst", "custom_parameter": "Greying Fibres", "parameters": [{ "layout": {} }] }
+        ] });
+        let doc = json!({ "graphinstances": [{ "parent": "Metadata/Materials/Character/Hair.fxgraph", "custom_parameters": [
+            { "name": "Hair Colour", "parameters": [{ "value": [0.25, 0.125, 0.0625] }] },
+            { "name": "Hair Mask", "parameters": [{ "srgb": false }, { "value": "SamplerDynamicWrap" }] }
+        ] }] });
+        let mut found = hair(&doc, |_| Some(graph.clone())).unwrap();
+        assert_eq!(found, Hair { mask: Some("Art/Null.dds".into()), colour: [0.25, 0.125, 0.0625], tip: [0.5, 0.25, 0.125], greying: 0.0 });
+        found.greying = 1.0;
+        let row = |texels: [[u8; 4]; 4]| image::RgbaImage::from_fn(4, 1, |x, _| image::Rgba(texels[x as usize]));
+        let mut painted = row([[255, 255, 255, 90]; 4]);
+        paint_hair(&mut painted, Some(&row([[0, 0, 0, 0], [0, 255, 0, 0], [255, 0, 0, 0], [0, 0, 255, 0]])), &found);
+        assert_eq!([0, 1, 2, 3].map(|x| painted.get_pixel(x, 0).0), [[137, 99, 71, 90], [188, 137, 99, 90], [255, 255, 255, 90], [255, 255, 255, 90]]);
+        assert_eq!(hair(&json!({ "graphinstances": [{ "parent": "Metadata/Materials/Character/Eye.fxgraph" }] }), |_| None), None);
     }
 
     /// The white keeps its colour, the iris takes the material's and the pupil is black, whatever the albedo's alpha holds.

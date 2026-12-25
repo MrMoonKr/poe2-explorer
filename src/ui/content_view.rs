@@ -3283,7 +3283,7 @@ pub(crate) fn fetch_mesh_textures(
     steam_loader: Option<&crate::bundles::steam::SteamBundleLoader>,
     materials: Vec<String>,
 ) -> Batch<crate::ui::mesh_preview::Material> {
-    use crate::ui::material_viewer::{colour_texture, eye, glow, is_opaque, is_unseen, paint_eye, shading, surface_texture, SurfaceMap, EYE_GLOSS, EYE_SPECULAR};
+    use crate::ui::material_viewer::{colour_texture, eye, glow, hair, is_opaque, is_unseen, paint_eye, paint_hair, shading, surface_texture, SurfaceMap, EYE_GLOSS, EYE_SPECULAR};
     use crate::ui::mesh_preview::{GlowMap, Material, MeshTexture};
     // PoE 2 keeps some textures only as a `.dds.header` stub of their smallest mips.
     let decode = |texture: &str| {
@@ -3316,6 +3316,9 @@ pub(crate) fn fetch_mesh_textures(
                     }
                 }
                 let colour = colour_texture(&doc).and_then(|texture| decode(&texture)).map(|mut image| {
+                    if let Some(hair) = hair(&doc, document) {
+                        paint_hair(&mut image, hair.mask.as_deref().and_then(decode).as_ref(), &hair);
+                    }
                     // Metalness rides in the alpha channel, so it is kept, but it cuts no holes.
                     if shading.metal_in_alpha {
                         return MeshTexture::new(&image).solid();
